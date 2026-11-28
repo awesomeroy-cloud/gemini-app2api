@@ -2,6 +2,124 @@
 
 Release notes for Gemini App2API.
 
+## 1.9.0 — 2026-11-27
+
+### Standalone One-Shot & Read-Only Harness CLI (`gemini-app-cli@0.1.0`), `GetUserStatus` Subscription Provenance & Free-Account Routing Safety, Gateway Hardening, and Admin UI Updates (`pi-gemini-app@0.1.15`, `openclaw-gemini-app@0.1.11`, `opencode-gemini-app@0.1.7`, `mcp-gemini-app@0.1.6`, `gemini-app-cli@0.1.0`)
+- **New Standalone Package: `gemini-app-cli@0.1.0`** (`extensions/cli/cli.js`, `extensions/cli/readonly-tools.js`, `extensions/cli/README.md`, `extensions/cli/SKILL.md`, `scripts/build-cli-package.mjs`, `scripts/check-cli-package.mjs`):
+  - Added a zero-dependency non-interactive Unix CLI (`gemini-app` / `gemini-app-cli`) supporting both direct Google OAuth HTTP/2 and optional `GEMINI_GATEWAY_URL` multi-account gateway routing.
+  - Supports `ask` (streaming direct HTTP/2 with `getOutputCommitState` 2 KiB commit boundary & gateway SSE, piped stdin, repeatable `-f`/`--file` strict UTF-8 attachments, repeatable `-i`/`--image` multimodal attachments, `-o`/`--output` atomic writes, `--json`, and `--timeout`), `search` (Google Search grounding with verified citations), `quota`, `models`, `login [--remote] [--accept-terms]`, `status`, and `logout`.
+  - Added validated JSON Schema Structured Outputs (`--schema <file|json>`) reusing `normalizeChatResponseFormat` and `validateStructuredOutputText` with bounded single-retry protocol recovery.
+  - Added an opt-in sandboxed read-only workspace harness (`--tools readonly` / `read,grep,find,ls` + `--cwd`, `--max-turns`, `--verbose`) with zero `child_process`, zero writes, polynomial-time non-backtracking `**/` glob matching, UTF-16-safe literal `grep` with 16 MiB scan caps, case-folded secret-path denylist, batch `tool_call` ID normalization, and hard 32 KiB / 256 KiB output & overall deadline budgets.
+  - Shared `extensions/mcp/auth.js` and `extensions/mcp/tools.js` via clean owner/env parameterization with strict bidirectional credential isolation (`owner: "gemini-app-cli"` vs `"mcp-gemini-app"`), read-only external auth reuse, and `NATIVE_PERMISSION_REJECTED` (403) pre-publish token refresh retry.
+  - Updated `README.md`, `README.zh.md`, `README.zh-CN.md`, and the 5-logo `docs/assets/extensions-overview.jpg` banner.
+- **`GetUserStatus` + `cap529` Subscription Tier Detection & Free-Account Neon Routing Safety** (`src/gateway/subscription.mjs`, `src/gateway/subscription-transport.mjs`, `src/gateway/pool.mjs`, `src/gateway/state.mjs`, `extensions/pi/`, `extensions/openclaw/`, `extensions/opencode/`, `extensions/mcp/`):
+  - Switched live subscription tier lookup to `GetUserStatus` + `cap529` with strict `subscriptionRpc: "GetUserStatus"` provenance across the gateway and all standalone extensions, dropping un-provenanced legacy tier assumptions during outages.
+  - Excluded Free accounts from `gemini-neon` routing and invalidated stale pre-Free / downgraded Neon verification snapshots so Free accounts no longer enter Neon failover loops.
+  - Hardened 429 quota/throttle handling and Admin UI throttle display.
+- **Gateway Terminal Outcomes, Admission Budgets, SSE Usage, Tool Namespaces & O(n) gRPC Framing** (`src/gateway/app.mjs`, `src/gateway/response-delivery.mjs`, `src/native-provider.mjs`, `src/responses-tool-namespaces.mjs`, `src/openai-usage.mjs`):
+  - Hardened terminal completion outcomes, admission budgets, SSE usage reporting, Responses tool namespace handling, and linear $O(n)$ gRPC frame assembly.
+- **Admin Console UI Enhancements** (`src/admin-v2/index.html`, `src/admin-v2/app.js`, `src/admin-v2/styles.css`):
+  - Added a high-contrast GitHub icon topbar link and a dismissible active-workspace GitHub star prompt across all 3 locales (`EN` / `繁體中文` / `简体中文`).
+
+## 1.8.3 — 2026-11-26
+
+### Streaming Tool-Call Revision Rebasing (Fixes #11), Instant Inline-Backtick Streaming Preview (Fixes #10), and Zero-Call Hallucinated Tool-Result Recovery (`pi-gemini-app@0.1.14`, `openclaw-gemini-app@0.1.10`, `opencode-gemini-app@0.1.6`, `mcp-gemini-app@0.1.5`)
+- **Deferred Tool-Call Emission & Same-ID Snapshot Revision Rebasing (Fixes #11)** (`src/native-provider.mjs`, `src/gateway/app.mjs`, `extensions/pi/stream.js`, `extensions/opencode/fetch.js`, `test/gateway-response-revisions.test.mjs`, `test/nonmonotonic-commit-boundary-offline.mjs`):
+  - Added `deferToolCalls: true` across the HTTP Gateway, Pi/OpenClaw (`extensions/pi/stream.js`), and OpenCode (`extensions/opencode/fetch.js`) so parsed caller tool calls are held until the turn finishes cleanly (`END_STREAM` / `modelComplete`), hits a verified `postToolIdleStall` / `NATIVE_TURN_TIMEOUT`, or salvages already-validated calls before a trailing `TOOL_ERRORS` block. Because clients never execute tool calls before turn completion, deferring adds zero turn latency while preventing draft no-op calls from executing.
+  - Added `tryRebaseLive()` for same-`responseId` cumulative snapshot revisions that preserve already-delivered visible text and published calls, replacing retracted draft tool calls cleanly instead of failing with `NON_MONOTONIC_NATIVE_RESPONSE` — while keeping revisions of already-shown text or missing/changed `responseId` strictly fail-closed.
+  - Hardened edge transitions: bound `modelComplete` and deferred call release strictly to accepted snapshots (`snapshotAccepted`), salvaged already-validated Call A when a trailing Call B has broken JSON followed by reset/timeout, and deferred temporary mid-revision `TOOL_ERRORS` inside `tryRebaseLive()` when the delivered prefix remains intact so a subsequent same-ID frame can repair it cleanly.
+- **Immediate Inline-Backtick Streaming Preview & Incremental $O(n)$ Scanner (Fixes #10)** (`src/tool-protocol.mjs`, `native-wire/test/tool-protocol.test.mjs`):
+  - Fixed `safePendingPreview()` holding back trailing lines without `\n` at the first single backtick `` ` `` (which previously froze visible text before inline code for up to 45 seconds during `postOutputToolIdleMs` waits). Ordinary 1–2 backtick inline code now streams immediately while potential `tool_call` fence openings (` ``` `) remain safely held.
+  - Replaced repeated per-chunk trailing-line rescans with a localized $O(n)$ incremental cursor inside `safePendingPreview()` (64 KiB single-line stress benchmarks reduced from ~174–230 ms to ~3.5–5.6 ms).
+- **Zero-Call Hallucinated `[Caller tool result]` Wire-Block Guard & Automatic Recovery** (`src/tool-protocol.mjs`, `src/native-provider.mjs`, `src/gateway/automatic-recovery.mjs`, `extensions/pi/stream.js`, `extensions/opencode/fetch.js`):
+  - Unified `classifyCallerResultWire()` with `leadingWhitespace` buffering and `flush({ interrupted })` so models that echo synthetic `[Caller tool result] {"tool_call_id":...}` blocks with zero prior `tool_call` fences are caught immediately, cancelled upstream, and automatically recovered via targeted `MALFORMED_TOOL_CALL` (`hallucinated_caller_result`) guidance instead of leaking synthetic transcript text and halting agent loops.
+
+## 1.8.2 — 2026-11-25
+
+### Hotfix: Restore `hasText` Guard on `post_complete` Grace Timer (`pi-gemini-app@0.1.13`, `openclaw-gemini-app@0.1.9`, `opencode-gemini-app@0.1.5`, `mcp-gemini-app@0.1.4`)
+- **Prevent premature `2s` cancellation of long-thinking `gemini-neon` turns** (`src/native-provider.mjs`):
+  - Restored `facts.modelComplete && facts.hasText` in `selectIdleDeadline()` and removed the `v1.8.1` empty-text `post_complete` cutoff. Real Gemini App streams emit intermediate pre-text frames carrying `field 9 = 1` (`completed = true`) with empty display text during deep thinking and pause `> 2s` before streaming the visible reply; arming the 2-second `post_complete` grace timer before any visible text arrived prematurely cancelled healthy turns with `INCOMPLETE_NATIVE_RESPONSE` → `GENERATION_FAILED`.
+  - Preserved all `v1.8.1` Issue #8 (Responses replay compatibility) and Issue #9 (`postOutputToolIdleMs`, bounded thought-progress tracking, ordered non-incremental delivery, incremental flush sink error propagation) fixes intact.
+
+## 1.8.1 — 2026-11-25
+
+### Responses Replay Compatibility (Fixes #8), Tool-Aware Long-Context Idle Patience (Fixes #9), and OpenCode V2 Dual Support (`pi-gemini-app@0.1.12`, `openclaw-gemini-app@0.1.8`, `opencode-gemini-app@0.1.4`, `mcp-gemini-app@0.1.3`)
+- **Standard OpenAI Responses Mid-Conversation Replay Compatibility (Fixes #8)** (`src/openai-contract.mjs`, `src/responses-tool-namespaces.mjs`, `src/gateway/app.mjs`, `docs/API_SUPPORT.md`):
+  - Accepted inert assistant `message.phase` (`"commentary"`, `"final_answer"`, `null`), coalescing interleaved assistant commentary between parallel tool calls so it never trips `PENDING_TOOL_CALLS`.
+  - Validated and transparently stripped replayed `type: "reasoning"` items under a dedicated `16 MiB` stripped-reasoning budget without flushing deferred tool images; unified `usage.input_tokens` / `prompt_tokens` estimation from the single-source canonical prompt (`CANONICAL_PROMPT_CHARS` / `CANONICAL_IMAGE_COUNT`) so stripped `encrypted_content` and JSON escapes never inflate token estimates.
+  - Accepted completed historical paired `custom_tool_call` / `custom_tool_call_output` items as read-only history replay (wrapped as `{"input":"..."}` with `<= 256 KiB` pre/post-serialization bounds, call-kind/`name`/`namespace`/duplicate-`call_id` linkage enforcement, and namespace alias reservation) while keeping active `tools` with `type: "custom"` fail-closed (`400 UNSUPPORTED_TOOL_TYPE`).
+  - Unified OpenAI SDK replay metadata validation (`id`, `status`, `caller`, `async`, `function_call_output.{name, namespace}`), moved `input[].type` dispatch ahead of message key checks (`400 UNSUPPORTED_INPUT_TYPE` for opaque `compaction`, `additional_tools`, and `configuration_update`), and enforced `maxPromptBytes` before `request-resumption` cache lookup.
+- **Tool-Aware Post-Output Idle Patience & Bounded Thought-Progress Tracking (Fixes #9)** (`src/native-provider.mjs`, `src/gateway/output-recovery.mjs`, `src/gateway/native-evidence.mjs`):
+  - Added `postOutputToolIdleMs` (default `45s` via `Math.max(postOutputIdleMs, 45_000)`, inheriting `postOutputIdleMs: null` cleanly) exclusively for `tool_choice: "auto"` turns awaiting an optional tool call (`!hasParsedCalls && !streamingTool`), preventing premature 15s cancellation of `< 2,048B` pre-tool preambles on 180K–450K long-context turns while keeping `END_STREAM` (`0ms`), `modelComplete` (`2s`), `postToolIdleMs` (`6s`), and non-tool / `tool_choice: "none"` (`15s`) unchanged.
+  - Added scoped `lastGenerationProgressAt` tracking on `ModelResponse` field `12` + field `16` `nativeThoughtBytes` with one-shot post-text rebase (duplicate/oscillating frames never extend timers) and a finite `maxPostOutputThoughtHoldMs` cap (`135s` default) anchored on `lastTextProgressAt` so turns never hang to `timeoutMs`.
+  - Armed `post_complete` grace for empty/thoughts-only `modelComplete: true` turns missing `END_STREAM` (exiting promptly via `validate` as `INCOMPLETE_NATIVE_RESPONSE` with `wireEnded: false`), unified ordered non-incremental item delivery for `response_format` stalls, and propagated flush sink errors instead of marking undelivered calls as benign stalls.
+- **OpenCode V2 (`./server`) + V1 (`.`) Dual Plugin Support** (`extensions/opencode/v2.js`, `extensions/opencode/models.js`, `scripts/build-opencode-package.mjs`, `scripts/check-opencode-package.mjs`):
+  - Added zero-dependency OpenCode V2 server plugin entrypoint (`exports["./server"]`) alongside V1 (`exports["."]`) with live OAuth connect/cancel, Free vs Pro tier gating, streaming SSE + tool calling, and real V1/V2 binary verification.
+
+## 1.8.0 — 2026-11-24
+
+### Native Windows (`win32`) Support (Fixes #5), Strict Responses Proxy Compatibility (Fixes #6), Sticky Post-Idle Affinity, and State-Machine Refactor (`pi-gemini-app@0.1.11`, `openclaw-gemini-app@0.1.7`, `mcp-gemini-app@0.1.2`, `opencode-gemini-app@0.1.2`)
+- **Native Windows (`win32`) Support & `windows-latest` CI (Fixes #5)** (`src/gateway/state.mjs`, `src/gateway/environment.mjs`, `src/gateway/native-diagnostic.mjs`, `src/gateway-server.mjs`, `scripts/run-current-contract.mjs`, `.github/workflows/ci.yml`, `test/gateway-win32-compat.test.mjs`, `docs/LOCKS_AND_LIMITS.md`):
+  - Implemented true OS-kernel single-instance locking on Windows using libuv `UV_FS_O_EXLOCK` (`dwShareMode = 0`) on a persistent `.state.lock` handle with an immediate fail-closed `EBUSY` self-probe (distinguishing `EBUSY` contention `STATE_IN_USE` from `EACCES`/`EPERM` `UNSAFE_STATE_PERMISSIONS`, and rejecting unsupported filesystems with `STATE_LOCK_UNAVAILABLE` rather than degrading to unsafe PID-only locking).
+  - Hardened newly created Windows `GATEWAY_DATA_DIR` folders using absolute `%SystemRoot%\System32\whoami.exe` and `icacls.exe` with locale-independent SIDs (`*S-1-5-18`, `*S-1-5-32-544`, and both local `S-1-5-*` and Entra ID `S-1-12-1-*` user SIDs), skipped synthesized POSIX `mode & 0o077` bits on `win32` while retaining symlink/hardlink/type/size checks, added bounded `renameWithWin32Retry` around `StateStore.save()` for transient Defender `EPERM`/`EACCES`/`EBUSY`, listened for `SIGBREAK`, and failed closed on optional `NativeDiagnostic.claim()` on `win32`.
+  - Converted `scripts/run-current-contract.mjs` `--import` preloads to `file://` URLs and preserved `SystemRoot`/`WINDIR`/`ComSpec` on `win32`; added `windows-latest` to the `current-contract` matrix plus a dedicated `windows-native` CI job verifying real NTFS locking, cross-process contention, forced-kill instant release, 4-way stdin-barrier races, `.env` loading, and loopback `/health` startup.
+- **Qualified Responses `response.completed` Compatibility for Strict Proxies (Fixes #6)** (`src/gateway/response-delivery.mjs`, `docs/COMPLETION_CONTRACT.md`, `docs/API_SUPPORT.md`):
+  - Separated `response.error` from `response.incomplete_details` in `createResponseDelivery()` so qualified usable Responses SSE completions (`>= 2,048` bytes, validated tool calls, or verified `postOutputIdleStall`) emit `status: "completed"` with **`response.error: null`**, while preserving `incomplete: true` (event + response), `incomplete_details: { reason: "upstream_interrupted", code }`, and `res.incomplete = true` (preventing resumption cache retention).
+  - Kept `response.error` intact on `response.failed`, `response.incomplete`, and non-streaming partial responses. Live-verified on 150K-token `POST /v1/responses` turns hitting real upstream `postOutputIdleStall`.
+- **Sticky Session & Image Blob Cache Preservation on Benign Post-Idle Stalls** (`src/native-provider.mjs`, `src/gateway/pool.mjs`, `src/gateway/app.mjs`):
+  - Tagged verified `post_tool` idle stalls (`postToolIdleStall`) alongside `postOutputIdleStall` so `AccountPool` no longer poisons `session.lastFailure` or increments account failure counts when upstream delivered verified usable output and merely held the stream open—preventing per-turn account ping-pong and per-account image `blobCache` thrashing in long multi-turn sessions.
+  - Restricted `X-Gemini-Recovery-Errors` response headers to actual retry attempts (`providerAttempts > 1`).
+- **Architectural State-Machine Refactor & Targeted Strict JSON Recovery** (`src/tool-protocol.mjs`, `src/gateway/native-evidence.mjs`, `src/gateway/automatic-recovery.mjs`, `src/gateway/response-delivery.mjs`, `src/native-provider.mjs`, `src/gateway/pool.mjs`, `extensions/pi/stream.js`, `extensions/opencode/fetch.js`):
+  - Added closed, privacy-safe `TOOL_JSON_REASONS` syntax subcodes in strict fail-closed `parseBoundedJson()` (fixing nested `invalid_surrogate` catch masking) with single-cause recovery hints appended at the **prompt tail** and 2 uncommitted `tool_protocol` retries across Gateway, Pi, and OpenCode.
+  - Fixed OpenCode `post_tool` stall handling and added committed multi-call tail salvage in `pi-gemini-app@0.1.11` and `opencode-gemini-app@0.1.2`.
+  - Converged `response-delivery.mjs` onto monotonic 4-state `wirePhase` (`pending → comments_only → events_started → settled`) + `attemptDisposition()` + `classifyInterruptEnding()`; replaced $O(N^2)$ per-frame `probeIdleState()` in `native-provider.mjs` with $O(1)$ `classifyIdleSnapshot()` + pure `selectIdleDeadline()` + single `readExit`; extracted pure `planRetry()` in `pool.mjs`.
+  - Added synthetic 150K-token HTTP/2 adversarial long-context suite (`test/gateway-long-context-adversarial.test.mjs`).
+
+## 1.7.0 — 2026-11-23
+
+### Native Gateway `POST /mcp` (Streamable HTTP), Trilingual Admin UI (`EN` / `繁` / `简`), Standalone MCP & OpenCode Plugins, and Pi 1.5.2 Session Affinity (Fixes #4)
+- **Native Gateway Streamable HTTP MCP Endpoint (`POST /mcp`) & stdio Bridge (`bin/gemini-gateway mcp`)** (`src/gateway/app.mjs`, `src/gateway/mcp-core.mjs`, `src/gateway/state.mjs`, `bin/gemini-gateway`, `docs/API_SUPPORT.md`):
+  - Added an in-process, API-key-authenticated Streamable HTTP JSON-RPC 2.0 MCP endpoint at `POST /mcp` exposing `ask_gemini` (with inline `data:` image support and server-side LFI blocking of `images[].path`), `gemini_search` (grounded `native_search` + formatted Markdown citations), and `gemini_quota` (sanitized pool-level summary with zero emails, labels, tokens, or account IDs, properly distinguishing `usageRows` snapshots from empty snapshots).
+  - Enforced DNS-rebinding `Origin` allowlist (`403 ORIGIN_REJECTED`), `MCP-Protocol-Version` validation (`2025-06-18` / `2025-03-26` / `2024-11-05`), JSON-RPC `-32700`/`-32600` compliance, raw-byte `maxPromptBytes` enforcement before image decoding (`PROMPT_SIZE_LIMIT`), `incomplete` turn error surfacing, and a persisted `mcpEnabled` setting (`403 MCP_DISABLED` when disabled without affecting `/v1/*`).
+  - Added `bin/gemini-gateway mcp` stdio bridge with HTTPS enforcement for non-loopback URLs, cwd `.env` isolation, bounded concurrency (`8`), typed JSON-RPC request-ID tracking, and client `notifications/cancelled` translation into HTTP aborts.
+- **Trilingual Admin UI (`English` / `繁體中文` / `简体中文`) & MCP Controls** (`src/admin-v2/app.js`, `src/admin-v2/styles.css`, `README.md`, `README.zh.md`, `README.zh-CN.md`):
+  - Replaced the two-way language toggle with a compact 3-language switcher (`EN | 繁 | 简`) with full `zh-CN` localization and added a complete Simplified Chinese [`README.zh-CN.md`](README.zh-CN.md).
+  - Added MCP Quick Connect (`MCP` preset), Client Setup (`MCP Endpoint` URL + status badge + strict JSON `MCP (HTTP)` with `"type": "http"` and local-path `MCP (stdio)` tabs), API Keys dual `/v1` + `/mcp` endpoint strip, Settings `Enable MCP Streamable HTTP endpoint` toggle, and `/mcp` request telemetry & onboarding recognition.
+- **Standalone Zero-Dependency Extensions (`extensions/mcp`, `extensions/opencode`)**:
+  - Added `mcp-gemini-app@0.1.0` (zero-dependency Node.js `>=22` stdio MCP server with fail-closed `owner`-tagged credential isolation, serialized `.reclaim` cross-process locking + pre-refresh inode-pinned `O_RDWR` updates, read-only external Pi auth support with rotated refresh-token memory tracking, retry account-epoch pinning, `O_NONBLOCK | O_NOFOLLOW` local image loading, and explicit `--accept-terms` ToS opt-in).
+  - Added `opencode-gemini-app@0.1.0` (zero-dependency Bun/Node OpenCode native provider plugin with loopback & remote OAuth flows, explicit `GEMINI_OPENCODE_ACCEPT_TERMS=1` opt-in, per-loader isolated subscription tier resolution before `gemini-auto` selection, post-tier-probe account identity verification, retry account-epoch pinning, deferred `startGate` SSE error handling, and `ReadableStream.cancel()` upstream abort).
+- **Pi 1.5.2 Session Affinity (Fixes #4)** (`src/gateway/request-identity.mjs`, `docs/API_SUPPORT.md`):
+  - Recognized hyphenated `session-id` in explicit session header resolution (`x-session-id` → `x-session-affinity` → `session-id` → `session_id`) with strict `INVALID_SESSION_ID` validation.
+  - Updated Pi `User-Agent` detection to match versioned `pi/<version> (...)` and `pi/<version>` headers (e.g. `pi/1.5.2 (win32; node/v24.13.0; x64)`) for `prompt_cache_key` fallback affinity.
+  - Live-verified against a 9-account local gateway pool across `session-id`, `pi/1.5.2` + `prompt_cache_key`, and non-session round-robin controls.
+
+## 1.6.6 — 2026-11-22
+
+### Responses `function_call_output` multimodal arrays with tool-image attribution (Fixes #3)
+- **Responses Tool-Result Images** (`src/openai-contract.mjs`, `src/openai-usage.mjs`):
+  - Accepted array `output` on `POST /v1/responses` `function_call_output` items containing `input_text` and `input_image` parts (matching OpenAI Responses & `pi-ai`'s `convertToolResultOutput`), strictly rejecting invalid part types (`output_text`, bare `text`, `logprobs`, `annotations`, `parsed`) and non-string/non-array `output` (`INVALID_TEXT`).
+  - Preserved exact interleaved text positions and parallel tool-call attribution by inserting `[Tool image N for <call_id>]` markers in each tool result and flushing deferred tool images together as a labeled `user` image turn immediately after each consecutive `function_call_output` group (avoiding `PENDING_TOOL_CALLS` on parallel tool calls).
+  - Wired `function_call_output` `input_image` slots into `requestBudget()` (256 MiB image budget, shared `MAX_IMAGES = 256` cap) and `measurePromptImagePayload()` (258 tokens/image), and deduplicated inline base64 image decoding per request in `src/image-input.mjs` + `src/openai-contract.mjs` (4× → 1× decode).
+  - Verified live end-to-end against Google Gemini (`gemini-neon`) on both the exact Issue #3 payload and parallel multi-image attribution (`call_a=red, call_b=blue`).
+- **Protocol & Model Metadata Consolidation** (`native-wire/robin-current.mjs`, `src/openai-contract.mjs`, `src/gateway/*`, `extensions/*`): Consolidated `NATIVE_VERSION` (`1.135.1.1291`), `GATEWAY_USER_AGENT` (`gemini-app2api/1.0`), and shared `MODEL_SPECS` across Gateway, Pi, and OpenClaw with drift-prevention tests.
+
+## 1.6.5 — 2026-11-22
+
+### Dynamic gateway & Admin UI version reporting (Fixes #2)
+- **Dynamic Package Version** (`src/gateway/app.mjs`, `scripts/live-acceptance.mjs`): Replaced hardcoded `"1.5.3"` version strings in `overview()`, `GET /health` (and `/admin/api/diagnostics`), and `scripts/live-acceptance.mjs` with dynamic reads from `package.json` so the Admin UI, health probe, and diagnostics always report the installed release version.
+- **Admin UI Version Pill Cleanup** (`src/admin-v2/app.js`): Removed the stale `'1.5.3'` fallback in `versionTag()` (hiding the pill until `/admin/api/overview` loads) and switched demo mode's synthetic version label to `'demo'`.
+- **Regression Coverage** (`test/gateway-http.test.mjs`, `test/admin-v2-static.test.mjs`): Added assertions verifying `GET /health`, `GET /admin/api/overview`, and `versionTag()` match `package.json` with zero stale version literals.
+
+## 1.6.4 — 2026-11-21
+
+### Hotfix: OpenClaw OAuth login URL & scoped refresh (`openclaw-gemini-app@0.1.5`), `MAX_MESSAGES` 8,192 & accurate image token usage (`pi-gemini-app@0.1.9`)
+- **Critical OpenClaw OAuth Hotfix** (`extensions/openclaw/auth.js`, `openclaw-gemini-app@0.1.5`):
+  - Fixed OAuth sign-in displaying `visit: undefined` by reading `session.authorizationUrl` returned by `startLoopbackLogin()` (with explicit non-empty URL guard).
+  - Added the required post-login scoped token exchange (`refreshNativeCredential(config, tokens.refreshToken)`) to acquire `assistant`/`gemini` scopes before terms check, quota/subscription detection, and generation.
+  - Fixed swapped `(cred.refresh, config)` argument order in `refreshOpenClawOAuth` (`refreshNativeCredential(config, cred.refresh)`), verified by a real-loopback + real-refresh integration test in `test/openclaw-extension.test.mjs`.
+- **Long-Session Message Limit** (`src/openai-contract.mjs`): Raised `MAX_MESSAGES` from `1,024` to **`8,192`** (and `requestBudget()` node ceiling from `32,768` to **`131,072`**) and changed overflow responses from misleading `400 MESSAGES_REQUIRED` to standard **`413 REQUEST_TOO_LARGE`** (`param: "messages"` / `"input"`), matching OpenClaw/Pi context-overflow auto-compaction hooks.
+- **Accurate Image Token Estimation** (`src/openai-usage.mjs`, `src/gateway/app.mjs`, `src/gateway/response-delivery.mjs`, `extensions/pi/stream.js`): Excluded base64 `image_url` / `input_image` data strings from `promptChars` and billed a fixed **`258` tokens per image** so multi-screenshot sessions no longer inflate `usage.prompt_tokens` by hundreds of thousands of bogus text tokens.
+
 ## 1.6.3 — 2026-11-20
 
 ### Clean short-reply stall recovery, tighter idle watchdogs & safe deliverable-output gating (`pi-gemini-app@0.1.8`, `openclaw-gemini-app@0.1.4`)

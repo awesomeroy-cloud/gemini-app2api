@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { buildCanonicalPrompt } from '../openai-contract.mjs';
+import { CANONICAL_BUILT, buildCanonicalPrompt } from '../openai-contract.mjs';
 import { fault } from './state.mjs';
 
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -9,8 +9,9 @@ const headerValue = (headers, name) => {
   return key === undefined ? undefined : headers[key];
 };
 
-/** Resolve explicit session identity, with a narrowly-scoped PI cache-key fallback. */
-export function resolveSessionIdentity(headers, canonical) {
+/** Resolve explicit session identity, with a narrowly-scoped PI cache-key fallback.
+ * Passing canonical=null resolves explicit session headers only (no normalization needed). */
+export function resolveSessionIdentity(headers, canonical = null) {
   for (const name of ['x-session-id', 'x-session-affinity', 'session-id', 'session_id']) {
     const value = headerValue(headers, name);
     if (value !== undefined) {
@@ -19,7 +20,11 @@ export function resolveSessionIdentity(headers, canonical) {
     }
   }
   const userAgent = headerValue(headers, 'user-agent');
-  const isPi = typeof userAgent === 'string' && (/^pi(?:\/[\w.-]+)? \(/i.test(userAgent) || /^pi-desktop(?:\/|$)/i.test(userAgent));
+  const isPi = typeof userAgent === 'string' && (
+    /^pi \(/i.test(userAgent) ||
+    /^pi\/[0-9A-Za-z._+-]+(?: \(|$)/i.test(userAgent) ||
+    /^pi-desktop(?:\/|$)/i.test(userAgent)
+  );
   const cacheKey = canonical?.prompt_cache_key;
   if (isPi && typeof cacheKey === 'string' && cacheKey.length > 0 && Buffer.byteLength(cacheKey, 'utf8') <= 128) {
     // PI delegates inherit the parent's cache key. Their retained first user
@@ -33,7 +38,7 @@ export function resolveSessionIdentity(headers, canonical) {
 
 /** Diagnostics only. Failed requests never create a future admission block. */
 export function describeRequest(canonical) {
-  const built = buildCanonicalPrompt(canonical);
+  const built = canonical?.[CANONICAL_BUILT] ?? buildCanonicalPrompt(canonical);
   return {
     promptBytes: Buffer.byteLength(built.messages.map(message => message.content).join('\n'), 'utf8'),
     messageCount: Array.isArray(canonical.messages) ? canonical.messages.length : 0,

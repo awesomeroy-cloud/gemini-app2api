@@ -4,17 +4,22 @@
 
 **Your coding agents. Your Gemini subscriptions. Zero-dependency native HTTP/2.**
 
-Use your eligible Google Gemini accounts in **Pi**, **OpenClaw**, **Cursor**, **Cline**, **Roo Code**, **Codex CLI**, and OpenAI SDKs—via standalone in-process plugins (no server needed) or a self-hosted Node.js gateway with multi-account pooling.
+Use your eligible Google Gemini accounts in **Pi**, **OpenClaw**, **OpenCode**, **Claude Code**, **Cursor**, **Cline**, **Roo Code**, **Codex CLI**, **MCP clients**, **standalone Unix CLI**, and OpenAI SDKs—via standalone in-process plugins/CLI (no server needed) or a self-hosted Node.js gateway with multi-account pooling and native `POST /mcp`.
 
 [![CI](https://github.com/ShawTim/gemini-app2api/actions/workflows/ci.yml/badge.svg)](https://github.com/ShawTim/gemini-app2api/actions/workflows/ci.yml)
 [![pi-gemini-app on npm](https://img.shields.io/npm/v/pi-gemini-app?logo=npm&label=pi-gemini-app)](https://www.npmjs.com/package/pi-gemini-app)
+[![pi-gemini-app on Pi Packages](https://img.shields.io/badge/Pi%20Packages-pi--gemini--app-6366F1)](https://pi.dev/packages/pi-gemini-app?name=pi-gemini-app)
 [![openclaw-gemini-app on npm](https://img.shields.io/npm/v/openclaw-gemini-app?logo=npm&label=openclaw-gemini-app)](https://www.npmjs.com/package/openclaw-gemini-app)
+[![openclaw-gemini-app on ClawHub](https://img.shields.io/badge/ClawHub-openclaw--gemini--app-F97316)](https://clawhub.ai/shawtim/plugins/openclaw-gemini-app)
+[![opencode-gemini-app on npm](https://img.shields.io/npm/v/opencode-gemini-app?logo=npm&label=opencode-gemini-app)](https://www.npmjs.com/package/opencode-gemini-app)
+[![mcp-gemini-app on npm](https://img.shields.io/npm/v/mcp-gemini-app?logo=npm&label=mcp-gemini-app)](https://www.npmjs.com/package/mcp-gemini-app)
+[![gemini-app-cli on npm](https://img.shields.io/npm/v/gemini-app-cli?logo=npm&label=gemini-app-cli)](https://www.npmjs.com/package/gemini-app-cli)
 ![Node.js >= 22](https://img.shields.io/badge/node-%3E%3D22.0.0-339933?logo=nodedotjs&logoColor=white)
 ![Zero Runtime Dependencies](https://img.shields.io/badge/runtime%20dependencies-0-0A84FF)
 ![Docker Ready](https://img.shields.io/badge/docker-ready-2496ED?logo=docker&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748B)](LICENSE)
 
-**English** · [简体中文](README.zh-CN.md) · [繁體中文](README.zh.md) · [Quick Start](#quick-start) · [Connect Client](#connect-your-client) · [Models & Quota](#quota-consumption) · [Audit Log](#audit-log) · [API Reference](docs/API_SUPPORT.md) · [Operations](docs/OPERATIONS.md)
+**English** · [繁體中文](README.zh.md) · [简体中文](README.zh-CN.md) · [Quick Start](#quick-start) · [Connect Client](#connect-your-client) · [Models & Quota](#quota-consumption) · [API Reference](docs/API_SUPPORT.md) · [Operations](docs/OPERATIONS.md)
 
 </div>
 
@@ -26,22 +31,25 @@ Use your eligible Google Gemini accounts in **Pi**, **OpenClaw**, **Cursor**, **
 <a id="quick-start"></a>
 ## Quick Start
 
-### Path A — Standalone Native Plugins (No Server Required)
+### Path A — Standalone Native Plugins & CLI (No Server Required)
 
-![gemini-app2api — Zero-Dependency Native Extensions for Pi & OpenClaw](docs/assets/extensions-overview.jpg)
+![gemini-app2api — Zero-Dependency Native Extensions for Pi, OpenClaw, OpenCode, MCP & CLI](docs/assets/extensions-overview.jpg)
 
-<a id="pi-extension"></a><a id="openclaw-plugin"></a>
+<a id="pi-extension"></a><a id="openclaw-plugin"></a><a id="cli-package"></a>
 
-| Host | Install | Sign In & Quota | Guide |
+| Host | Install / Run | Sign In & Key Commands | Links & Guide |
 |---|---|---|---|
-| **Pi / GooeyPi** | `pi install npm:pi-gemini-app` | `/login gemini-app` · `/gemini-quota` | [`extensions/pi/README.md`](extensions/pi/README.md) |
-| **OpenClaw** | `openclaw plugins install npm:openclaw-gemini-app` *(or ClawHub)* | `openclaw models auth login --provider gemini-app` · `/usage` | [`extensions/openclaw/README.md`](extensions/openclaw/README.md) |
+| **Pi / GooeyPi** | `pi install npm:pi-gemini-app` | `/login gemini-app` · `/gemini-quota` | [npm](https://www.npmjs.com/package/pi-gemini-app) · [Pi Packages](https://pi.dev/packages/pi-gemini-app?name=pi-gemini-app) · [Guide](extensions/pi/README.md) |
+| **OpenClaw** | `openclaw plugins install openclaw-gemini-app` *(or `npm:openclaw-gemini-app`)* | `openclaw models auth login --provider gemini-app` · `/usage` | [npm](https://www.npmjs.com/package/openclaw-gemini-app) · [ClawHub](https://clawhub.ai/shawtim/plugins/openclaw-gemini-app) · [Guide](extensions/openclaw/README.md) |
+| **OpenCode** | V2: `opencode plugin add opencode-gemini-app` (V1: `"plugin": ["opencode-gemini-app"]` in `opencode.json`) | `/connect` (`gemini-app`) | [npm](https://www.npmjs.com/package/opencode-gemini-app) · [Guide](extensions/opencode/README.md) |
+| **Standalone MCP (stdio)** | `npx -y mcp-gemini-app` | `npx -y mcp-gemini-app login` · `quota` | [npm](https://www.npmjs.com/package/mcp-gemini-app) · [Guide](extensions/mcp/README.md) |
+| **Standalone CLI** | `npm i -g gemini-app-cli` *(or `npx -y gemini-app-cli ask "..."`)* | `gemini-app login` · `ask` · `search` · `--schema` · `--tools readonly` | [npm](https://www.npmjs.com/package/gemini-app-cli) · [Guide](extensions/cli/README.md) · [SKILL](extensions/cli/SKILL.md) |
 
-Both plugins run in-process over direct HTTP/2 (`15s` PING keepalives, `HTTPS_PROXY` support, 256 tools, parallel multimodal image uploads, automatic Free-tier `gemini-auto` filtering).
+All 5 standalone packages run in-process over direct single-account Google OAuth HTTP/2 (no gateway server required; `15s` PING keepalives, `HTTPS_PROXY` support, 256 tools, parallel multimodal image uploads, automatic Free-tier `gemini-auto` filtering). The standalone CLI (`gemini-app-cli`) is built for one-shot pipelines, CI, and bash-enabled coding agents—adding validated JSON Schema outputs (`--schema`), local file/image attachments (`-f`/`-i`), and an opt-in read-only workspace loop (`--tools readonly` with `read`/`grep`/`find`/`ls`, zero writes, zero shell execution).
 
-### Path B — Self-Hosted OpenAI-Compatible Gateway
+### Path B — Self-Hosted Multi-Account OpenAI-Compatible & MCP Gateway
 
-Requires **Node.js `>= 22`** (macOS / Linux / WSL2) or **Docker Compose**, plus a Google account with Gemini access (AI Studio API keys are a different service).
+Need **multi-account pooling, automatic failover, sticky sessions, or an Admin console**? Run the self-hosted gateway. Requires **Node.js `>= 22`** (macOS / Linux / Windows / WSL2) or **Docker Compose**, plus one or more Google accounts with Gemini access (AI Studio API keys are a different service).
 
 **Node.js:**
 
@@ -88,9 +96,10 @@ See [Operations Guide](docs/OPERATIONS.md#docker--linux-loopback-publishing--lin
 | Setting | Value |
 |---|---|
 | **Base URL** | `http://127.0.0.1:18989/v1` *(or `http://gateway:18989/v1` inside Compose / your HTTPS proxy URL)* |
-| **API Key** | Client key from **API keys** |
+| **MCP Endpoint** | `http://127.0.0.1:18989/mcp` *(Streamable HTTP; toggleable in Admin **Settings**; stdio bridge via `bin/gemini-gateway mcp`)* |
+| **API Key** | Client key from **API keys** *(authenticates both `/v1/*` and `/mcp`)* |
 | **Models** | `gemini-neon` *(flagship Pro; `gemini-argon` aliases here)*, `gemini-hydrogen` *(fast)*, `gemini-flash-lite` |
-| **Endpoints** | `GET /v1/models` · `POST /v1/chat/completions` · `POST /v1/responses` ([full contract](docs/API_SUPPORT.md)) |
+| **Endpoints** | `GET /v1/models` · `POST /v1/chat/completions` · `POST /v1/responses` · `POST /mcp` ([full contract](docs/API_SUPPORT.md)) |
 
 ```sh
 curl -fsS http://127.0.0.1:18989/v1/chat/completions \
@@ -100,8 +109,25 @@ curl -fsS http://127.0.0.1:18989/v1/chat/completions \
 ```
 
 <details>
-<summary><strong>Client Recipes — Codex CLI, Cursor, Cline / Roo Code, Cherry Studio, OpenAI SDKs</strong></summary>
+<summary><strong>Client Recipes — MCP (Claude Code / Cursor / Windsurf / VS Code), Codex CLI, Cline / Roo Code, Cherry Studio, OpenAI SDKs</strong></summary>
 
+- **MCP Clients (Streamable HTTP — Claude Code, Cursor, Windsurf, Cline)** — exposes `ask_gemini`, `gemini_search`, and `gemini_quota` backed by your gateway's multi-account pool (strict JSON, one-click copyable from Admin UI):
+  ```json
+  {
+    "mcpServers": {
+      "gemini-app": {
+        "type": "http",
+        "url": "http://127.0.0.1:18989/mcp",
+        "headers": {
+          "Authorization": "Bearer ${GEMINI_GATEWAY_KEY}"
+        }
+      }
+    }
+  }
+  ```
+  - **VS Code (`.vscode/mcp.json`):** use top-level `"servers"` instead of `"mcpServers"` with `"type": "http"`.
+  - **Codex CLI (`~/.codex/config.toml`):** use `[mcp_servers.gemini_app]` with `url = "http://127.0.0.1:18989/mcp"` and `bearer_token_env_var = "GEMINI_GATEWAY_KEY"`.
+  - **stdio-only MCP clients (e.g. Claude Desktop):** invoke your local `node /path/to/gemini-app2api/bin/gemini-gateway mcp` with `GEMINI_GATEWAY_URL` + `GEMINI_GATEWAY_API_KEY`, or use standalone [`extensions/mcp`](extensions/mcp/README.md).
 - **OpenAI Codex CLI (`~/.codex/config.toml`)** — native `/v1/responses` + namespace tools:
   ```toml
   model = "gemini-hydrogen" # or "gemini-neon"
@@ -161,20 +187,7 @@ Empirical `GetUsageInfo` observations on Gemini AI Pro accounts (`neon_pro_polic
 **Highlights:**
 - **Resilient HTTP/2 & Proxy Support:** `15s` HTTP/2 `PING` + TCP keepalives, zero-dependency `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` `CONNECT` tunneling, retryable `503 SERVER_SHUTDOWN` restarts, and bounded automatic recovery.
 - **Built for Long E2E & Agent Loops:** Up to `256` caller tool declarations (`512 KiB` / `16,384` nodes), structured outputs (`json_schema` / `json_object`), opt-in `native_search` citations, and parallel HTTP/2 multimodal image uploads (`256` images / `20 MiB` per image safety bounds + per-account in-memory `blobId` caching).
-- **Zero-Dependency Security & Trilingual Console:** `0700`/`0600` private state, `scrypt` admin auth, SHA-256 key vault, CSRF/Origin guards, live per-account × per-model telemetry, and **English / 简体中文 / 繁體中文** UI with automatic Simplified Chinese browser detection.
-
-<a id="audit-log"></a>
-## Audit Log & Operations Console (Fork Additions)
-
-This fork adds a zero-dependency persistent request/response audit module powered by Node.js 22 built-in `node:sqlite` (`/data/audit.db`, mode `0600`, WAL mode):
-
-- **Storage & Retention:** Two-table layout (`audit_meta` + `audit_body`) with lazy initialization, per-field size caps (`request_body` 256 KiB, `reply` 512 KiB, `tool_calls` 256 KiB, `error` 64 KiB), automatic hourly pruning (`GATEWAY_AUDIT_RETENTION_DAYS`, default `30` days, max `10,000` rows).
-- **Redaction:** Strips inline base64 media payloads (`data:image|audio|video;base64,...`) and redacts sensitive headers (`authorization`, `cookie`, `set-cookie`, `x-csrf-token`, `x-api-key`) before persistence.
-- **Admin Audit Page (`/admin/#audits`):**
-  - Multi-facet filtering (`q` keyword search, `status`, `model`, `account`, `issue`, `tools`) and keyset pagination (`before_id` / `after_id`).
-  - Right-side inspector drawer (`gw2api`-style) with summary KPI grid (`Status`, `Model / Served`, `Account`, `TTFB / Total`, `Tokens`, `Attempts / Tools`, `Issue / Finish`, `Req ID / Key FP`, `User-Agent`), `Blocks` / `MCP / Tools` / `Raw` tabs, Response-first / Request-below collapsible cards, role-colored left borders, DOM-safe Markdown rendering, and JSON syntax highlighting.
-  - Admin endpoints protected by session cookie + exact `Origin` + CSRF: `GET /admin/api/audits` (`?models=1` for facets), `GET /admin/api/audits/:id`, `DELETE /admin/api/audits/:id`, and `DELETE /admin/api/audits`.
-- **Trilingual UI (`English` / `简体中文` / `繁體中文`):** Adds `src/admin-v2/i18n-zh-cn.js` covering all Admin V2 labels and messages with automatic `zh-CN` detection and a dedicated `简中` toggle in the top toolbar.
+- **Zero-Dependency Security & Trilingual Console:** `0700`/`0600` private state, `scrypt` admin auth, SHA-256 key vault, CSRF/Origin guards, one-click `POST /mcp` toggle & quick-connect snippets, and live per-account × per-model telemetry (`English` / `繁體中文` / `简体中文`, zero prompt logging).
 
 ![Gemini App2API Operations Console — Dark Theme (synthetic demo data)](docs/assets/admin-v2-demo-dark-desktop.png)
 
@@ -195,6 +208,9 @@ This fork adds a zero-dependency persistent request/response audit module powere
 |---|---|
 | [Pi Extension (`extensions/pi/README.md`)](extensions/pi/README.md) | Standalone `pi-gemini-app` plugin for Pi Coding Agent & GooeyPi |
 | [OpenClaw Plugin (`extensions/openclaw/README.md`)](extensions/openclaw/README.md) | Standalone `openclaw-gemini-app` provider plugin for OpenClaw & ClawHub |
+| [OpenCode Plugin (`extensions/opencode/README.md`)](extensions/opencode/README.md) | Standalone `opencode-gemini-app` native provider plugin for OpenCode (Bun & Node) |
+| [MCP Server (`extensions/mcp/README.md`)](extensions/mcp/README.md) | Standalone stdio MCP server (`ask_gemini`, `gemini_search`, `gemini_quota`) |
+| [Standalone CLI (`extensions/cli/README.md`)](extensions/cli/README.md) | Non-interactive Unix CLI (`gemini-app-cli`) with `--schema`, `-f`/`-i`, `search`, and `--tools readonly` + bundled [SKILL.md](extensions/cli/SKILL.md) |
 | [API Support (`docs/API_SUPPORT.md`)](docs/API_SUPPORT.md) | Endpoints, tools, structured outputs, images, `native_search`, error codes |
 | [Operations (`docs/OPERATIONS.md`)](docs/OPERATIONS.md) | `.env` config, Docker Compose, TLS reverse proxy, `launchd`, troubleshooting |
 | [Completion Contract (`docs/COMPLETION_CONTRACT.md`)](docs/COMPLETION_CONTRACT.md) | Partial-output preservation, zero-output `GENERATION_FAILED`, agent loop safety |

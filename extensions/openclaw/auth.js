@@ -3,7 +3,7 @@ import {
   refreshNativeCredential as defaultRefreshNativeCredential,
 } from '../../native-wire/oauth-loopback.mjs';
 import { acceptGoogleMainTerms as defaultAcceptGoogleMainTerms } from '../../src/gateway/terms.mjs';
-import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota-transport.mjs';
+import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
 import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.mjs';
 import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src/gateway/oauth-identity.mjs';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.mjs';
@@ -27,17 +27,19 @@ export function createOpenClawAuthHandlers({
   startLoopbackLogin = defaultStartLoopbackLogin,
   refreshNativeCredential = defaultRefreshNativeCredential,
   acceptGoogleMainTerms = defaultAcceptGoogleMainTerms,
-  fetchGoogleUsageInfo = defaultFetchGoogleUsageInfo,
+  fetchGoogleSubscription,
+  fetchGoogleUsageInfo,
   decodeSubscription = defaultDecodeSubscription,
   identifyGoogleAccount = defaultIdentifyGoogleAccount,
   defaultProfile = DEFAULT_OAUTH_PROFILE,
   env = process.env,
 } = {}) {
+  const subscriptionFetch = fetchGoogleSubscription || fetchGoogleUsageInfo || defaultFetchGoogleSubscription;
   const piAuth = createGeminiOAuthAuth({
     startLoopbackLogin,
     refreshNativeCredential,
     acceptGoogleMainTerms,
-    fetchGoogleUsageInfo,
+    fetchGoogleSubscription: subscriptionFetch,
     decodeSubscription,
     defaultProfile,
     env,
@@ -45,7 +47,7 @@ export function createOpenClawAuthHandlers({
 
   async function detectSubscriptionTier(accessToken, { signal } = {}) {
     try {
-      const { payload } = await fetchGoogleUsageInfo(accessToken, { signal, timeoutMs: 8000 });
+      const { payload } = await subscriptionFetch(accessToken, { signal, timeoutMs: 8000 });
       const sub = decodeSubscription(payload);
       return typeof sub?.tier === 'string' && sub.tier ? sub.tier : 'unknown';
     } catch {
@@ -76,11 +78,17 @@ export function createOpenClawAuthHandlers({
     signal?.addEventListener('abort', onAbort, { once: true });
 
     try {
+      const authUrl = typeof session?.authorizationUrl === 'string' && session.authorizationUrl.trim()
+        ? session.authorizationUrl.trim()
+        : '';
+      if (!authUrl) {
+        throw new Error('OAuth loopback login did not return an authorization URL');
+      }
       const progress = ctx?.prompter?.progress?.('Waiting for Google sign-in…');
       try {
         if (ctx?.isRemote) {
           await ctx?.prompter?.note?.(
-            `Open this URL in your browser to sign in with Google:\n\n${session.url}\n\nAfter sign-in, copy the full localhost redirect URL from your browser address bar and paste it below.`,
+            `Open this URL in your browser to sign in with Google:\n\n${authUrl}\n\nAfter sign-in, copy the full localhost redirect URL from your browser address bar and paste it below.`,
             'Google Gemini OAuth (Remote)',
           );
           if (typeof ctx?.prompter?.text === 'function') {
@@ -95,43 +103,51 @@ export function createOpenClawAuthHandlers({
           }
         } else {
           await ctx?.prompter?.note?.(
-            `Opening Google sign-in in your browser…\nIf it does not open automatically, visit:\n${session.url}`,
+            `Opening Google sign-in in your browser…\nIf it does not open automatically, visit:\n${authUrl}`,
             'Google Gemini OAuth',
           );
           try {
-            await ctx?.openUrl?.(session.url);
+            await ctx?.openUrl?.(authUrl);
           } catch {
             // Browser launch can fail in headless/restricted shells; URL was already shown above.
           }
         }
 
         const tokens = await session.done;
-        if (!tokens?.accessToken) {
-          throw new Error('OAuth login did not return an access token');
+        if (!tokens || typeof tokens.refreshToken !== 'string' || !tokens.refreshToken) {
+          throw new Error('Google OAuth login did not return a refresh token');
+        }
+        ctx?.assertCurrent?.();
+
+        progress?.update?.('Exchanging scoped Gemini access token…');
+        const scoped = await refreshNativeCredential(config, tokens.refreshToken, { signal });
+        if (!scoped?.accessToken) {
+          throw new Error('OAuth scoped token exchange did not return an access token');
         }
         ctx?.assertCurrent?.();
 
         progress?.update?.('Verifying Gemini account & subscription…');
         try {
-          await acceptGoogleMainTerms(tokens.accessToken, { signal, timeoutMs: 15000 });
+          await acceptGoogleMainTerms(scoped.accessToken, { signal, timeoutMs: 15000 });
         } catch {
           // Non-fatal: accounts with already-accepted terms continue normally.
         }
 
         const [subscriptionTier, email] = await Promise.all([
-          detectSubscriptionTier(tokens.accessToken, { signal }),
-          detectAccountEmail(tokens.accessToken),
+          detectSubscriptionTier(scoped.accessToken, { signal }),
+          detectAccountEmail(scoped.accessToken),
         ]);
-        const expires = computeExpiresAtMs(tokens.expiresInSeconds);
+        const expires = computeExpiresAtMs(scoped.expiresInSeconds ?? tokens.expiresInSeconds);
         const profileId = buildProfileId(email);
         const credential = {
           type: 'oauth',
           provider: PROVIDER_ID,
-          access: tokens.accessToken,
-          refresh: tokens.refreshToken || '',
+          access: scoped.accessToken,
+          refresh: scoped.refreshToken || tokens.refreshToken,
           expires,
           ...(email ? { email } : {}),
           subscriptionTier,
+          ...(subscriptionTier !== 'unknown' ? { subscriptionRpc: 'GetUserStatus' } : {}),
         };
         const defaultModel =
           subscriptionTier === 'free'
@@ -173,23 +189,26 @@ export function createOpenClawAuthHandlers({
       throw new Error('Missing Google Gemini OAuth refresh token; run `openclaw models auth login --provider gemini-app`.');
     }
     const config = resolveOAuthConfig({ defaultProfile, env });
-    const refreshed = await refreshNativeCredential(cred.refresh, config);
+    const refreshed = await refreshNativeCredential(config, cred.refresh);
     if (!refreshed?.accessToken) {
       throw new Error('OAuth refresh did not return an access token');
     }
     const detectedTier = await detectSubscriptionTier(refreshed.accessToken);
-    const subscriptionTier =
-      detectedTier !== 'unknown'
-        ? detectedTier
-        : (typeof cred.subscriptionTier === 'string' && cred.subscriptionTier ? cred.subscriptionTier : 'unknown');
+    const verifiedPrior =
+      cred.subscriptionRpc === 'GetUserStatus' && typeof cred.subscriptionTier === 'string' && cred.subscriptionTier
+        ? cred.subscriptionTier
+        : 'unknown';
+    const subscriptionTier = detectedTier !== 'unknown' ? detectedTier : verifiedPrior;
+    const { subscriptionRpc: _oldRpc, ...rest } = cred;
     return {
-      ...cred,
+      ...rest,
       type: 'oauth',
       provider: cred.provider || PROVIDER_ID,
       access: refreshed.accessToken,
       refresh: refreshed.refreshToken || cred.refresh,
       expires: computeExpiresAtMs(refreshed.expiresInSeconds),
       subscriptionTier,
+      ...(subscriptionTier !== 'unknown' ? { subscriptionRpc: 'GetUserStatus' } : {}),
     };
   }
 

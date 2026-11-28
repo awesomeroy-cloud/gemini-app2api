@@ -4,6 +4,8 @@ import crypto from "node:crypto";
 import net from "node:net";
 import { TextDecoder } from "node:util";
 import * as protocol from "../native-provider.mjs";
+import { CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from "../openai-contract.mjs";
+import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
 import { Security } from "./security.mjs";
 import { openDirectTurn } from "./native-transport.mjs";
 import { Accounts } from "./accounts.mjs";
@@ -15,16 +17,39 @@ import { safeNativeEvidence } from "./native-evidence.mjs";
 import { RequestResumption } from './request-resumption.mjs';
 import { QuotaRefreshJobs } from './quota-refresh-jobs.mjs';
 import { NativeDiagnostic, observeNative } from './native-diagnostic.mjs';
+import { createRequestTimings } from './request-timings.mjs';
 import { createResponseDelivery } from './response-delivery.mjs';
 import { AuditStore, extractClientIp } from './audit-store.mjs';
 import { estimateUsage } from '../openai-usage.mjs';
+import {
+  SUPPORTED_MCP_PROTOCOL_VERSIONS,
+  buildMcpToolDefinitions,
+  createMcpDispatcher,
+  createCaptureResponse,
+  normalizeAskGeminiArgs,
+  normalizeGeminiSearchArgs,
+  formatMcpCitationsMarkdown,
+  formatGatewayPoolQuotaSummary,
+  jsonRpcError,
+} from './mcp-core.mjs';
 const uiRoot = new URL("../admin-v2/", import.meta.url);
+function readPackageVersion() {
+  try {
+    const raw = JSON.parse(
+      fs.readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
+    );
+    const v = typeof raw?.version === "string" ? raw.version.trim() : "";
+    return v || "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
+const PACKAGE_VERSION = readPackageVersion();
 const assets = new Map([
   ["/admin", "index.html"],
   ["/admin/", "index.html"],
   ["/admin/index.html", "index.html"],
   ["/admin/app.js", "app.js"],
-  ["/admin/i18n-zh-cn.js", "i18n-zh-cn.js"],
   ["/admin/styles.css", "styles.css"],
 ]);
 const sensitiveMethods = new Set(["POST", "PATCH", "DELETE", "PUT"]);
@@ -189,7 +214,7 @@ export function errorPayload(error) {
   const previousRequestId = typeof error?.previousRequestId === "string" && /^req_[A-Za-z0-9_-]{1,80}$/.test(error.previousRequestId) ? error.previousRequestId : null;
   const toolReason = error?.nativeEvidence?.toolProtocolReason ?? error?.toolProtocolReason;
   const toolProtocolReason = (code === 'MALFORMED_TOOL_CALL' || previousCode === 'MALFORMED_TOOL_CALL') &&
-    ['opening_fence', 'closing_fence'].includes(toolReason) ? toolReason : null;
+    ['opening_fence', 'closing_fence', 'hallucinated_caller_result'].includes(toolReason) ? toolReason : null;
   const terminal = code === 'GENERATION_FAILED' && error?.terminalNoOutput === true;
   const param =
     typeof error?.param === "string" &&
@@ -199,6 +224,7 @@ export function errorPayload(error) {
   return {
     error: {
       message: terminal ? 'Generation ended without output. Gateway recovery is exhausted; this turn has failed.'
+        : code === 'MALFORMED_TOOL_CALL' && toolProtocolReason === 'hallucinated_caller_result' ? `${code}: upstream emitted a synthetic caller tool result marker. No tool call was released.`
         : code === 'MALFORMED_TOOL_CALL' && toolProtocolReason ? `${code}: invalid ${toolProtocolReason} layout. No tool call was released.`
         : code === 'UNSUPPORTED_PARAMETER' && param ? `UNSUPPORTED_PARAMETER: ${param}`
         : code === 'UNSUPPORTED_MODEL' ? 'UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)'
@@ -227,7 +253,7 @@ function json(res, value, status = 200) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(value));
 }
-async function readJson(req, limit) {
+async function readJson(req, limit, { distinguishNonObject = false, budget = null } = {}) {
   if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? ""))
     throw fault("JSON_CONTENT_TYPE_REQUIRED", 415);
   const chunks = [];
@@ -238,24 +264,29 @@ async function readJson(req, limit) {
       req.resume();
       throw fault("REQUEST_TOO_LARGE", 413);
     }
+    if (budget && !budget.reserve(chunk.length)) {
+      req.resume();
+      throw fault("GATEWAY_BUSY", 429);
+    }
     chunks.push(chunk);
   }
+  let text;
+  let value;
   try {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(
-        Buffer.concat(chunks),
-      ),
-      value = JSON.parse(text);
-    if (!value || typeof value !== "object" || Array.isArray(value))
-      throw Error();
-    // Two different measurements. The usage estimator works in characters; an
-    // operator-facing byte limit must compare UTF-8 bytes, otherwise non-ASCII input
-    // is undercounted by up to 3x. `length` is the raw received body byte count.
-    Object.defineProperty(value, "__promptChars", { value: text.length, enumerable: false });
-    Object.defineProperty(value, "__promptBytes", { value: length, enumerable: false });
-    return value;
+    text = new TextDecoder("utf-8", { fatal: true }).decode(
+      Buffer.concat(chunks),
+    );
+    value = JSON.parse(text);
   } catch {
     throw fault("INVALID_JSON");
   }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw fault(distinguishNonObject ? "INVALID_REQUEST" : "INVALID_JSON");
+  }
+  // An operator-facing byte limit must compare UTF-8 bytes, otherwise non-ASCII input
+  // is undercounted by up to 3x. `length` is the raw received body byte count.
+  Object.defineProperty(value, "__promptBytes", { value: length, enumerable: false });
+  return value;
 }
 function only(obj, keys) {
   const unexpected = Object.keys(obj).find((k) => !keys.includes(k));
@@ -282,6 +313,8 @@ export function createGateway({
   publicOrigin = null,
   callbackPort = 18765,
   callbackHost = "127.0.0.1",
+  keepaliveHeadersDelayMs = 45000,
+  maxInFlightBodyBytes = null,
 } = {}) {
   if (!store) throw new TypeError("store required");
   const normalizedProbeHosts = parseProbeHosts(probeHosts);
@@ -289,6 +322,7 @@ export function createGateway({
     requests = [],
     audit = [];
   let active = 0,
+    inFlightBodyBytes = 0,
     totalRequests = 0,
     totalErrors = 0,
     closing = false,
@@ -361,7 +395,7 @@ export function createGateway({
           ? times[Math.min(times.length - 1, Math.floor(times.length * p))]
           : 0;
     return {
-      version: "1.5.3",
+      version: PACKAGE_VERSION,
       uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
       mode: "native-direct",
       toolProtocol: "prompt",
@@ -394,30 +428,39 @@ export function createGateway({
       keyCount: store.listKeys().filter((k) => !k.revokedAt).length,
     };
   };
+  function assertPromptByteLimit(body) {
+    const promptLimit = store.settings().maxPromptBytes;
+    if (
+      Number.isSafeInteger(promptLimit) &&
+      promptLimit > 0 &&
+      Number.isInteger(body?.__promptBytes) &&
+      body.__promptBytes > promptLimit
+    ) {
+      throw fault("PROMPT_SIZE_LIMIT", 413);
+    }
+  }
   async function execute(
     req,
     res,
     body,
-    { owner, route, playground = false, accountTestId = null, onEnterExecute = null } = {},
+    { owner, route, playground = false, mcp = false, accountTestId = null, canonical: preNormalized = null, identity: preIdentity = null, onEnterExecute = null } = {},
   ) {
     if (req.aborted || res.destroyed) return;
-    const canonical =
-      route === "responses"
-        ? protocol.normalizeResponsesRequest(body).body
-        : protocol.normalizeChatRequest(body);
+    // A conversation can grow past the point where the upstream finishes the turn at all.
+    // Rejecting it up front turns a 70-200 s dead wait into an immediate, explicit answer.
+    // Disabled by default (0).
+    assertPromptByteLimit(body);
     const settings = store.settings();
+    if (active >= settings.maxConcurrent) throw fault("GATEWAY_BUSY", 429);
+    const canonical =
+      preNormalized ??
+      (route === "responses"
+        ? protocol.normalizeResponsesRequest(body).body
+        : protocol.normalizeChatRequest(body));
     if (settings.allowRemoteImages !== true && canonical.messages.some(message =>
       Array.isArray(message.content) && message.content.some(part =>
         part.type === "image_url" && /^https?:/i.test(part.image_url.url))))
       throw fault("REMOTE_IMAGES_DISABLED", 403);
-    // A conversation can grow past the point where the upstream finishes the turn at all.
-    // Rejecting it up front turns a 70-200 s dead wait into an immediate, explicit answer.
-    // Disabled by default (0).
-    const promptLimit = settings.maxPromptBytes;
-    if (Number.isSafeInteger(promptLimit) && promptLimit > 0 &&
-      Number.isInteger(body.__promptBytes) && body.__promptBytes > promptLimit)
-      throw fault("PROMPT_SIZE_LIMIT", 413);
-    if (active >= settings.maxConcurrent) throw fault("GATEWAY_BUSY", 429);
     const outputStreaming = !playground && body.stream === true;
     let hardDestroyTimer = null;
     const controller = new AbortController(),
@@ -439,11 +482,17 @@ export function createGateway({
       }, settings.timeoutMs + 1000);
     timer.unref();
     controllers.add(controller);
+    const requestTimings = createRequestTimings();
     const delivery = createResponseDelivery(res, { route, stream: outputStreaming, model: canonical.model,
       thinkingLevel: canonical.thinking_level, reasoningEffort: canonical.reasoning_effort ?? canonical.reasoning?.effort,
+      ignoredTokenParameters: ['max_tokens', 'max_completion_tokens'].filter(key => canonical[key] !== undefined),
       includeUsage: body.stream_options?.include_usage === true, parallelToolCalls: canonical.parallel_tool_calls ?? true,
-      promptChars: body.__promptChars, deferEmptyStart: !playground && !accountTestId && !canonical.native_search,
-      signal: controller.signal, writeTimeoutMs: Math.min(settings.timeoutMs, 30000) });
+      responseToolIdentities: canonical[RESPONSE_TOOL_IDENTITIES],
+      promptChars: canonical[CANONICAL_PROMPT_CHARS] ?? 0, imageCount: canonical[CANONICAL_IMAGE_COUNT] ?? 0,
+      deferEmptyStart: !playground && !accountTestId && !canonical.native_search,
+      signal: controller.signal, writeTimeoutMs: Math.min(settings.timeoutMs, 30000),
+      keepaliveHeadersDelayMs: route === 'chat' ? keepaliveHeadersDelayMs : 0,
+      onFirstPublishedText: () => observeNative(requestTimings, 'markFirstPublishedText') });
     let resolveInFlight;
     const inFlightPromise = new Promise((r) => { resolveInFlight = r; });
     inFlightTasks.add(inFlightPromise);
@@ -487,7 +536,7 @@ export function createGateway({
     if (req.aborted || res.destroyed) disconnect();
     try {
       const publicRequest = !accountTestId && !playground;
-      identity = publicRequest ? resolveSessionIdentity(req.headers, canonical) : { sessionId: undefined, source: "admin" };
+      identity = publicRequest ? (preIdentity ?? resolveSessionIdentity(req.headers, canonical)) : { sessionId: undefined, source: "admin" };
       const sid = identity.sessionId;
       description = describeRequest(canonical);
       if (publicRequest && canonical.model === 'gemini-neon' && !canonical.native_search)
@@ -504,24 +553,33 @@ export function createGateway({
           res.setHeader("X-Gemini-Failover-Count", String(providerAttempts - 1));
           if (context.responseSessionId) res.setHeader('X-Session-ID', context.responseSessionId);
           if (context.failoverReason) res.setHeader("X-Gemini-Failover-Reason", context.failoverReason);
+          if (providerFailures.length) res.setHeader('X-Gemini-Recovery-Errors', [...new Set(providerFailures.map(f => f.code))].join(','));
         }
-        try { return await provider.runTurn(acc, canonical, event => {
-          if (firstByteAt === null && (event?.content || event?.text || event?.delta || event?.calls?.length || event?.call)) firstByteAt = Date.now();
-          return delivery.accept(event);
-        }, { ...context, timeoutMs: settings.timeoutMs,
-          incrementalOutput: true, outputMode: outputStreaming ? 'stream' : 'buffered',
-          getOutputCommitState: delivery.outputCommitState,
-          ...(attemptDiagnostic ? { nativeDiagnostic: attemptDiagnostic } : {}) }); }
+        let attemptTiming = null;
+        try { attemptTiming = requestTimings.startAttempt(); } catch {}
+        try {
+          const turnResult = await provider.runTurn(acc, canonical, event => {
+            if (firstByteAt === null && (event?.content || event?.text || event?.delta || event?.calls?.length || event?.call)) firstByteAt = Date.now();
+            return delivery.accept(event);
+          }, { ...context, timeoutMs: settings.timeoutMs,
+            preNormalized: true, incrementalOutput: true, deferToolCalls: true, outputMode: outputStreaming ? 'stream' : 'buffered',
+            getOutputCommitState: delivery.outputCommitState,
+            ...(attemptTiming ? { timing: attemptTiming } : {}),
+            ...(attemptDiagnostic ? { nativeDiagnostic: attemptDiagnostic } : {}) });
+          observeNative(attemptTiming, 'finish', true);
+          return turnResult;
+        }
         catch (error) {
-          // Only content the caller actually received commits this turn. A held
-          // tiny prefix is still replaceable by one retry.
-          error.responseStarted = res.headersSent === true || delivery.publishedBytes > 0 || delivery.callCount > 0 || res.destroyed === true;
-          if (!error.responseStarted && !error.unverifiedOutput && !error.postOutputIdleStall && delivery.retryableShortfall) error.shortOutput = true;
+          observeNative(attemptTiming, 'finish', false);
+          // Delivery owns the cross-attempt commit boundary: a held tiny prefix
+          // or comment-only SSE keepalive header is still replaceable without splicing output.
+          const disposition = delivery.attemptDisposition(error);
+          error.responseStarted = disposition.replayBlocked;
+          if (disposition.shortOutput) error.shortOutput = true;
           const evidence = safeNativeEvidence(error.nativeEvidence);
           const failure = { accountId: acc, status: Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 502,
             code: errorPayload(error).error.code, ...(evidence ? { nativeEvidence: evidence } : {}) };
           providerFailures.push(failure);
-          if (!res.headersSent) res.setHeader('X-Gemini-Recovery-Errors', [...new Set(providerFailures.map(f => f.code))].join(','));
           if (evidence) try {
             accounts.recordUpstreamError(acc, { at: Date.now(), status: failure.status, code: failure.code,
               model: canonical.model, nativeEvidence: evidence });
@@ -593,7 +651,7 @@ export function createGateway({
       if (!playground && !accountTestId && !canonical.native_search && providerAttempts > 0 &&
           NO_OUTPUT_FAILURES.has(error.code) && !delivery.hasContent &&
           !error.partialResult?.content?.length && !error.partialResult?.calls?.length &&
-          !res.headersSent && !res.destroyed && !res.writableEnded &&
+          !res.destroyed && !res.writableEnded &&
           controller.signal.reason?.code !== 'CLIENT_DISCONNECTED') {
         // Codex treats HTTP422 as a reconnectable Responses stream failure;
         // its terminal HTTP400 path is required. Keep server_error + upstream cause.
@@ -601,9 +659,15 @@ export function createGateway({
         const terminal = Object.assign(fault('GENERATION_FAILED', terminalStatus), {
           terminalNoOutput: true, upstreamCode: errorCode, upstreamStatus: status, nativeEvidence,
         });
-        status = terminalStatus; errorCode = terminal.code; outputIncomplete = true; res.incomplete = true;
-        res.setHeader('X-Should-Retry', 'false');
-        throw terminal;
+        if (!res.headersSent) {
+          status = terminalStatus; errorCode = terminal.code; outputIncomplete = true; res.incomplete = true;
+          res.setHeader('X-Should-Retry', 'false');
+          throw terminal;
+        }
+        if (delivery.keepaliveOnlyHeaders) {
+          error = terminal;
+          errorCode = terminal.code;
+        }
       }
       let interrupted = false;
       try {
@@ -629,16 +693,20 @@ export function createGateway({
       if (hardDestroyTimer !== null) clearTimeout(hardDestroyTimer);
       req.off("aborted", disconnect);
       res.off("close", disconnect);
+      delivery.close();
+      const timings = requestTimings.snapshot();
       requests.unshift({
         id,
         at,
         path: accountTestId ? "/admin/api/accounts/test" : playground
           ? "/admin/api/playground"
+          : mcp ? "/mcp"
           : `/v1/${route === "responses" ? "responses" : "chat/completions"}`,
         model: canonical.model ?? "gemini-neon",
         accountId,
         status,
-        durationMs: Date.now() - at,
+        durationMs: timings.totalMs,
+        timings,
         errorCode,
         ...(controller.signal.aborted ? { cancellationSource: controller.signal.reason?.code === 'REQUEST_DEADLINE' ? 'request_deadline'
           : controller.signal.reason?.code === 'SERVER_SHUTDOWN' ? 'server_shutdown' : 'client_disconnect' } : {}),
@@ -662,10 +730,12 @@ export function createGateway({
         const chunks = delivery.chunkCount;
         const reqPath = accountTestId ? "/admin/api/accounts/test" : playground
           ? "/admin/api/playground"
+          : mcp ? "/mcp"
           : `/v1/${route === "responses" ? "responses" : "chat/completions"}`;
         const accountLabel = accountId ? (accounts.list().find((a) => a.id === accountId)?.label || accountId) : "";
         const usage = estimateUsage({
-          promptChars: Number.isFinite(body.__promptChars) ? body.__promptChars : 0,
+          promptChars: canonical[CANONICAL_PROMPT_CHARS] ?? 0,
+          imageCount: canonical[CANONICAL_IMAGE_COUNT] ?? 0,
           outputBytes: Buffer.byteLength(capturedReply, "utf8"),
         });
         const finishReason = status >= 400 ? "error" : outputIncomplete ? "incomplete" : capturedToolCalls.length ? "tool_calls" : "stop";
@@ -735,6 +805,37 @@ export function createGateway({
     let enteredExecute = false;
     let parsedBody = null;
     let apiOwner = "";
+    let reservedBodyBytes = 0;
+    let transferredBodyBudget = false;
+    const bodyBudget = {
+      reserve(n) {
+        const limit = Number.isSafeInteger(maxInFlightBodyBytes) && maxInFlightBodyBytes > 0
+          ? maxInFlightBodyBytes
+          : Math.max(256 * 1024 * 1024, store.settings().maxBodyBytes * 2);
+        if (inFlightBodyBytes + n > limit) return false;
+        inFlightBodyBytes += n;
+        reservedBodyBytes += n;
+        return true;
+      },
+      release() {
+        if (!transferredBodyBudget && reservedBodyBytes > 0) {
+          inFlightBodyBytes = Math.max(0, inFlightBodyBytes - reservedBodyBytes);
+          reservedBodyBytes = 0;
+        }
+      },
+      transfer() {
+        if (transferredBodyBudget) return () => {};
+        transferredBodyBudget = true;
+        let held = reservedBodyBytes;
+        reservedBodyBytes = 0;
+        return () => {
+          if (held > 0) {
+            inFlightBodyBytes = Math.max(0, inFlightBodyBytes - held);
+            held = 0;
+          }
+        };
+      },
+    };
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
@@ -788,7 +889,7 @@ export function createGateway({
           : [expected.origin],
       );
       const p = url.pathname;
-      const isApiRoute = p.startsWith("/v1/");
+      const isApiRoute = p.startsWith("/v1/") || p === "/mcp";
       const isProbeRoute =
         req.method === "GET" && (p === "/health" || p === "/ready");
       if (isProbeRoute) {
@@ -803,7 +904,7 @@ export function createGateway({
       if (req.method === "GET" && p === "/health")
         return json(res, {
           status: "ok",
-          version: "1.5.3",
+          version: PACKAGE_VERSION,
           mode: "native-direct",
           toolProtocol: "prompt",
           liveValidation: !allowFailover && !pool.allowQuotaFailover && !pool.allowEmptyResponseFailover && !pool.allowAutomaticRecovery,
@@ -845,7 +946,7 @@ export function createGateway({
           "Content-Type": filename.endsWith(".html")
             ? "text/html; charset=utf-8"
             : filename.endsWith(".js")
-              ? "application/javascript; charset=utf-8"
+              ? "text/javascript; charset=utf-8"
               : "text/css; charset=utf-8",
         });
         res.end(bytes);
@@ -1114,7 +1215,7 @@ export function createGateway({
           return json(res, { ok: true });
         }
         if (p === "/admin/api/playground" && req.method === "POST") {
-          const b = await readJson(req, store.settings().maxBodyBytes);
+          const b = await readJson(req, store.settings().maxBodyBytes, { budget: bodyBudget });
           if (req.aborted || res.destroyed) return;
           return await execute(req, res, b, {
             owner: "admin-playground",
@@ -1129,44 +1230,255 @@ export function createGateway({
         apiOwner = owner;
         if (url.search) throw fault("UNSUPPORTED_QUERY_PARAMETER");
         if (p === "/v1/models" && req.method === "GET") {
-          const contextWindows = {
-            "gemini-neon": 512000,
-            "gemini-hydrogen": 512000,
-          };
           return json(res, {
             object: "list",
-            data: protocol.NATIVE_MODELS.map((id) => ({
-              id,
-              object: "model",
-              created: 0,
-              owned_by: "google",
-              // Advisory gateway budget, not a measured upstream token limit.
-              ...(Object.hasOwn(contextWindows, id)
-                ? { context_window: contextWindows[id] }
-                : {}),
-            })),
+            data: protocol.NATIVE_MODELS.map((id) => {
+              const spec = protocol.MODEL_SPECS[id];
+              return {
+                id,
+                object: "model",
+                created: 0,
+                owned_by: "google",
+                // Advisory gateway budget, not a measured upstream token limit.
+                ...(spec?.advertiseContextWindow
+                  ? { context_window: spec.contextWindow }
+                  : {}),
+              };
+            }),
           });
         }
         if (
           req.method === "POST" &&
           ["/v1/chat/completions", "/v1/responses"].includes(p)
         ) {
-          const body = await readJson(req, store.settings().maxBodyBytes);
+          const settings = store.settings();
+          const body = await readJson(req, settings.maxBodyBytes, { budget: bodyBudget });
           parsedBody = body;
           if (req.aborted || res.destroyed) return;
+          assertPromptByteLimit(body);
           const route = p.endsWith('responses') ? 'responses' : 'chat';
           const markEntered = () => { enteredExecute = true; };
-          if (allowAutomaticRecovery) {
-            const canonical = route === 'responses' ? protocol.normalizeResponsesRequest(body).body : protocol.normalizeChatRequest(body);
-            const { sessionId } = resolveSessionIdentity(req.headers, canonical);
-            if (sessionId !== undefined) return await resumption.run({ req, res, owner, sessionId, route, body }, async (input, output) => {
-              try { await execute(input, output, body, { owner, route, onEnterExecute: markEntered }); }
+          const bodyScope = allowAutomaticRecovery ? resumption.scopeBody(body) : null;
+          // Check resumption followers before rejecting busy slots, and reject new
+          // overloaded requests before expensive schema/image normalization.
+          const explicitIdentity = resolveSessionIdentity(req.headers, null);
+          const runResumableLeader = (input, output, opts) => {
+            const releaseLeaderBody = bodyBudget.transfer();
+            return (async () => {
+              try { await execute(input, output, body, { ...opts, onEnterExecute: markEntered }); }
               catch (error) { if (output.headersSent) { output.incomplete = true; output.end(); } else { output.discard(); json(output, errorPayload(error), Number.isInteger(error.status) ? error.status : 500); } }
-            });
+              finally { releaseLeaderBody(); }
+            })();
+          };
+          if (
+            allowAutomaticRecovery &&
+            resumption.size > 0 &&
+            explicitIdentity.sessionId !== undefined &&
+            resumption.has({ owner, sessionId: explicitIdentity.sessionId, route, body, bodyScope })
+          ) {
+            return await resumption.run({ req, res, owner, sessionId: explicitIdentity.sessionId, route, body, bodyScope }, (input, output) =>
+              runResumableLeader(input, output, { owner, route }));
           }
-          return await execute(req, res, body, { owner, route, onEnterExecute: markEntered });
+          const maybePiResumptionFollower =
+            allowAutomaticRecovery &&
+            resumption.size > 0 &&
+            explicitIdentity.sessionId === undefined &&
+            typeof body.prompt_cache_key === 'string' &&
+            body.prompt_cache_key.length > 0 &&
+            resumption.hasBodyCandidate({ owner, route, body, bodyScope });
+          if (active >= settings.maxConcurrent && !maybePiResumptionFollower) {
+            throw fault("GATEWAY_BUSY", 429);
+          }
+          const canonical = route === 'responses'
+            ? protocol.normalizeResponsesRequest(body).body
+            : protocol.normalizeChatRequest(body);
+          const identity = explicitIdentity.sessionId !== undefined
+            ? explicitIdentity
+            : resolveSessionIdentity(req.headers, canonical);
+          if (allowAutomaticRecovery && identity.sessionId !== undefined) {
+            if (active >= settings.maxConcurrent && !resumption.has({ owner, sessionId: identity.sessionId, route, body, bodyScope })) {
+              throw fault("GATEWAY_BUSY", 429);
+            }
+            return await resumption.run({ req, res, owner, sessionId: identity.sessionId, route, body, bodyScope }, (input, output) =>
+              runResumableLeader(input, output, { owner, route, canonical, identity }));
+          }
+          if (active >= settings.maxConcurrent) throw fault("GATEWAY_BUSY", 429);
+          return await execute(req, res, body, { owner, route, canonical, identity, onEnterExecute: markEntered });
         }
         throw fault("UNSUPPORTED_ENDPOINT", 404);
+      }
+      if (p === "/mcp") {
+        // DNS-rebinding defense per MCP Streamable HTTP spec: allow absent Origin
+        // (native CLI/HTTP clients), reject untrusted browser Origins.
+        const originHeader = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+        if (originHeader && !adminAllowedOrigins.has(originHeader)) {
+          throw fault("ORIGIN_REJECTED", 403);
+        }
+        const owner = security.apiOwner(req);
+        if (store.settings().mcpEnabled === false) {
+          throw fault("MCP_DISABLED", 403);
+        }
+        if (url.search) throw fault("UNSUPPORTED_QUERY_PARAMETER");
+        if (req.method !== "POST") {
+          res.setHeader("Allow", "POST");
+          return json(res, errorPayload(fault("METHOD_NOT_ALLOWED", 405)), 405);
+        }
+        const mcpProtoHeader = typeof req.headers["mcp-protocol-version"] === "string"
+          ? req.headers["mcp-protocol-version"].trim()
+          : "";
+        if (mcpProtoHeader && !SUPPORTED_MCP_PROTOCOL_VERSIONS.includes(mcpProtoHeader)) {
+          return json(res, errorPayload(fault("UNSUPPORTED_MCP_PROTOCOL_VERSION", 400)), 400);
+        }
+        let rpcMessage;
+        try {
+          rpcMessage = await readJson(req, store.settings().maxBodyBytes, { distinguishNonObject: true, budget: bodyBudget });
+        } catch (err) {
+          if (err?.code === "INVALID_JSON") {
+            return json(res, jsonRpcError(null, -32700, "Parse error"), 200);
+          }
+          if (err?.code === "INVALID_REQUEST") {
+            return json(res, jsonRpcError(null, -32600, "Invalid Request"), 200);
+          }
+          throw err;
+        }
+        if (req.aborted || res.destroyed) return;
+        const rawMcpBytes = typeof rpcMessage?.__promptBytes === "number" ? rpcMessage.__promptBytes : 0;
+        const assertMcpPromptLimit = () => {
+          const limit = store.settings().maxPromptBytes;
+          if (limit > 0 && rawMcpBytes > limit) {
+            throw Object.assign(
+              new Error(`MCP request body (${rawMcpBytes} bytes) exceeds maxPromptBytes (${limit} bytes)`),
+              { code: "PROMPT_SIZE_LIMIT", status: 413 },
+            );
+          }
+        };
+        const runGatewayChatTool = async (chatPayload, signal) => {
+          const capture = createCaptureResponse();
+          const onAbort = () => capture.destroy();
+          signal?.addEventListener("abort", onAbort, { once: true });
+          const serialized = JSON.stringify(chatPayload);
+          const payloadWithBytes = { ...chatPayload, stream: false };
+          Object.defineProperty(payloadWithBytes, "__promptBytes", {
+            value: Math.max(rawMcpBytes, Buffer.byteLength(serialized, "utf8")),
+            enumerable: false,
+            configurable: true,
+          });
+          try {
+            await execute(req, capture, payloadWithBytes, { owner, route: "chat", mcp: true });
+          } finally {
+            signal?.removeEventListener("abort", onAbort);
+          }
+          const rawText = capture.bodyText();
+          const parsed = rawText ? JSON.parse(rawText) : null;
+          if (capture.statusCode >= 400) {
+            const code = parsed?.error?.code || `GATEWAY_HTTP_${capture.statusCode}`;
+            const msg = parsed?.error?.message || `Gateway returned HTTP ${capture.statusCode}`;
+            throw Object.assign(new Error(msg), { code, status: capture.statusCode });
+          }
+          const msg = parsed?.choices?.[0]?.message;
+          const incomplete = parsed?.status === "incomplete" || Boolean(parsed?.error);
+          return {
+            content: typeof msg?.content === "string" ? msg.content : "",
+            model: parsed?.model || chatPayload.model,
+            annotations: Array.isArray(msg?.annotations) ? msg.annotations : [],
+            usage: parsed?.usage ?? null,
+            incomplete,
+            incompleteReason: parsed?.error?.code || parsed?.incomplete_details?.reason || null,
+          };
+        };
+        const gatewayMcpTools = {
+          tools: buildMcpToolDefinitions({
+            allowLocalImagePaths: false,
+            models: protocol.NATIVE_MODELS,
+          }),
+          async callTool(name, args, { signal }) {
+            try {
+              if (name === "ask_gemini") {
+                assertMcpPromptLimit();
+                if (active >= store.settings().maxConcurrent) throw fault("GATEWAY_BUSY", 429);
+                const chatPayload = normalizeAskGeminiArgs(args, {
+                  allowedModels: protocol.NATIVE_MODELS,
+                });
+                const result = await runGatewayChatTool(chatPayload, signal);
+                const text = result.content || "(empty response)";
+                if (result.incomplete) {
+                  return {
+                    isError: true,
+                    content: [{ type: "text", text: `[INCOMPLETE${result.incompleteReason ? `: ${result.incompleteReason}` : ""}] ${text}` }],
+                    _meta: { model: result.model, incomplete: true, ...(result.usage ? { usage: result.usage } : {}) },
+                  };
+                }
+                return {
+                  content: [{ type: "text", text }],
+                  _meta: {
+                    model: result.model,
+                    ...(result.usage ? { usage: result.usage } : {}),
+                  },
+                };
+              }
+              if (name === "gemini_search") {
+                assertMcpPromptLimit();
+                if (active >= store.settings().maxConcurrent) throw fault("GATEWAY_BUSY", 429);
+                const chatPayload = normalizeGeminiSearchArgs(args);
+                const result = await runGatewayChatTool(chatPayload, signal);
+                const sourcesMd = formatMcpCitationsMarkdown(result.annotations);
+                const text = (result.content || "(empty response)") + sourcesMd;
+                if (result.incomplete) {
+                  return {
+                    isError: true,
+                    content: [{ type: "text", text: `[INCOMPLETE${result.incompleteReason ? `: ${result.incompleteReason}` : ""}] ${text}` }],
+                    _meta: { model: result.model, incomplete: true, citations: result.annotations.length },
+                  };
+                }
+                return {
+                  content: [{ type: "text", text }],
+                  _meta: {
+                    model: result.model,
+                    citations: result.annotations.length,
+                    ...(result.usage ? { usage: result.usage } : {}),
+                  },
+                };
+              }
+              if (name === "gemini_quota") {
+                const text = formatGatewayPoolQuotaSummary({
+                  overviewData: overview(),
+                  accountsList: accounts.list(),
+                });
+                return { content: [{ type: "text", text }] };
+              }
+              return { isError: true, content: [{ type: "text", text: `Unknown tool: ${name}` }] };
+            } catch (err) {
+              const code = err?.code ? `[${err.code}] ` : "";
+              return {
+                isError: true,
+                content: [{ type: "text", text: `${code}${err?.message || "Tool execution failed"}` }],
+              };
+            }
+          },
+        };
+        const mcpAbort = new AbortController();
+        const onHttpClose = () => {
+          if (!res.writableEnded) mcpAbort.abort(fault("CLIENT_DISCONNECTED", 499));
+        };
+        req.once("aborted", onHttpClose);
+        res.once("close", onHttpClose);
+        try {
+          const dispatcher = createMcpDispatcher({
+            toolHandlers: gatewayMcpTools,
+            name: "gemini-app2api",
+            version: PACKAGE_VERSION,
+          });
+          const rpcResponse = await dispatcher.handleMessage(rpcMessage, { signal: mcpAbort.signal });
+          if (req.aborted || res.destroyed || res.writableEnded) return;
+          if (rpcResponse === null) {
+            res.writeHead(202);
+            return res.end();
+          }
+          return json(res, rpcResponse, 200);
+        } finally {
+          req.off("aborted", onHttpClose);
+          res.off("close", onHttpClose);
+        }
       }
       throw fault("ENDPOINT_NOT_FOUND", 404);
     } catch (error) {
@@ -1210,6 +1522,8 @@ export function createGateway({
           });
         } catch { /* Audit persistence must never fail or disrupt requests. */ }
       }
+    } finally {
+      bodyBudget.release();
     }
   });
   server.requestTimeout = 30000;

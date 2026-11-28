@@ -1,6 +1,8 @@
 import { createGeminiOAuthAuth } from './auth.js';
 import { createGeminiStreamHandler } from './stream.js';
+import { MODEL_SPECS } from '../../src/openai-contract.mjs';
 import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota-transport.mjs';
+import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
 import { decodeUsageInfo as defaultDecodeUsageInfo } from '../../src/gateway/quota.mjs';
 import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.mjs';
 
@@ -25,81 +27,30 @@ export function filterGeminiModels(models, credential) {
   return models;
 }
 
-export const MODELS = Object.freeze([
-  {
-    id: 'gemini-neon',
-    name: 'Gemini Neon',
+const PI_THINKING_LEVEL_MAP = Object.freeze({
+  minimal: 'minimal',
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  xhigh: 'xhigh',
+});
+
+export const MODELS = Object.freeze(
+  Object.entries(MODEL_SPECS).map(([id, spec]) => ({
+    id,
+    name: spec.name,
     api: API_ID,
     provider: PROVIDER_ID,
     baseUrl: BASE_URL,
     type: 'chat',
-    contextWindow: 512000,
-    maxTokens: 16384,
+    contextWindow: spec.contextWindow,
+    maxTokens: spec.maxTokens,
     input: ['text', 'image'],
-    reasoning: true,
-    thinkingLevelMap: {
-      minimal: 'minimal',
-      low: 'low',
-      medium: 'medium',
-      high: 'high',
-      xhigh: 'xhigh',
-    },
+    reasoning: spec.reasoning,
+    ...(spec.reasoning ? { thinkingLevelMap: { ...PI_THINKING_LEVEL_MAP } } : {}),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  },
-  {
-    id: 'gemini-hydrogen',
-    name: 'Gemini Hydrogen',
-    api: API_ID,
-    provider: PROVIDER_ID,
-    baseUrl: BASE_URL,
-    type: 'chat',
-    contextWindow: 512000,
-    maxTokens: 16384,
-    input: ['text', 'image'],
-    reasoning: true,
-    thinkingLevelMap: {
-      minimal: 'minimal',
-      low: 'low',
-      medium: 'medium',
-      high: 'high',
-      xhigh: 'xhigh',
-    },
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  },
-  {
-    id: 'gemini-flash-lite',
-    name: 'Gemini Flash Lite',
-    api: API_ID,
-    provider: PROVIDER_ID,
-    baseUrl: BASE_URL,
-    type: 'chat',
-    contextWindow: 128000,
-    maxTokens: 8192,
-    input: ['text', 'image'],
-    reasoning: true,
-    thinkingLevelMap: {
-      minimal: 'minimal',
-      low: 'low',
-      medium: 'medium',
-      high: 'high',
-      xhigh: 'xhigh',
-    },
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  },
-  {
-    id: 'gemini-auto',
-    name: 'Gemini Auto',
-    api: API_ID,
-    provider: PROVIDER_ID,
-    baseUrl: BASE_URL,
-    type: 'chat',
-    contextWindow: 128000,
-    maxTokens: 8192,
-    input: ['text', 'image'],
-    reasoning: false,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  },
-]);
+  })),
+);
 
 export function formatQuotaDisplay(usageInfo, subscriptionInfo) {
   const tier = subscriptionInfo?.tier;
@@ -134,6 +85,7 @@ export function createGeminiAppProvider({
   getCurrentTools,
   toToolDeclaration,
   auth,
+  fetchGoogleSubscription,
   fetchGoogleUsageInfo,
   decodeSubscription,
   ...streamDependencies
@@ -145,6 +97,7 @@ export function createGeminiAppProvider({
   const resolvedAuth =
     auth ||
     createGeminiOAuthAuth({
+      ...(fetchGoogleSubscription ? { fetchGoogleSubscription } : {}),
       ...(fetchGoogleUsageInfo ? { fetchGoogleUsageInfo } : {}),
       ...(decodeSubscription ? { decodeSubscription } : {}),
     });
@@ -173,6 +126,7 @@ export function createGeminiAppProvider({
 
 export function registerGeminiAppExtension(pi, dependencies = {}) {
   const fetchUsage = dependencies?.fetchGoogleUsageInfo || defaultFetchGoogleUsageInfo;
+  const fetchSub = dependencies?.fetchGoogleSubscription || (dependencies?.fetchGoogleUsageInfo ? null : defaultFetchGoogleSubscription);
   const decodeUsage = dependencies?.decodeUsageInfo || defaultDecodeUsageInfo;
   const decodeSub = dependencies?.decodeSubscription || defaultDecodeSubscription;
 
@@ -180,6 +134,7 @@ export function registerGeminiAppExtension(pi, dependencies = {}) {
     const {
       createProvider: _ignoredCreateProvider,
       auth,
+      fetchGoogleSubscription: _ignoredFetchSub,
       fetchGoogleUsageInfo: _ignoredFetchUsage,
       decodeUsageInfo: _ignoredDecodeUsage,
       decodeSubscription: _ignoredDecodeSub,
@@ -188,6 +143,7 @@ export function registerGeminiAppExtension(pi, dependencies = {}) {
     const resolvedAuth =
       auth ||
       createGeminiOAuthAuth({
+        ...(dependencies?.fetchGoogleSubscription ? { fetchGoogleSubscription: dependencies.fetchGoogleSubscription } : {}),
         ...(dependencies?.fetchGoogleUsageInfo ? { fetchGoogleUsageInfo: dependencies.fetchGoogleUsageInfo } : {}),
         ...(dependencies?.decodeSubscription ? { decodeSubscription: dependencies.decodeSubscription } : {}),
       });
@@ -241,12 +197,18 @@ export function registerGeminiAppExtension(pi, dependencies = {}) {
       }
       try {
         ctx.ui?.notify?.('Fetching Gemini quota information...', 'info');
-        const { payload } = await fetchUsage(token, ctx?.signal ? { signal: ctx.signal } : undefined);
-        const decoded = decodeUsage(payload);
+        const opts = ctx?.signal ? { signal: ctx.signal } : undefined;
+        const [usageRes, subRes] = await Promise.all([
+          fetchUsage(token, opts),
+          fetchSub ? fetchSub(token, opts).catch(() => null) : Promise.resolve(null),
+        ]);
+        const decoded = decodeUsage(usageRes.payload);
         let subscription = null;
-        try {
-          subscription = decodeSub(payload);
-        } catch {}
+        if (fetchSub && subRes?.payload) {
+          try {
+            subscription = decodeSub(subRes.payload);
+          } catch {}
+        }
         const formatted = formatQuotaDisplay(decoded, subscription);
         ctx.ui?.notify?.(formatted, 'info');
       } catch (err) {

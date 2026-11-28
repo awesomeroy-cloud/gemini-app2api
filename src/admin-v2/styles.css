@@ -501,6 +501,34 @@ svg.spark { width: 76px; height: 24px; display: block; }
   flex-wrap: wrap;
 }
 .toolbar { justify-content: flex-end; }
+.lang-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--inset);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.lang-option {
+  min-height: 26px;
+  min-width: 26px;
+  padding: 2px 7px;
+  font-size: 11.5px;
+  font-weight: 560;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+  border-radius: 6px;
+  box-shadow: none;
+}
+.lang-option:hover { color: var(--text); }
+.lang-option[aria-pressed=true] {
+  background: var(--surface-elevated);
+  border-color: var(--border-strong);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 16%);
+}
 .topbar-shortcut {
   min-height: 30px;
   padding: 4px 9px;
@@ -512,6 +540,119 @@ svg.spark { width: 76px; height: 24px; display: block; }
   background: var(--surface-elevated);
   border-color: var(--border-strong);
   color: var(--text);
+}
+.topbar-github {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--surface-elevated);
+  border: 1px solid color-mix(in srgb, var(--amber) 42%, var(--border-strong));
+  box-shadow: 0 1px 2px rgb(0 0 0 / 16%);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.topbar-github:hover {
+  background: color-mix(in srgb, var(--amber) 14%, var(--surface-elevated));
+  border-color: color-mix(in srgb, var(--amber) 66%, var(--border-strong));
+  color: var(--text);
+}
+.topbar-github-mark {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+.topbar-github-star {
+  display: inline-flex;
+  align-items: center;
+  color: var(--amber);
+}
+.topbar-github-star svg {
+  width: 12.5px;
+  height: 12.5px;
+  fill: var(--amber);
+}
+@media (max-width: 480px) {
+  .topbar-github {
+    padding: 4px 8px;
+    gap: 5px;
+  }
+  .topbar-github-label {
+    display: none;
+  }
+}
+.star-prompt-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding: 9px 12px 9px 14px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--amber) 28%, var(--border-strong));
+  background: linear-gradient(90deg, color-mix(in srgb, var(--amber-bg) 72%, var(--surface)), var(--surface));
+  box-shadow: var(--panel-shadow);
+  min-width: 0;
+  max-width: 100%;
+}
+.star-prompt-copy {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 240px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text);
+}
+.star-prompt-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--amber-bg);
+  color: var(--amber);
+  flex-shrink: 0;
+}
+.star-prompt-icon svg,
+.star-prompt-cta svg {
+  width: 13.5px;
+  height: 13.5px;
+  flex-shrink: 0;
+}
+.star-prompt-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.star-prompt-cta {
+  color: var(--amber);
+  background: var(--amber-bg);
+  border-color: color-mix(in srgb, var(--amber) 36%, var(--border-strong));
+  text-decoration: none;
+  font-weight: 600;
+}
+.star-prompt-cta:hover {
+  background: color-mix(in srgb, var(--amber) 20%, var(--surface-elevated));
+  border-color: color-mix(in srgb, var(--amber) 56%, var(--border-strong));
+  color: var(--text);
+}
+.star-prompt-banner .icon-button.compact {
+  width: 26px;
+  min-height: 26px;
+}
+.star-prompt-banner .icon-button.compact svg {
+  width: 13px;
+  height: 13px;
 }
 .draft-indicator {
   color: var(--amber);
@@ -1032,6 +1173,15 @@ button.terms-help {
   color: var(--rose);
 }
 .m-chip.rejected i { background: var(--rose); }
+.m-chip.unavailable {
+  opacity: 0.56;
+  border-style: dashed;
+  text-decoration: line-through;
+}
+.m-chip.unavailable i {
+  background: transparent;
+  border: 1px solid var(--subtle);
+}
 
 .enabled-switch {
   position: relative;
@@ -1721,6 +1871,13 @@ button.terms-help {
   gap: 12px 24px;
   flex-wrap: wrap;
 }
+.endpoint-strip-group {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px 28px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
 .endpoint-strip-copy {
   display: grid;
   gap: 4px;
@@ -1996,6 +2153,19 @@ td .subline { display: block; color: var(--muted); font-size: 11px; margin-top: 
   grid-template-columns: minmax(0, 1.4fr) auto minmax(0,1fr);
   gap: 12px;
   align-items: end;
+}
+.connection-mcp-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) auto minmax(0, 1fr);
+  gap: 12px;
+  align-items: end;
+}
+.mcp-status-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 36px;
 }
 .segmented {
   display: inline-flex;
@@ -2274,8 +2444,8 @@ dialog details > summary { cursor: pointer; min-height: 36px; display: list-item
 /* Responsive Breakpoints */
 @media (max-width: 1180px) {
   .endpoint-pill, .version-pill { display: none; }
-  .connection-facts { grid-template-columns: minmax(0,1fr) auto; }
-  .connection-facts > label:last-child { grid-column: 1 / -1; }
+  .connection-facts, .connection-mcp-row { grid-template-columns: minmax(0,1fr) auto; }
+  .connection-facts > label:last-child, .connection-mcp-row > .mcp-status-cell { grid-column: 1 / -1; }
   .topbar-shortcut { display: none; }
 }
 
@@ -2302,11 +2472,11 @@ dialog details > summary { cursor: pointer; min-height: 36px; display: list-item
   .main { padding: 16px 16px 32px; }
   .demo-banner { padding: 8px 16px; }
   .demo-banner > span:not(.badge) { display: none; }
-  .evidence-grid, .form-grid, .connection-facts, .daily-filters { grid-template-columns: minmax(0,1fr); }
+  .evidence-grid, .form-grid, .connection-facts, .connection-mcp-row, .daily-filters { grid-template-columns: minmax(0,1fr); }
   .filter-pills { width: 100%; justify-content: space-between; }
   .filter-pill { flex: 1; }
-  .connection-facts > label:last-child { grid-column: auto; }
-  .connection-facts > button { justify-self: start; }
+  .connection-facts > label:last-child, .connection-mcp-row > .mcp-status-cell { grid-column: auto; }
+  .connection-facts > button, .connection-mcp-row > button { justify-self: start; }
   .journey-main { padding: 16px; flex-wrap: wrap; }
   .attention-grid { grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px; }
   .attention-tile { padding: 12px; display: grid; gap: 4px; font-size: 12px; }

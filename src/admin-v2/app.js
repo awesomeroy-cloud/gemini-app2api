@@ -3,22 +3,14 @@
  * Identity, enable, Current usage then Weekly limit, Test, More. Never infer quota
  * identities from positions/paths; unknown stays unknown. Technical evidence is opt-in.
  * Visible-session read-only bulk refresh, never background generation or OAuth. */
-import { toZhCN } from './i18n-zh-cn.js';
 'use strict';
 const $ = id => document.getElementById(id);
 const DEMO = new URLSearchParams(location.search).get('demo') === '1';
 const pref = key => { try { return localStorage.getItem(key); } catch { return null; } };
 const savePref = (key, value) => { try { localStorage.setItem(key, value); } catch { /* Storage is optional. */ } };
-function resolveInitialLang() {
-  const saved = pref('gemini_lang');
-  if (saved === 'en' || saved === 'zh-CN' || saved === 'zh-HK') return saved;
-  if (saved === 'zh') return 'zh-HK';
-  const nav = typeof navigator !== 'undefined' ? String(navigator.language || '') : '';
-  if (/^zh(?:-(?:CN|SG|Hans))?(?:$|-)/i.test(nav) && !/^zh-(?:HK|TW|MO|Hant)/i.test(nav)) return 'zh-CN';
-  return 'en';
-}
+const savedLang = pref('gemini_lang') || '';
 const S = {
-  lang: resolveInitialLang(),
+  lang: savedLang === 'zh-CN' ? 'zh-CN' : /^(zh|zh-HK)$/.test(savedLang) ? 'zh-HK' : 'en',
   theme: pref('gemini_theme') === 'light' ? 'light' : 'dark',
   authenticated: false, authRequired: true, checkingSession: !DEMO, csrf: '', epoch: 0, routeEpoch: 0, overview: null, accounts: null, keys: null,
   demoScenario: 'sample', demoFault: false,
@@ -31,49 +23,87 @@ const S = {
   configCopied: false, lastInspectedRequestId: '', accountNotice: '', loginAcceptTerms: false,
   enterRoute: true, pendingRouteFocus: false, deepLink: {}, diagnosticsOpen: false, capabilitiesOpen: false, folds: {}, accountCategory: '',
   accountQuickFilter: '', selectedAccountId: '', pendingAccountLookup: '', preset: 'codex', drawerReturnFocus: null,
+  starPromptDismissed: pref('gemini_star_prompt_dismissed') === '1',
 };
+const GITHUB_REPO_URL = 'https://github.com/ShawTim/gemini-app2api';
 const revealedKeys = new Map();
-const L = (en, zh) => S.lang === 'zh-HK' ? zh : S.lang === 'zh-CN' ? toZhCN(zh) : en;
+const ZH_CN_PHRASES = [
+  ['工作階段', '会话'], ['登入階段', '登录会话'], ['中繼資料', '元数据'], ['重新整理', '刷新'],
+  ['重新導向', '重定向'], ['重新登入', '重新登录'], ['剪貼簿', '剪贴板'], ['用戶端', '客户端'],
+  ['客戶端', '客户端'], ['設定檔', '配置文件'], ['識別碼', '标识'], ['連接埠', '端口'],
+  ['位元組', '字节'], ['伺服器', '服务器'], ['瀏覽器', '浏览器'], ['提示詞', '提示词'],
+  ['營運管理', '运维管理'], ['閘道', '网关'], ['帳戶', '账户'], ['金鑰', '密钥'],
+  ['本機', '本地'], ['私隱', '隐私'], ['網路', '网络'], ['網絡', '网络'],
+  ['登入', '登录'], ['登出', '退出登录'], ['電郵', '邮箱'], ['檔案', '文件'],
+  ['設定', '设置'], ['預設', '默认'], ['儲存', '保存'], ['匯出', '导出'],
+  ['資訊', '信息'], ['訊息', '消息'], ['回覆', '回复'], ['回應', '响应'],
+  ['連線', '连接'], ['逾時', '超时'], ['並行', '并发'], ['支援', '支持'],
+  ['相容', '兼容'], ['運作', '运行'], ['檢視', '查看'], ['載入', '加载'],
+  ['搜尋', '搜索'], ['篩選', '筛选'], ['複製', '复制'], ['撤銷', '撤销'],
+  ['建立', '创建'], ['示範', '演示'], ['憑證', '凭据'], ['驗證', '验证'],
+  ['封鎖', '阻止'], ['公網', '公网'], ['位址', '地址'], ['分頁', '标签页'],
+  ['雜湊', '哈希'], ['軟錯誤', '软错误'], ['紀錄', '记录'], ['筆數', '条数'],
+  ['套用', '应用'], ['切換', '切换'], ['顯示', '显示'], ['隱藏', '隐藏'],
+  ['進階', '高级'], ['暫時', '临时'], ['過往', '历史'], ['唔代表', '不代表'],
+  ['唔需要', '不需要'], ['唔係', '不是'], ['唔會', '不会'], ['呢個', '这个'],
+  ['先能', '才能'], ['先可', '才可'], ['先確認', '再确认'], ['喺此', '在此'],
+  ['喺本機', '在本地'], ['今次', '本次'], ['嘅', '的'], ['咗', '了'],
+  ['喺', '在'], ['唔', '不'], ['僅', '仅'], ['亦', '也'],
+];
+const ZH_CN_TRAD = '並佈來係個偵備傳僅優儲允內兩別則動務匯區協卻參員啟單嘗圍圖執報境增實寫將專尋對導尚層屬帳延後徑從復態憑憶應戶捨採探接控換據擇擬敗數斷於明晰時暫會期條棄概構標樣橋機檔檢欄權次歡歷段沒測游源準滿瀏為無營狀獨環產畫當登發盡監確碼稱稽稿穩空窗站端筆範簽簿籤精紀約級細終組結絕絡統綁網綴緒線緩總繁繼續置義耗聯脈致與舊草薦藏處衝補裡製複覆見規視覽觀言訂計訊託記設許診詞詢試話詳誌認語誤說請證識議護讀變費貼資起蹤軟較載輪輸轉迎返追送透這速連週進逾運過道達遠適遲選還部郵銷錄錯鎖鐘鑰閉開間閘閱關限階際障隨隱集雙雜離零電需露響頁項須預題額類顯餘驗驟體鮮點';
+const ZH_CN_SIMP = '并布来系个侦备传仅优储允内两别则动务汇区协却参员启单尝围图执报境增实写将专寻对导尚层属帐延后径从复态凭忆应户舍采探接控换据择拟败数断于明晰时暂会期条弃概构标样桥机档检栏权次欢历段没测游源准满浏为无营状独环产画当登发尽监确码称稽稿稳空窗站端笔范签簿签精纪约级细终组结绝络统绑网缀绪线缓总繁继续置义耗联脉致与旧草荐藏处冲补里制复复见规视览观言订计讯托记设许诊词询试话详志认语误说请证识议护读变费贴资起踪软较载轮输转迎返追送透这速连周进逾运过道达远适迟选还部邮销录错锁钟钥闭开间闸阅关限阶际障随隐集双杂离零电需露响页项须预题额类显余验骤体鲜点';
+const ZH_CN_MAP = new Map([...ZH_CN_TRAD].map((ch, idx) => [ch, ZH_CN_SIMP[idx]]));
+function toZhCN(text) {
+  if (typeof text !== 'string' || !text) return text;
+  let out = text;
+  for (const [from, to] of ZH_CN_PHRASES) {
+    if (out.includes(from)) out = out.replaceAll(from, to);
+  }
+  let res = '';
+  for (const ch of out) res += ZH_CN_MAP.get(ch) || ch;
+  return res;
+}
+const L = (en, zhHK, zhCN) => S.lang === 'zh-HK' ? zhHK : S.lang === 'zh-CN' ? (zhCN ?? toZhCN(zhHK)) : en;
 const words = {
-  overview: ['Overview', '總覽'], accounts: ['Accounts', '帳戶'],
-  sessions: ['Sessions & failovers', '工作階段與故障轉移'], requests: ['Requests & errors', '請求與錯誤'],
-  audits: ['Audit log', '審計日誌'],
-  models: ['Client setup', '客戶端設定'], playground: ['Test request', '測試請求'], keys: ['API keys', 'API 金鑰'], settings: ['Settings', '設定'],
-  ready: ['Signed in', '已登入'], signed_in: ['Signed in', '已登入'], cooldown: ['Cooldown', '冷卻中'], auth_error: ['Authentication error', '驗證失敗'],
-  login_required: ['Login required', '需要登入'], disabled: ['Disabled', '已停用'], unknown: ['Unknown', '未知'],
-  cancel: ['Cancel', '取消'], close: ['Close', '關閉'], confirm: ['Confirm', '確認'], loading: ['Loading…', '讀取中…'],
-  refresh: ['Refresh', '重新整理'], retry: ['Try again', '重試'], account: ['Account', '帳戶'],
-  status: ['Status', '狀態'], model: ['Model', '模型'], time: ['Time', '時間'], latency: ['Latency', '延遲'],
-  requestsCount: ['Requests', '請求數'], errors: ['Errors', '錯誤'], label: ['Label', '標籤'],
-  enable: ['Enable', '啟用'], disable: ['Disable', '停用'], remove: ['Remove', '移除'], rename: ['Rename', '重新命名'],
-  export: ['Export metadata', '匯出中繼資料'], previous: ['Previous', '上一頁'], next: ['Next', '下一頁'],
-  empty: ['Nothing here yet', '暫無紀錄'], noMatch: ['No matching records', '沒有符合的紀錄'],
-  copy: ['Copy', '複製'], copied: ['Copied to clipboard.', '已複製到剪貼簿。'],
-  copyFailed: ['Clipboard unavailable. Select the text and copy manually.', '無法使用剪貼簿，請選取文字手動複製。'],
-  saved: ['Changes saved.', '已儲存變更。'], logout: ['Sign out', '登出'], demo: ['Demo', '示範'],
+  overview: ['Overview', '總覽', '总览'], accounts: ['Accounts', '帳戶', '账户'],
+  sessions: ['Sessions & failovers', '工作階段與故障轉移', '会话与故障转移'], requests: ['Requests & errors', '請求與錯誤', '请求与错误'],
+  audits: ['Audit log', '審計日誌', '审计日志'],
+  models: ['Client setup', '客戶端設定', '客户端配置'], playground: ['Test request', '測試請求', '测试请求'], keys: ['API keys', 'API 金鑰', 'API 密钥'], settings: ['Settings', '設定', '设置'],
+  ready: ['Signed in', '已登入', '已登录'], signed_in: ['Signed in', '已登入', '已登录'], cooldown: ['Cooldown', '冷卻中', '冷却中'], auth_error: ['Authentication error', '驗證失敗', '认证失败'],
+  login_required: ['Login required', '需要登入', '需要登录'], disabled: ['Disabled', '已停用', '已停用'], unknown: ['Unknown', '未知', '未知'],
+  cancel: ['Cancel', '取消', '取消'], close: ['Close', '關閉', '关闭'], confirm: ['Confirm', '確認', '确认'], loading: ['Loading…', '讀取中…', '加载中…'],
+  refresh: ['Refresh', '重新整理', '刷新'], retry: ['Try again', '重試', '重试'], account: ['Account', '帳戶', '账户'],
+  status: ['Status', '狀態', '状态'], model: ['Model', '模型', '模型'], time: ['Time', '時間', '时间'], latency: ['Latency', '延遲', '延迟'],
+  requestsCount: ['Requests', '請求數', '请求数'], errors: ['Errors', '錯誤', '错误'], label: ['Label', '標籤', '标签'],
+  enable: ['Enable', '啟用', '启用'], disable: ['Disable', '停用', '停用'], remove: ['Remove', '移除', '移除'], rename: ['Rename', '重新命名', '重命名'],
+  export: ['Export metadata', '匯出中繼資料', '导出元数据'], previous: ['Previous', '上一頁', '上一页'], next: ['Next', '下一頁', '下一页'],
+  empty: ['Nothing here yet', '暫無紀錄', '暂无记录'], noMatch: ['No matching records', '沒有符合的紀錄', '没有匹配的记录'],
+  copy: ['Copy', '複製', '复制'], copied: ['Copied to clipboard.', '已複製到剪貼簿。', '已复制到剪贴板。'],
+  copyFailed: ['Clipboard unavailable. Select the text and copy manually.', '無法使用剪貼簿，請選取文字手動複製。', '剪贴板不可用，请选中文本手动复制。'],
+  saved: ['Changes saved.', '已儲存變更。', '已保存更改。'], logout: ['Sign out', '登出', '退出登录'], demo: ['Demo', '示範', '演示'],
 };
 const failoverReasons = {
-  quota: ['Quota exhausted', '配額耗盡'],
-  rate_limit: ['Rate limit', '速率限制'],
-  transient: ['Temporary upstream failure', '暫時上游故障'],
-  network_error: ['Temporary network failure', '暫時網絡故障'],
-  auth: ['Authentication rejected', '驗證被拒'],
-  auth_error: ['Authentication rejected', '驗證被拒'],
-  precondition: ['Upstream precondition rejected', '上游前置條件被拒'],
-  other: ['Upstream failure', '上游錯誤'],
-  account_unavailable: ['Account unavailable', '帳戶未能使用'],
-  requested_model_changed: ['Requested model changed', '請求模型已變更'],
-  empty_response: ['Empty response recovered', '空白回應後重試'],
-  short_output: ['Replaced a too-short fragment', '取代過短輸出後重試'],
-  transport: ['Transport interruption recovered', '傳輸中斷後重試'],
-  provider_soft_error: ['Provider soft-error recovered', '供應商軟錯誤後重試'],
-  tool_protocol: ['Tool format recovered', '工具格式錯誤後重試'],
-  incomplete_response: ['Incomplete response recovered', '不完整回應後重試'],
+  quota: ['Quota exhausted', '配額耗盡', '配额耗尽'],
+  rate_limit: ['Rate limit', '速率限制', '速率限制'],
+  transient: ['Temporary upstream failure', '暫時上游故障', '临时上游故障'],
+  network_error: ['Temporary network failure', '暫時網絡故障', '临时网络故障'],
+  auth: ['Authentication rejected', '驗證被拒', '认证被拒'],
+  auth_error: ['Authentication rejected', '驗證被拒', '认证被拒'],
+  precondition: ['Upstream precondition rejected', '上游前置條件被拒', '上游前置条件被拒'],
+  other: ['Upstream failure', '上游錯誤', '上游错误'],
+  account_unavailable: ['Account unavailable', '帳戶未能使用', '账户不可用'],
+  requested_model_changed: ['Requested model changed', '請求模型已變更', '请求模型已变更'],
+  empty_response: ['Empty response recovered', '空白回應後重試', '空响应后已恢复'],
+  short_output: ['Replaced a too-short fragment', '取代過短輸出後重試', '已替换过短片段'],
+  transport: ['Transport interruption recovered', '傳輸中斷後重試', '传输中断后已恢复'],
+  provider_soft_error: ['Provider soft-error recovered', '供應商軟錯誤後重試', '供应商软错误后已恢复'],
+  tool_protocol: ['Tool format recovered', '工具格式錯誤後重試', '工具格式错误后已恢复'],
+  incomplete_response: ['Incomplete response recovered', '不完整回應後重試', '不完整响应后已恢复'],
 };
 const I18N = {
   en: Object.fromEntries([...Object.entries(words), ...Object.entries(failoverReasons)].map(([k, [en]]) => [k, en])),
-  'zh-CN': Object.fromEntries([...Object.entries(words), ...Object.entries(failoverReasons)].map(([k, [, zh]]) => [k, toZhCN(zh)])),
   'zh-HK': Object.fromEntries([...Object.entries(words), ...Object.entries(failoverReasons)].map(([k, [, zh]]) => [k, zh])),
+  'zh-CN': Object.fromEntries([...Object.entries(words), ...Object.entries(failoverReasons)].map(([k, [, , cn]]) => [k, cn])),
 };
 const t = key => (I18N[S.lang] || I18N.en)[key] || key;
 const paths = {
@@ -96,6 +126,9 @@ const paths = {
   eyeOff: 'M3 3l18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.9 5.1A10.4 10.4 0 0 1 12 5c6.5 0 10 7 10 7a16.8 16.8 0 0 1-3.2 4.3M6.2 6.2C3.7 8 2 12 2 12s3.5 7 10 7a10.6 10.6 0 0 0 4.6-1',
   search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5',
   shield: 'M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z',
+  star: 'M12 2.75l2.86 5.79 6.39.93-4.62 4.5 1.09 6.36L12 17.33l-5.72 3 1.09-6.36-4.62-4.5 6.39-.93L12 2.75z',
+  github: 'M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4M9 18c-4.51 2-5-2-7-2',
+  close: 'M18 6 6 18M6 6l12 12',
 };
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -161,7 +194,7 @@ const accountStatus = a => {
   const status = a.status === 'ready' && accountCoolingDown(a) ? 'cooldown' : (a.status || 'unknown');
   return badge(t(status), ({ ready: 'teal', cooldown: 'amber', login_required: 'amber', auth_error: 'rose' })[status] || '', true);
 };
-const isNormalRequest = r => ['/v1/chat/completions', '/v1/responses'].includes(r?.path);
+const isNormalRequest = r => ['/v1/chat/completions', '/v1/responses', '/mcp'].includes(r?.path);
 function modelEvidence(accounts = []) {
   const result = { verified: 0, rejected: 0, unverified: 0, latestVerifiedAt: null };
   let latest = 0;
@@ -196,10 +229,28 @@ function download(name, data) {
 }
 function applyPreferences() { document.documentElement.lang = S.lang; document.documentElement.dataset.theme = S.theme; document.title = `Gemini App2API · ${L('Operations', '營運管理')}`; $('skip-link').textContent = L('Skip to content', '跳至內容'); }
 function preferenceControls() {
+  const langs = [
+    ['en', 'EN', 'English'],
+    ['zh-HK', '繁', '繁體中文'],
+    ['zh-CN', '简', '简体中文'],
+  ];
   return [
-    btn(S.lang === 'zh-CN' ? 'EN' : '简中', () => { S.lang = S.lang === 'zh-CN' ? 'en' : 'zh-CN'; savePref('gemini_lang', S.lang); applyPreferences(); render(); }, { id: 'language-zh-cn', 'aria-label': S.lang === 'zh-CN' ? 'Switch to English' : '切换至简体中文' }),
-    btn(S.lang === 'en' ? '繁中' : 'English', () => { S.lang = S.lang === 'en' ? 'zh-HK' : 'en'; savePref('gemini_lang', S.lang); applyPreferences(); render(); }, { id: 'language-toggle', 'aria-label': L('Switch to Traditional Chinese (Hong Kong)', '切換至英文') }),
-    btn(icon(S.theme === 'dark' ? 'sun' : 'moon'), () => { S.theme = S.theme === 'dark' ? 'light' : 'dark'; savePref('gemini_theme', S.theme); render(); }, { id: 'theme-toggle', class: 'icon-button', 'aria-label': L('Toggle light / dark theme', '切換日間／夜間主題') }),
+    el('div', { class: 'lang-switch', id: 'language-switch', role: 'group', 'aria-label': L('Language', '語言', '语言') },
+      langs.map(([code, short, full]) => btn(short, () => {
+        if (S.lang === code) return;
+        S.lang = code;
+        savePref('gemini_lang', S.lang);
+        applyPreferences();
+        render();
+      }, {
+        id: `lang-${code}`,
+        class: 'lang-option',
+        'data-lang': code,
+        'aria-pressed': String(S.lang === code),
+        'aria-label': full,
+        title: full,
+      }))),
+    btn(icon(S.theme === 'dark' ? 'sun' : 'moon'), () => { S.theme = S.theme === 'dark' ? 'light' : 'dark'; savePref('gemini_theme', S.theme); render(); }, { id: 'theme-toggle', class: 'icon-button', 'aria-label': L('Toggle light / dark theme', '切換日間／夜間主題', '切换浅色／深色主题') }),
   ];
 }
 function safeError(error) {
@@ -214,6 +265,11 @@ function safeError(error) {
     INVALID_RESPONSE: L('The server returned an unexpected response. No success was assumed.', '伺服器回傳非預期的回應，未有當作成功。'),
     KEY_SECRET_UNAVAILABLE: L('This key was created in an earlier version that stored only a hash. Create a new key to enable copying.', '此金鑰由只儲存雜湊值的舊版建立。請建立新金鑰以支援隨時複製。'),
     KEY_NOT_FOUND: L('This API key is no longer active.', '此 API 金鑰已失效或已被撤銷。'),
+    MCP_DISABLED: L('The MCP endpoint (POST /mcp) is disabled in Settings.', 'MCP 端點（POST /mcp）已在設定中停用。'),
+    SUBSCRIPTION_REFRESH_THROTTLED: L('Checked within the last 30s — please wait briefly before checking again.', '剛於 30 秒內查詢過，請稍候再試。', '刚于 30 秒内查询过，请稍后再试。'),
+    QUOTA_REFRESH_THROTTLED: L('Refreshed within the last 30s — please wait briefly before refreshing again.', '剛於 30 秒內更新過，請稍候再試。', '刚于 30 秒内更新过，请稍后再试。'),
+    SUBSCRIPTION_RATE_LIMITED: L('Google temporarily rate-limited subscription lookups. Wait briefly and retry.', 'Google 暫時限制訂閱查詢頻率，請稍後重試。', 'Google 暂时限制订阅查询频率，请稍后重试。'),
+    QUOTA_RATE_LIMITED: L('Google temporarily rate-limited usage lookups. Wait briefly and retry.', 'Google 暫時限制用量查詢頻率，請稍後重試。', 'Google 暂时限制用量查询频率，请稍后重试。'),
     DEMO_ONLY: L('Demo only: this action did not contact a provider.', '僅為示範，此操作沒有連接供應商。'),
   };
   return `${messages[code] || L('The operation failed. Your current view and input have been retained. Check sanitized server diagnostics.', '操作失敗，已保留目前畫面及輸入。請檢查已清理的伺服器診斷資料。')} (${code}${error?.status ? ` · HTTP ${error.status}` : ''})`;
@@ -259,10 +315,11 @@ function brandMark() {
       svg('path', { d: 'M12 8.2L15.6 10.3V14.5L12 16.6L8.4 14.5V10.3L12 8.2Z', fill: 'currentColor', stroke: 'none' })));
 }
 function versionTag() {
-  const raw = String(S.overview?.version || '1.5.3').trim();
+  const raw = String(S.overview?.version || '').trim();
+  if (!raw) return '';
   return raw.startsWith('v') ? raw : `v${raw}`;
 }
-function brand(showVersion = false) { return el('div', { class: 'brand' }, brandMark(), el('div', {}, el('strong', {}, 'Gemini App2API'), el('small', {}, L('Operations console', '營運管理台'))), showVersion && el('span', { class: 'version-pill' }, versionTag())); }
+function brand(showVersion = false) { const v = showVersion ? versionTag() : ''; return el('div', { class: 'brand' }, brandMark(), el('div', {}, el('strong', {}, 'Gemini App2API'), el('small', {}, L('Operations console', '營運管理台'))), v && el('span', { class: 'version-pill' }, v)); }
 function renderLogin() {
   if (S.checkingSession) { $('app').replaceChildren(el('main', { id: 'main', class: 'login-area', 'aria-busy': 'true' }, el('p', { role: 'status' }, L('Opening workspace…', '正在開啟工作區…')))); return; }
   const password = el('input', { id: 'admin-password', type: 'password', name: 'password', required: true, autocomplete: 'current-password', maxlength: '1024', disabled: S.checkingSession });
@@ -297,7 +354,7 @@ const descriptions = {
   accounts: () => L('Usage, account access and a quick model check.', '用量、帳戶開關及快速模型測試。'),
   sessions: () => L('Follow sticky account assignments and recorded routing changes.', '追蹤固定帳戶分配及已記錄的路由變更。'),
   requests: () => L('Inspect recent outcomes. Request metadata only; never prompts or replies.', '檢視近期結果。僅顯示請求中繼資料，不含提示詞或回覆。'),
-  audits: () => L('Persistent SQLite audit log. Inspect prompts, replies, tool calls, latency and errors.', '持久化 SQLite 審計日誌。檢視提示詞、回覆、工具呼叫、延遲與錯誤。'),
+  audits: () => L('Persistent SQLite audit log. Inspect prompts, replies, tool calls, latency and errors.', '持久化 SQLite 審計日誌。檢視提示詞、回覆、工具呼叫、延遲與錯誤。', '持久化 SQLite 审计日志。查看提示词、回复、工具调用、延迟与错误。'),
   models: () => L('Connect your app using the OpenAI-compatible API.', '透過 OpenAI 相容 API 連接你的應用程式。'),
   playground: () => L('Send a message and check the response.', '發送訊息，檢查模型回應。'),
   keys: () => L('Credentials for API clients, separate from your admin session.', '供 API 客戶端使用的憑證，與管理員登入階段分開。'),
@@ -378,6 +435,73 @@ function desktopNavigation() {
   return el('nav', { class: 'daily-nav', 'aria-label': L('Main navigation', '主要導覽') }, ['accounts', 'keys', 'settings'].map(navLink));
 }
 function gatewayBaseUrl() { return location.protocol === 'file:' ? 'http://127.0.0.1:18989/v1' : `${location.origin}/v1`; }
+function gatewayMcpUrl() { return location.protocol === 'file:' ? 'http://127.0.0.1:18989/mcp' : `${location.origin}/mcp`; }
+function mcpEndpointEnabled() { return (S.settings?.mcpEnabled ?? S.overview?.settings?.mcpEnabled) !== false; }
+function hasSignedInAccountOrActivity() {
+  const accounts = Array.isArray(S.accounts) ? S.accounts : Array.isArray(S.overview?.accounts) ? S.overview.accounts : [];
+  const hasSignedIn = accounts.some(a => a && (a.status === 'ready' || a.authenticationStatus === 'ready' || a.authenticationStatus === 'signed_in'));
+  const totalReq = S.overview?.metrics?.totalRequests;
+  const hasActivity = (typeof totalReq === 'number' && totalReq > 0) || (Array.isArray(S.overview?.requests) && S.overview.requests.length > 0);
+  return hasSignedIn || hasActivity;
+}
+function shouldShowStarPrompt() {
+  return !DEMO && !S.starPromptDismissed && Boolean(S.overview) && hasSignedInAccountOrActivity();
+}
+function dismissStarPrompt() {
+  if (S.starPromptDismissed) return;
+  S.starPromptDismissed = true;
+  savePref('gemini_star_prompt_dismissed', '1');
+  render();
+}
+function githubMark() {
+  return svg('svg', { class: 'topbar-github-mark', viewBox: '0 0 24 24', fill: 'currentColor', 'aria-hidden': true },
+    svg('path', { d: 'M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.15-.02-2.09-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.04 11.04 0 0 1 5.79 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.26 5.67.42.36.79 1.07.79 2.16 0 1.56-.01 2.82-.01 3.2 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z' }));
+}
+function topbarStarControl() {
+  return el('a', {
+    id: 'topbar-github-star',
+    class: 'button topbar-github',
+    href: GITHUB_REPO_URL,
+    target: '_blank',
+    rel: 'noopener noreferrer',
+    title: L('GitHub repository · Star Gemini App2API', 'GitHub 專案頁 · 畀星支持 Gemini App2API', 'GitHub 仓库 · 点 Star 支持 Gemini App2API'),
+    'aria-label': L('GitHub repository · Star Gemini App2API', 'GitHub 專案頁 · 畀星支持 Gemini App2API', 'GitHub 仓库 · 点 Star 支持 Gemini App2API'),
+    onClick: () => { if (!S.starPromptDismissed) dismissStarPrompt(); },
+  }, githubMark(), el('span', { class: 'topbar-github-label' }, 'GitHub'), el('span', { class: 'topbar-github-star', 'aria-hidden': true }, icon('star')));
+}
+function starPromptBanner() {
+  if (!shouldShowStarPrompt()) return null;
+  return el('aside', {
+    id: 'star-prompt-banner',
+    class: 'star-prompt-banner',
+    'aria-label': L('Support Gemini App2API on GitHub', '喺 GitHub 支持 Gemini App2API', '在 GitHub 支持 Gemini App2API'),
+  },
+    el('div', { class: 'star-prompt-copy' },
+      el('span', { class: 'star-prompt-icon', 'aria-hidden': true }, icon('star')),
+      el('span', {}, L(
+        'Finding Gemini App2API useful? A GitHub star helps more developers discover the project.',
+        '覺得 Gemini App2API 好用？去 GitHub 畀粒星，幫更多人發現呢個開源項目。',
+        '觉得 Gemini App2API 好用？去 GitHub 点个 Star，帮助更多开发者发现这个开源项目。',
+      )),
+    ),
+    el('div', { class: 'star-prompt-actions' },
+      el('a', {
+        id: 'star-prompt-cta',
+        class: 'button compact star-prompt-cta',
+        href: GITHUB_REPO_URL,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        onClick: dismissStarPrompt,
+      }, icon('star'), el('span', {}, L('Star on GitHub ↗', '去 GitHub 畀星 ↗', '去 GitHub 点 Star ↗'))),
+      btn(icon('close'), dismissStarPrompt, {
+        id: 'star-prompt-dismiss',
+        class: 'icon-button compact quiet',
+        'aria-label': L('Dismiss GitHub star reminder', '關閉 GitHub 畀星提示', '关闭 GitHub Star 提示'),
+        title: t('close'),
+      }),
+    ),
+  );
+}
 function render() {
   const savedFocus = captureFocus(); applyPreferences();
   if (!S.authenticated) { closeAccountDrawer(false); closeAuditDrawer(); renderLogin(); restoreFocus(savedFocus); return; }
@@ -389,11 +513,14 @@ function render() {
     btn([icon('models'), L('Client setup', '客戶端設定')], () => goto('models'), { id: 'shortcut-models', class: `topbar-shortcut quiet${S.route === 'models' ? ' is-active' : ''}` }),
     btn([icon('playground'), t('playground')], () => goto('playground'), { id: 'shortcut-playground', class: `topbar-shortcut quiet${S.route === 'playground' ? ' is-active' : ''}` }),
     settingsDirty() && S.route !== 'settings' && link('settings', L('Unsaved settings draft', '有未儲存設定草稿'), { class: 'draft-indicator', id: 'settings-draft-indicator' }),
+    topbarStarControl(),
     preferenceControls(),
     S.authRequired && btn(icon('logout'), logout, { id: 'logout', class: 'icon-button quiet', 'aria-label': t('logout') })));
   const demoBanner = DEMO && el('div', { class: 'demo-banner', id: 'demo-banner' }, badge(L('DEMO', '示範')), el('span', {}, L('Synthetic data · simulated refresh · no provider traffic.', '合成資料 · 模擬更新 · 不會連接供應商。')), el('label', { class: 'demo-scenario row' }, L('Scenario', '情境'), select('demo-scenario', [['sample', L('Sample activity', '活動樣本')], ['empty', L('Empty workspace', '空白工作區')], ['auth', L('Account errors', '帳戶錯誤')], ['quota', L('Quota fixture', '配額範例')], ['failure', L('API error fixture', 'API 錯誤範例')]], S.demoScenario, setDemoScenario)), el('a', { href: exitDemo.href }, L('Exit demo ↗', '離開示範 ↗')));
   const main = el('main', { id: 'main', class: 'main', tabindex: '-1' }, el('div', { class: 'page-heading' }, el('div', {}, el('h1', { id: 'page-title', tabindex: '-1' }, t(S.route)), el('p', {}, descriptions[S.route]())), el('div', { class: 'actions' }, routeActions())),
-    el('div', { id: 'page-error', hidden: !S.error, role: 'alert', class: 'notice rose page-error' }, el('span', {}, S.error), btn(t('retry'), () => refresh())), el('div', { id: 'page-content', 'data-page': S.route, 'aria-busy': String(S.loading) }, renderPage()));
+    el('div', { id: 'page-error', hidden: !S.error, role: 'alert', class: 'notice rose page-error' }, el('span', {}, S.error), btn(t('retry'), () => refresh())),
+    starPromptBanner(),
+    el('div', { id: 'page-content', 'data-page': S.route, 'aria-busy': String(S.loading) }, renderPage()));
   $('app').replaceChildren(el('div', { class: 'shell' }, el('div', { class: 'workspace' }, topbar, demoBanner, main)));
   renderAccountDrawer();
   restoreFocus(savedFocus);
@@ -633,10 +760,11 @@ function latencyChart(requests, compact = false) {
 const quotaPending = new Set();
 const quotaPercentLabel = (q, row) => q.source === 'official' && q.provider === 'google-robin' && row.percentMeaning === 'used' ? L('Used', '已用') : L('Provider percentage (meaning unspecified)', '供應商百分比（未指明含義）');
 const quotaTimestampLabel = (q, row) => q.source === 'official' && q.provider === 'google-robin' && row.timestampMeaning === 'window_refresh' ? L('Usage window refreshes: ', '用量視窗更新時間：') : L('Google quota time: ', 'Google 配額時間：');
+const isQuotaRefreshError = id => quotaRefreshErrors.has(id) && quotaRefreshErrors.get(id)?.code !== 'QUOTA_REFRESH_THROTTLED';
 function quotaView(account, detailed = false) {
   if (detailed) return accountQuotaView(account);
   const q = account.quota || {}, rows = (q.usageRows || []).slice(0, 2), budgets = (q.budgets || []).slice(0, 1), known = q.source === 'official';
-  const failed = q.status === 'error' || quotaRefreshErrors.has(account.id);
+  const failed = q.status === 'error' || isQuotaRefreshError(account.id);
   return el('div', { class: 'overview-quota', 'data-quota': account.id },
     el('div', { class: 'overview-quota-head' }, el('strong', {}, L('Usage', '用量')), failed && el('span', { class: 'help' }, L('Update failed', '更新失敗'))),
     el('p', { class: 'help' }, known ? L('Raw provider values; not inferred remaining balances.', '供應商原始數值，不會推算為剩餘額度。') : L('No provider quota snapshot. Local counts remain separate.', '未有供應商配額快照。本地計數會分開顯示。')),
@@ -684,12 +812,15 @@ function accountQuotaView(a) {
   const rows = (q.usageRows || []).slice(0, 32), budgets = (q.budgets || []).slice(0, 32), refills = (q.refills || []).slice(0, 32);
   const stamp = (label, value, attrs = {}) => el('span', { class: 'quota-time', ...attrs }, label, value ? el('time', { datetime: value, title: value }, date(value)) : '—');
   const blocked = quotaRefreshBlockReason(a), hasData = rows.length > 0 || budgets.length > 0 || refills.length > 0;
-  const failed = q.status === 'error' || quotaRefreshErrors.has(a.id);
+  const quotaErr = quotaRefreshErrors.get(a.id);
+  const throttled = quotaErr?.code === 'QUOTA_REFRESH_THROTTLED';
+  const failed = q.status === 'error' || (Boolean(quotaErr) && !throttled);
   const observedAt = r => r.observedAt || r.updatedAt || q.usageUpdatedAt || q.updatedAt;
   const commonObservation = rows.length > 0 && rows.every(r => observedAt(r) === observedAt(rows[0]));
   const feedback = pending
     ? L('Updating usage…', '正在更新用量…')
-    : failed ? L('Update failed. ', '更新失敗。') + (hasData ? L('Showing previous values. ', '顯示上次數字。') : L('No usage data yet. ', '尚未取得用量。')) + (quotaRefreshErrors.get(a.id) || q.errorCode || 'QUOTA_ERROR')
+    : throttled ? quotaErr.message
+    : failed ? L('Update failed. ', '更新失敗。') + (hasData ? L('Showing previous values. ', '顯示上次數字。') : L('No usage data yet. ', '尚未取得用量。')) + (quotaErr?.message || q.errorCode || 'QUOTA_ERROR')
     : q.status === 'missing' ? hasData ? L('No new values returned. Showing previous values.', '未取得新數字，顯示上次數字。') : L('No usage data returned.', '未取得用量資料。')
     : hasData ? '' : L('No usage data yet.', '尚未取得用量。');
   return el('section', { class: 'account-quota', 'data-quota': a.id, 'aria-label': L('Provider usage', '供應商用量') },
@@ -726,7 +857,7 @@ async function refreshAccountQuota(account) {
   const epoch = S.epoch, returnFocus = document.activeElement?.dataset.action === 'refresh-quota', inDrawer = Boolean($('account-drawer')?.contains(document.activeElement));
   quotaRefreshErrors.delete(account.id); quotaPending.add(account.id); render();
   try { await api(`/accounts/${encodeURIComponent(account.id)}/quota`, { method: 'POST', data: {} }); if (S.epoch === epoch) await refresh(); }
-  catch (error) { if (S.epoch === epoch && S.authenticated) { quotaRefreshErrors.set(account.id, safeError(error)); await refresh(); } }
+  catch (error) { if (S.epoch === epoch && S.authenticated) { quotaRefreshErrors.set(account.id, { code: error?.code || '', message: safeError(error) }); await refresh(); } }
   finally {
     quotaPending.delete(account.id); render();
     if (returnFocus && S.epoch === epoch && S.authenticated && S.route === 'accounts' && !$('action-dialog')?.open && (!document.activeElement || document.activeElement === document.body || (inDrawer && document.activeElement === $('account-drawer')) || document.activeElement?.dataset.action === 'refresh-quota')) {
@@ -739,15 +870,18 @@ async function refreshAccountQuota(account) {
 const subscriptionPending = new Set(), subscriptionRefreshErrors = new Map();
 const subscriptionTierLabel = tier => ({ free: L('Free', '免費'), plus: 'Google AI Plus', pro: 'Google AI Pro', ultra: 'Google AI Ultra', ultra_neon: L('Google AI Ultra · Neon tier', 'Google AI Ultra · Neon 層級') }[tier] || t('unknown'));
 function accountSubscriptionView(a) {
-  const s = a.subscription || {}, pending = subscriptionPending.has(a.id), failed = s.status === 'error' || subscriptionRefreshErrors.has(a.id);
+  const s = a.subscription || {}, pending = subscriptionPending.has(a.id);
+  const refreshErr = subscriptionRefreshErrors.get(a.id);
+  const throttled = refreshErr?.code === 'SUBSCRIPTION_REFRESH_THROTTLED';
+  const failed = s.status === 'error' || (Boolean(refreshErr) && !throttled);
   const known = s.source === 'official' && s.status === 'ok' && s.tier && s.tier !== 'unknown' && !failed;
   const hasPrevious = !known && s.source === 'official' && s.updatedAt && s.tier && s.tier !== 'unknown';
   const blocked = quotaRefreshBlockReason(a);
   return el('section', { class: 'account-subscription', 'data-subscription': a.id, 'aria-label': L('Subscription tier', '訂閱層級') },
     el('div', { class: 'subscription-summary' }, el('h3', { class: 'help', style: 'font-size:inherit;font-weight:inherit' }, L('Subscription', '訂閱')), badge(known ? subscriptionTierLabel(s.tier) : t('unknown'), known ? 'teal' : failed ? 'amber' : '', false, { 'data-subscription-tier': '' }),
-      btn(pending ? L('Checking…', '查詢中…') : L('Check subscription', '查詢訂閱'), () => refreshAccountSubscription(a), { class: 'compact quiet', 'data-action': 'refresh-subscription', 'data-id': a.id, disabled: pending || Boolean(blocked), title: blocked || L('Read-only GetUsageInfo tier; no generation or quota changes', '唯讀 GetUsageInfo 層級，不會生成或更改配額') })),
+      btn(pending ? L('Checking…', '查詢中…') : L('Check subscription', '查詢訂閱'), () => refreshAccountSubscription(a), { class: 'compact quiet', 'data-action': 'refresh-subscription', 'data-id': a.id, disabled: pending || Boolean(blocked), title: blocked || L('Read-only GetUserStatus tier; no generation or quota changes', '唯讀 GetUserStatus 層級，不會生成或更改配額') })),
     el('div', { class: 'subscription-meta help', role: 'status', 'aria-live': 'polite', 'data-subscription-feedback': '' },
-      pending ? L('Checking Google subscription tier…', '正在查詢 Google 訂閱層級…') : failed ? L('Current tier unknown — ', '目前層級未知 — ') + (subscriptionRefreshErrors.get(a.id) || s.errorCode || 'SUBSCRIPTION_FETCH_FAILED') : known ? L('Google GetUsageInfo access tier, not billing-owner proof.', 'Google GetUsageInfo 回報的權限層級，不代表付款人證明。') : L('Not checked or no recognized tier returned.', '未查詢或未回報可識別層級。'),
+      pending ? L('Checking Google subscription tier…', '正在查詢 Google 訂閱層級…') : throttled ? refreshErr.message : failed ? L('Current tier unknown — ', '目前層級未知 — ') + (refreshErr?.message || s.errorCode || 'SUBSCRIPTION_FETCH_FAILED') : known ? L('Google GetUserStatus access tier, not billing-owner proof.', 'Google GetUserStatus 回報的權限層級，不代表付款人證明。') : L('Not checked or no recognized tier returned.', '未查詢或未回報可識別層級。'),
       hasPrevious && el('span', {}, L('Last confirmed: ', '上次確認：') + subscriptionTierLabel(s.tier)),
       s.updatedAt && el('time', { datetime: s.updatedAt, title: s.updatedAt, 'data-subscription-observed': '' }, L('Last checked ', '上次查詢 ') + date(s.updatedAt))));
 }
@@ -757,7 +891,7 @@ async function refreshAccountSubscription(account) {
   const epoch = S.epoch, returnFocus = document.activeElement?.dataset.action === 'refresh-subscription', inDrawer = Boolean($('account-drawer')?.contains(document.activeElement));
   subscriptionRefreshErrors.delete(account.id); subscriptionPending.add(account.id); render();
   try { await api(`/accounts/${encodeURIComponent(account.id)}/subscription`, { method: 'POST', data: {} }); if (S.epoch === epoch) await refresh(); }
-  catch (error) { if (S.epoch === epoch && S.authenticated) { subscriptionRefreshErrors.set(account.id, safeError(error)); await refresh(); } }
+  catch (error) { if (S.epoch === epoch && S.authenticated) { subscriptionRefreshErrors.set(account.id, { code: error?.code || '', message: safeError(error) }); await refresh(); } }
   finally {
     subscriptionPending.delete(account.id); render();
     if (returnFocus && S.epoch === epoch && S.authenticated && S.route === 'accounts' && !$('action-dialog')?.open && (!document.activeElement || document.activeElement === document.body || (inDrawer && document.activeElement === $('account-drawer')) || document.activeElement?.dataset.action === 'refresh-subscription')) {
@@ -933,6 +1067,8 @@ async function testAccountModel(a, model) {
     if (target && !target.disabled) { target.focus({ preventScroll: true }); if (inDrawer) ensureVisibleInDrawer(target); }
   }
 }
+const modelExcludedByPlan = (a, model) =>
+  Array.isArray(a.planExcludedModels) && a.planExcludedModels.includes(model);
 function modelStateLabel(state) {
   return ({ unverified: L('Not verified', '未驗證'), verified: L('Last verified', '曾成功驗證'), rejected: L('Previous upstream rejection', '曾被上游拒絕'), blocked: L('Previous account rejection (historical)', '過往帳戶拒絕紀錄') })[state] || L('Not verified', '未驗證');
 }
@@ -941,11 +1077,12 @@ function accountModelStates(a) {
   const models = entries.length ? entries : (S.overview?.models || []).map(m => [m, { state: 'unverified' }]);
   return el('div', { class: 'compact-models', 'data-account-model-states': a.id }, models.map(([model, state]) => {
     const currentState = state?.state || 'unverified';
+    const planExcluded = currentState !== 'verified' && modelExcludedByPlan(a, model);
     const result = modelTests.get(`${a.id}:${model}`), blocked = a.routingAllowed === false || a.authenticationStatus !== 'signed_in';
-    return el('div', { class: 'compact-model-row', 'data-provider-model': model, 'data-provider-state': currentState },
+    return el('div', { class: 'compact-model-row', 'data-provider-model': model, 'data-provider-state': currentState, ...(planExcluded ? { 'data-plan-excluded': 'true' } : {}) },
       mono(model),
       el('div', { class: 'model-row-controls' },
-        badge(modelStateLabel(currentState), currentState === 'verified' ? 'teal' : ['rejected', 'blocked'].includes(currentState) ? 'rose' : ''),
+        badge(planExcluded ? L('Free plan · not routed', '免費方案 · 不路由', '免费方案 · 不路由') : modelStateLabel(currentState), currentState === 'verified' ? 'teal' : ['rejected', 'blocked'].includes(currentState) ? 'rose' : ''),
         el('span', { role: 'status', class: `model-test-result ${result?.status || ''}`, title: result?.error || (result?.at ? date(result.at) : ''), 'data-model-test-result': '' }, result?.status === 'busy' ? '…' : result?.status === 'ok' ? 'OK' : result?.status === 'fail' ? 'Fail' : '—'),
         btn('Test', () => testAccountModel(a, model), { class: 'compact', 'data-action': 'test-model', 'data-id': a.id, 'data-model': model, disabled: blocked || result?.status === 'busy', title: blocked ? L('Account unavailable or excluded by routing policy', '帳戶未登入或被路由政策排除') : L('Test this account and model', '測試此帳戶及模型') })),
       result?.status === 'fail' && el('small', { class: 'model-test-error' }, result.error),
@@ -957,7 +1094,8 @@ function accountAttentionReasons(a) {
   if (a.status === 'auth_error' || a.authenticationStatus === 'auth_error') reasons.push({ key: 'auth', label: L('Authentication error', '驗證失敗'), tone: 'rose' });
   else if (a.status === 'login_required' || a.authenticationStatus === 'login_required') reasons.push({ key: 'auth', label: L('Sign-in required', '需要重新登入'), tone: 'amber' });
   if (accountCoolingDown(a)) reasons.push({ key: 'cooldown', label: L('Routing cooldown', '路由冷卻中'), tone: 'amber' });
-  if (a.quota?.status === 'error' || quotaRefreshErrors.has(a.id)) reasons.push({ key: 'quota', label: L('Quota refresh failed', '額度更新失敗'), tone: 'amber' });
+  const hasQuotaError = a.quota?.status === 'error' || isQuotaRefreshError(a.id);
+  if (hasQuotaError) reasons.push({ key: 'quota', label: L('Quota refresh failed', '額度更新失敗'), tone: 'amber' });
   const rejected = Object.values(a.modelStates || {}).filter(s => ['rejected', 'blocked'].includes(s.state)).length;
   if (rejected) reasons.push({ key: 'models', label: L(`${rejected} previous upstream rejection${rejected === 1 ? '' : 's'}`, `${rejected} 個過往上游拒絕紀錄`), tone: 'rose' });
   return reasons.map(reason => ({ ...reason, category: reason.key === 'quota' ? 'freshness' : reason.key === 'cooldown' ? 'pause' : 'action' }));
@@ -990,7 +1128,7 @@ function dailyQuota(a) {
       el('strong', { class: 'daily-value number' }, pct !== null ? `${num(row.providerPercent)}%` : t('unknown'), el('small', {}, pct !== null ? L(' used', ' 已用') : '')),
       pct !== null && el('div', { class: 'daily-bar', 'aria-hidden': true }, el('span', { class: barTone || null, style: `width:${pct}%` })),
       row?.providerTimestamp && row.timestampMeaning === 'window_refresh' && el('small', { class: 'daily-window' }, L('Updates ', '額度更新 '), el('time', { datetime: row.providerTimestamp, title: L('Update time does not guarantee a full refill.', '額度更新時間唔代表一定補滿。') }, new Intl.DateTimeFormat(S.lang, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(row.providerTimestamp)))));
-  }), el('small', { class: 'daily-data-time', 'data-usage-observed-at': dataAt || '' }, quotaRefreshErrors.has(a.id) || q.status === 'error' ? rows.length ? L('Update failed · showing saved data', '更新失敗 · 顯示已儲存資料') : L('Update failed · no saved usage', '更新失敗 · 尚未有已儲存用量') : q.status === 'missing' && rows.length ? L('No newer usage · showing saved data', '未有新用量 · 顯示已儲存資料') : dataAt ? L('Data ', '資料 ') + date(dataAt) : L('No usage data yet', '尚未有用量資料')));
+  }), el('small', { class: 'daily-data-time', 'data-usage-observed-at': dataAt || '' }, (isQuotaRefreshError(a.id) || q.status === 'error') ? rows.length ? L('Update failed · showing saved data', '更新失敗 · 顯示已儲存資料') : L('Update failed · no saved usage', '更新失敗 · 尚未有已儲存用量') : q.status === 'missing' && rows.length ? L('No newer usage · showing saved data', '未有新用量 · 顯示已儲存資料') : dataAt ? L('Data ', '資料 ') + date(dataAt) : L('No usage data yet', '尚未有用量資料')));
 }
 function relativeTime(value) {
   if (!value) return '—';
@@ -1010,9 +1148,11 @@ function accountModelChips(a) {
   const states = a.modelStates || {};
   return el('div', { class: 'model-chips', 'aria-label': L('Model verification summary', '模型驗證摘要') }, models.map(m => {
     const st = states[m]?.state || 'unverified';
+    const planExcluded = st !== 'verified' && modelExcludedByPlan(a, m);
     const short = m === 'gemini-hydrogen' ? 'hydrogen' : m === 'gemini-neon' ? 'neon' : m === 'gemini-flash-lite' ? 'lite' : m;
-    const cls = st === 'verified' ? 'ok' : ['rejected', 'blocked'].includes(st) ? 'rejected' : '';
-    return el('span', { class: `m-chip ${cls}`.trim(), title: `${m}: ${modelStateLabel(st)}` }, el('i', { 'aria-hidden': true }), short);
+    const cls = st === 'verified' ? 'ok' : ['rejected', 'blocked'].includes(st) ? 'rejected' : planExcluded ? 'unavailable' : '';
+    const title = planExcluded ? `${m}: ${L('Free plan · not routed', '免費方案 · 不路由', '免费方案 · 不路由')}` : `${m}: ${modelStateLabel(st)}`;
+    return el('span', { class: `m-chip ${cls}`.trim(), title, 'data-model-chip': m, ...(planExcluded ? { 'data-plan-excluded': 'true' } : {}) }, el('i', { 'aria-hidden': true }), short);
   }));
 }
 function poolCurrentWindowSummary(all = S.accounts || []) {
@@ -1063,7 +1203,7 @@ function poolPulseGrid() {
       el('div', { class: 'pulse-main' }, el('span', { class: 'pulse-value number' }, num(m.requests), el('small', {}, L(' reqs', ' 請求'))), el('span', { class: 'pulse-sub number' }, sample.length ? `P50 ${duration(m.p50Ms)} · P95 ${duration(m.p95Ms)}` : L('Measured durations', '已量度延遲'))),
       el('div', { class: 'spark-bars', 'aria-hidden': true }, sample.length ? sample.map(r => el('i', { class: Number(r.status) >= 400 ? 'err' : null, style: `height:${Math.max(14, Math.round((r.durationMs / maxMs) * 100))}%` })) : el('i', { style: 'height:18%;opacity:0.25' }))),
     el('article', { class: 'pulse-card' },
-      el('div', { class: 'pulse-head' }, el('span', {}, L('QUOTA EFFICIENCY', '配額效率策略')), badge(versionTag())),
+      el('div', { class: 'pulse-head' }, el('span', {}, L('QUOTA EFFICIENCY', '配額效率策略')), versionTag() && badge(versionTag())),
       el('div', { class: 'pulse-main' }, el('span', { class: 'pulse-value mono', style: 'font-size:15px' }, 'gemini-neon / hydrogen'), el('span', { class: 'pulse-sub pulse-accent' }, L('Neon ~1.6–2× quota vs Hydrogen', 'Neon 僅約 Hydrogen 1.6–2× 配額'))),
       el('div', { class: 'pulse-sub' }, L('Both 512k · Hydrogen ~2× faster', '兩者均為 512k · Hydrogen 快約 2×'))));
 }
@@ -1071,6 +1211,20 @@ function presetSnippetText(preset = S.preset) {
   const base = gatewayBaseUrl();
   if (preset === 'cline') {
     return `// Plan / Daily Flagship: gemini-neon (512k Pro · ~1.6-2x quota; gemini-argon aliases here)\n// Fast / High-Volume:    gemini-hydrogen (512k · ~2x faster)\n{\n  "apiProvider": "openai",\n  "openAiBaseUrl": ${JSON.stringify(base)},\n  "openAiModelId": "gemini-neon"\n}`;
+  }
+  if (preset === 'mcp') {
+    const mcpUrl = gatewayMcpUrl();
+    return JSON.stringify({
+      mcpServers: {
+        'gemini-app': {
+          type: 'http',
+          url: mcpUrl,
+          headers: {
+            Authorization: 'Bearer ${GEMINI_GATEWAY_KEY}',
+          },
+        },
+      },
+    }, null, 2);
   }
   if (preset === 'curl') {
     return `curl ${JSON.stringify(`${base}/chat/completions`)} \\\n  -H "Authorization: Bearer $GEMINI_GATEWAY_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"gemini-neon","messages":[{"role":"user","content":"Hi"}]}'`;
@@ -1113,9 +1267,10 @@ function bottomDeck() {
           el('div', {}, el('strong', {}, L('Client API Keys', '客戶端 API 金鑰')), el('span', { class: 'muted', style: 'margin-left:8px' }, L(`${keyCount} active`, `${keyCount} 個有效`))),
           link('keys', L('Manage / Reveal →', '管理／顯示 →'), { class: 'button compact' })),
         el('div', { class: 'row' },
-          el('span', { class: 'muted', style: 'font-size:11.5px;font-weight:560' }, L('Recommended Dual-Model Preset:', '推薦雙模型配置預設：')),
-          el('div', { class: 'preset-tabs', role: 'group', 'aria-label': L('Client preset', '客戶端預設') },
-            [['codex', 'Codex CLI'], ['cline', 'Cline / Roo'], ['curl', 'cURL']].map(([key, label]) => btn(label, () => { S.preset = key; updateContent(); }, { class: 'preset-tab', 'aria-pressed': String(S.preset === key) })))),
+          el('span', { class: 'muted', style: 'font-size:11.5px;font-weight:560' }, L('Recommended Dual-Model Preset:', '推薦雙模型配置預設：', '推荐双模型配置预设：')),
+          el('div', { class: 'preset-tabs', role: 'group', 'aria-label': L('Client preset', '客戶端預設', '客户端预设') },
+            [['codex', 'Codex CLI'], ['cline', 'Cline / Roo'], ['mcp', 'MCP'], ['curl', 'cURL']].map(([key, label]) => btn(label, () => { S.preset = key; updateContent(); }, { class: 'preset-tab', 'data-preset': key, 'aria-pressed': String(S.preset === key) })))),
+        S.preset === 'mcp' && !mcpEndpointEnabled() && el('p', { class: 'help' }, badge(L('MCP disabled', 'MCP 已停用'), 'amber'), ' ', L('Enable POST /mcp in ', '請先於設定啟用 POST /mcp：'), link('settings', L('Settings →', '設定 →'))),
         el('pre', { class: 'deck-snippet', tabindex: '0', 'aria-label': L('Quick connect configuration', '快速接入設定') }, presetSnippetText()),
         el('div', { class: 'row' },
           btn([icon('copy'), L('Copy preset', '複製配置')], () => copy(presetSnippetText()), { class: 'compact' }),
@@ -1388,7 +1543,7 @@ function requestMetadata(r) {
     const value = r[key];
     if (['number', 'boolean'].includes(typeof value) || value === null) result[key] = value;
     else if (typeof value === 'string') {
-      if (key === 'path') result[key] = ['/v1/models', '/v1/chat/completions', '/v1/responses'].includes(value) ? value : '[other endpoint]';
+      if (key === 'path') result[key] = ['/v1/models', '/v1/chat/completions', '/v1/responses', '/mcp'].includes(value) ? value : '[other endpoint]';
       else if (key === 'errorCode') result[key] = /^[A-Z0-9_]{1,64}$/.test(value) ? value : '[redacted]';
       else result[key] = /https?:|@|Bearer\s|sk-|gsk_/i.test(value) ? '[redacted]' : value.slice(0, 160);
     }
@@ -2035,9 +2190,34 @@ function auditsPage() {
 function modelOptions() { return (S.overview.models || []).map(model => [model, model]); }
 function snippet() {
   const base = location.protocol === 'file:' ? '<GATEWAY_ORIGIN>/v1' : `${location.origin}/v1`;
+  const origin = location.protocol === 'file:' ? '<GATEWAY_ORIGIN>' : location.origin;
+  const mcpUrl = `${origin}/mcp`;
   const model = S.clientModel || '<MODEL_ID>';
   if (S.snippet === 'python') return `import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url=${JSON.stringify(base)},\n    api_key=os.environ["GEMINI_GATEWAY_KEY"],\n)\nresponse = client.chat.completions.create(\n    model=${JSON.stringify(model)},\n    messages=[{"role": "user", "content": "Hello"}],\n    extra_body={"thinking_level": 2},\n)\nprint(response.choices[0].message.content)`;
   if (S.snippet === 'javascript') return `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: ${JSON.stringify(base)},\n  apiKey: process.env.GEMINI_GATEWAY_KEY,\n});\nconst response = await client.chat.completions.create({\n  model: ${JSON.stringify(model)},\n  messages: [{ role: "user", content: "Hello" }],\n  thinking_level: 2,\n});\nconsole.log(response.choices[0].message.content);`;
+  if (S.snippet === 'mcp-http') return JSON.stringify({
+    mcpServers: {
+      'gemini-app': {
+        type: 'http',
+        url: mcpUrl,
+        headers: {
+          Authorization: 'Bearer ${GEMINI_GATEWAY_KEY}',
+        },
+      },
+    },
+  }, null, 2);
+  if (S.snippet === 'mcp-stdio') return JSON.stringify({
+    mcpServers: {
+      'gemini-app': {
+        command: 'node',
+        args: ['/absolute/path/to/gemini-app2api/bin/gemini-gateway', 'mcp'],
+        env: {
+          GEMINI_GATEWAY_URL: origin,
+          GEMINI_GATEWAY_API_KEY: '${GEMINI_GATEWAY_KEY}',
+        },
+      },
+    },
+  }, null, 2);
   return `curl ${JSON.stringify(`${base}/chat/completions`)} \\\n  -H "Authorization: Bearer $GEMINI_GATEWAY_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify({ model, messages: [{ role: 'user', content: 'Hello' }], thinking_level: 2 }, null, 2).replace(/'/g, "'\\''")}'`;
 }
 async function copyClientExample() {
@@ -2046,14 +2226,29 @@ async function copyClientExample() {
 function modelsPage() {
   const options = modelOptions(); if (!options.some(([m]) => m === S.clientModel)) S.clientModel = options[0]?.[0] || '';
   const base = location.protocol === 'file:' ? '<GATEWAY_ORIGIN>/v1' : `${location.origin}/v1`;
+  const mcpUrl = location.protocol === 'file:' ? '<GATEWAY_ORIGIN>/mcp' : `${location.origin}/mcp`;
+  const mcpOn = mcpEndpointEnabled();
+  const isMcpSnippet = S.snippet === 'mcp-http' || S.snippet === 'mcp-stdio';
   const modelSelect = select('client-model', options.length ? options : [['', L('No models reported', '未有回報模型')]], S.clientModel, value => { S.clientModel = value; $('client-snippet').textContent = snippet(); });
   modelSelect.disabled = !options.length || S.testBusy;
+  const snippetHelp = S.snippet === 'mcp-http'
+    ? L('Streamable HTTP MCP JSON (Claude Code / Cursor / Windsurf / Cline) · exposes ask_gemini, gemini_search, and gemini_quota via Bearer API keys. VS Code uses top-level "servers" and Codex CLI uses [mcp_servers.gemini_app] TOML; replace ${GEMINI_GATEWAY_KEY} if your client does not expand env vars.', 'Streamable HTTP MCP 嚴格 JSON（適用 Claude Code / Cursor / Windsurf / Cline）· 透過 Bearer API 金鑰提供 ask_gemini、gemini_search 與 gemini_quota。VS Code 須改用頂層 "servers"，Codex CLI 須使用 [mcp_servers.gemini_app] TOML；若客戶端不支援環境變數展開請自行替換。')
+    : S.snippet === 'mcp-stdio'
+      ? L('stdio MCP bridge (e.g. Claude Desktop) · point args[0] to your local deployed gemini-app2api/bin/gemini-gateway path. Forwards JSON-RPC over stdin/stdout to POST /mcp using GEMINI_GATEWAY_URL + GEMINI_GATEWAY_API_KEY.', 'stdio MCP 橋接（如 Claude Desktop）· 請將 args[0] 改為你本機部署的 gemini-app2api/bin/gemini-gateway 絕對路徑，透過 stdin/stdout 轉發 JSON-RPC 至 POST /mcp。')
+      : L('Chat Completions example · requested thinking level 2. The resolved level must be read from the actual response, not assumed.', 'Chat Completions 範例 · 請求 thinking level 2。實際 resolved level 須以真實回應為準，不應假定相同。');
   const clients = panel(L('Client setup', '客戶端設定'), L('Use a caller API key, never your admin password or Google credentials.', '請使用呼叫端 API 金鑰，切勿使用管理員密碼或 Google 憑證。'), body(el('div', { class: 'form-stack' },
     el('div', { class: 'connection-facts' }, el('label', {}, 'Base URL', el('input', { id: 'client-base', value: base, readonly: true })), btn([icon('copy'), L('Copy URL', '複製網址')], () => copy(base), { id: 'copy-client-base' }), el('label', {}, L('Model', '模型'), modelSelect)),
+    el('div', { class: 'connection-mcp-row' },
+      el('label', {}, L('MCP Endpoint (Streamable HTTP)', 'MCP 端點（Streamable HTTP）'), el('input', { id: 'client-mcp-url', value: mcpUrl, readonly: true })),
+      btn([icon('copy'), L('Copy MCP URL', '複製 MCP 網址')], () => copy(mcpUrl), { id: 'copy-client-mcp' }),
+      el('div', { class: 'mcp-status-cell' },
+        badge(mcpOn ? L('MCP enabled', 'MCP 已啟用') : L('MCP disabled', 'MCP 已停用'), mcpOn ? 'teal' : 'amber', false, { id: 'client-mcp-status' }),
+        link('settings', mcpOn ? L('Settings →', '設定 →') : L('Enable in Settings →', '到設定啟用 →'), { class: 'button compact quiet' }))),
     el('p', { class: 'help' }, L('Key environment variable: ', '金鑰環境變數：'), mono('GEMINI_GATEWAY_KEY'), L(' · Supply it privately in your client environment. This console never inserts a key into examples.', ' · 請在客戶端環境私下設定。管理台不會將金鑰加入範例。')),
-    el('div', { class: 'segmented', 'aria-label': L('Example language', '範例語言') }, [['curl', 'cURL'], ['python', 'Python'], ['javascript', 'JavaScript']].map(([key, name]) => btn(name, () => { S.snippet = key; updateContent(); }, { id: `snippet-${key}`, 'aria-pressed': String(S.snippet === key), 'data-snippet': key }))),
-    el('p', { class: 'help' }, L('Chat Completions example · requested thinking level 2. The resolved level must be read from the actual response, not assumed.', 'Chat Completions 範例 · 請求 thinking level 2。實際 resolved level 須以真實回應為準，不應假定相同。')),
-    el('pre', { id: 'client-snippet', tabindex: '0', 'aria-label': L('Client connection example', '客戶端連線範例') }, snippet()), el('div', { class: 'row' }, btn([icon('copy'), L('Copy example', '複製範例')], copyClientExample, { id: 'copy-snippet', disabled: !options.length }), link('keys', L('Manage API keys →', '管理 API 金鑰 →'))),
+    el('div', { class: 'segmented', 'aria-label': L('Example language', '範例語言') }, [['curl', 'cURL'], ['python', 'Python'], ['javascript', 'JavaScript'], ['mcp-http', 'MCP (HTTP)'], ['mcp-stdio', 'MCP (stdio)']].map(([key, name]) => btn(name, () => { S.snippet = key; updateContent(); }, { id: `snippet-${key}`, 'aria-pressed': String(S.snippet === key), 'data-snippet': key }))),
+    el('p', { class: 'help', id: 'client-snippet-help' }, snippetHelp),
+    isMcpSnippet && !mcpOn && notice(L('POST /mcp is currently disabled in Settings. Enable it before connecting an MCP client.', 'POST /mcp 目前已在設定中停用，請先啟用再連接 MCP 客戶端。'), 'amber', { id: 'client-mcp-disabled-notice' }),
+    el('pre', { id: 'client-snippet', tabindex: '0', 'aria-label': L('Client connection example', '客戶端連線範例') }, snippet()), el('div', { class: 'row' }, btn([icon('copy'), L('Copy example', '複製範例')], copyClientExample, { id: 'copy-snippet', disabled: !isMcpSnippet && !options.length }), link('keys', L('Manage API keys →', '管理 API 金鑰 →'))),
     el('p', { class: 'help', id: 'client-copy-state', role: 'status' }, S.configCopied ? L('Copied in this view, not verified as connected. Run a normal request, then inspect Requests.', '本次畫面已複製，但未驗證連線。請發出正常請求，再到請求頁檢視。') : L('Examples are not executed here. No model request is sent automatically.', '範例不會在此執行，亦不會自動發送模型請求。')))));
   const catalogue = panel(L('Advertised models', '已提供的模型'), L('Reported IDs, not a live access or quota check.', '已回報識別碼，並非即時存取或配額檢查。'), options.length ? options.map(([m]) => el('div', { class: 'model-row' }, el('h3', {}, m), btn([icon('copy'), L('Copy ID', '複製識別碼')], () => copy(m), { id: `copy-model-${m}`, class: 'quiet' }))) : empty());
   const capabilities = fold('capabilities-details', L('Supported API, prompt tools & limits', '支援 API、提示詞工具與限制'), body(el('div', { class: 'form-stack' }, notice(L('Tool calling uses the disclosed prompt protocol, not native structured function calling. The caller executes tools; this console does not.', '工具呼叫採用已披露的提示詞協議，並非原生結構化函數呼叫。工具由呼叫端執行，本管理台不會執行。')), el('p', {}, L('Chat Completions and Responses support an explicit text, structured-output, and function subset. Ordinary SSE streams incrementally after a 2,048-byte prefix hold, while structured-output and native_search turns buffer until terminal validation. Replay the complete linked history; opaque continuation is unsupported.', 'Chat Completions 及 Responses 支援明確的文字、結構化輸出與函數子集。一般 SSE 會在保留首 2,048 位元組前綴後增量串流；結構化輸出及 native_search 請求則會緩衝至完成終端驗證。每輪須重播完整關聯歷史；不支援不透明續接。')), el('p', {}, L('Token usage reports gateway heuristic estimates (estimated: true), never official Google billing counters. Native search (native_search: true) is a separate explicit opt-in, not OpenAI web_search. Unsupported options fail explicitly.', 'Token 用量回報閘道估算值（estimated: true），並非官方 Google 計費或精確統計。原生搜尋（native_search: true）須獨立明確啟用，並非 OpenAI 內建 web_search 工具。不支援選項會明確報錯。')))), S.capabilitiesOpen, { class: 'panel section-fold' });
@@ -2136,9 +2331,13 @@ async function toggleRevealKey(k) {
 function keysPage() {
   const keys = S.keys === null ? null : S.keys.filter(k => !k.revokedAt);
   const base = location.protocol === 'file:' ? '<GATEWAY_ORIGIN>/v1' : `${location.origin}/v1`;
+  const mcpUrl = location.protocol === 'file:' ? '<GATEWAY_ORIGIN>/mcp' : `${location.origin}/mcp`;
+  const mcpOn = mcpEndpointEnabled();
   const endpointStrip = el('section', { class: 'panel endpoint-strip' }, el('div', { class: 'endpoint-strip-main' },
-    el('div', { class: 'endpoint-strip-copy' }, el('span', { class: 'eyebrow' }, L('OPENAI-COMPATIBLE ENDPOINT', 'OPENAI 相容端點')), el('div', { class: 'endpoint-url-row' }, mono(base), btn([icon('copy'), L('Copy Base URL', '複製 Base URL')], () => copy(base), { id: 'copy-keys-base', class: 'compact' }))),
-    el('div', { class: 'endpoint-strip-aside' }, el('span', { class: 'help' }, L('Bearer keys authenticate /v1/* client requests and can be copied or revoked here anytime.', 'Bearer 金鑰用於驗證 /v1/* 客戶端請求，可隨時在此複製或撤銷。')), link('models', L('Client setup →', '客戶端設定 →'), { class: 'button compact quiet' }))));
+    el('div', { class: 'endpoint-strip-group' },
+      el('div', { class: 'endpoint-strip-copy' }, el('span', { class: 'eyebrow' }, L('OPENAI-COMPATIBLE ENDPOINT', 'OPENAI 相容端點')), el('div', { class: 'endpoint-url-row' }, mono(base), btn([icon('copy'), L('Copy Base URL', '複製 Base URL')], () => copy(base), { id: 'copy-keys-base', class: 'compact' }))),
+      el('div', { class: 'endpoint-strip-copy' }, el('span', { class: 'eyebrow' }, L('MCP STREAMABLE HTTP ENDPOINT', 'MCP STREAMABLE HTTP 端點')), el('div', { class: 'endpoint-url-row' }, mono(mcpUrl), btn([icon('copy'), L('Copy MCP URL', '複製 MCP 網址')], () => copy(mcpUrl), { id: 'copy-keys-mcp', class: 'compact' }), badge(mcpOn ? L('Enabled', '已啟用') : L('Disabled', '已停用'), mcpOn ? 'teal' : 'amber', false, { id: 'keys-mcp-status' })))),
+    el('div', { class: 'endpoint-strip-aside' }, el('span', { class: 'help' }, L('Bearer keys authenticate both /v1/* and /mcp client requests and can be copied or revoked here anytime.', 'Bearer 金鑰同時驗證 /v1/* 與 /mcp 客戶端請求，可隨時在此複製或撤銷。')), link('models', L('Client setup →', '客戶端設定 →'), { class: 'button compact quiet' }))));
   return [endpointStrip,
     panel(L('Gateway API keys', '閘道 API 金鑰'), L('Only active keys are listed. Revoked keys stop working immediately and are removed from this list.', '只列出有效金鑰。撤銷後會即時失效並從清單移除。'), keys === null ? (S.loading ? el('div', { class: 'loading' }, t('loading')) : empty(L('Keys not loaded', '尚未讀取金鑰'), L('Refresh to retry. No credentials are assumed.', '請重新整理以重試，不會假定任何憑證。'))) : keys.length ? table([t('label'), L('API key', 'API 金鑰'), L('Created', '建立時間'), L('Last used', '上次使用'), L('Actions', '操作')], keys.map(k => {
       const shown = revealedKeys.get(k.id);
@@ -2151,7 +2350,7 @@ function keysPage() {
       return [k.label || '—', secretCell, date(k.createdAt), date(k.lastUsedAt), actionCell];
     }), t('keys')) : empty(L('No active API keys', '沒有有效 API 金鑰'), L('Create a separate key for each client so you can copy or revoke it independently.', '為每個客戶端建立獨立金鑰，方便隨時複製或撤銷。')))];
 }
-const editableSettings = ['timeoutMs', 'maxConcurrent', 'continuation', 'allowRemoteImages', 'sessionTtlMs', 'maxSessions'];
+const editableSettings = ['timeoutMs', 'maxConcurrent', 'continuation', 'allowRemoteImages', 'mcpEnabled', 'sessionTtlMs', 'maxSessions'];
 function readableMilliseconds(value) { return finite(value) && Number.isInteger(value) && value >= 0 ? `${value} ms = ${value / 1000} s = ${value / 60000} min` : L('Enter whole milliseconds.', '請輸入整數毫秒。'); }
 function settingsPage() {
   const settings = S.settings || {}, draft = S.draft || Object.fromEntries(editableSettings.map(k => [k, settings[k]]));
@@ -2162,6 +2361,7 @@ function settingsPage() {
     el('fieldset', {}, el('legend', {}, L('Request limits', '請求限制')), el('div', { class: 'form-grid' }, field('timeoutMs'), field('maxConcurrent'))),
     el('fieldset', {}, el('legend', {}, L('Sticky routing sessions', '固定路由工作階段')), el('div', { class: 'form-grid' }, field('sessionTtlMs'), field('maxSessions'))),
     el('fieldset', {}, el('legend', {}, L('Remote image URLs', '遠端圖片網址')), el('label', { class: 'check-label' }, el('input', { id: 'setting-allowRemoteImages', name: 'allowRemoteImages', type: 'checkbox', role: 'switch', checked: draft.allowRemoteImages === true, disabled: S.settingsBusy, 'aria-describedby': 'remote-images-help', onChange: event => changed('allowRemoteImages', event.target.checked) }), L('Allow remote image URLs', '允許遠端圖片 URL')), el('p', { class: 'help', id: 'remote-images-help' }, L('Off by default. When enabled, the gateway downloads public images and uploads them to Google. The image host sees the gateway IP. Public-address, redirect, size and timeout protections always apply. Base64 images are unaffected. Save to apply to new requests; requests already running may finish.', '預設關閉。開啟後，閘道會下載公網圖片並上傳 Google；圖片網站會見到閘道 IP。公網位址、重新導向、大小及逾時保護一直有效。Base64 圖片不受影響。儲存後套用至新請求；已執行的請求可能繼續完成。'))),
+    el('fieldset', {}, el('legend', {}, L('MCP endpoint (POST /mcp)', 'MCP 端點（POST /mcp）')), el('label', { class: 'check-label' }, el('input', { id: 'setting-mcpEnabled', name: 'mcpEnabled', type: 'checkbox', role: 'switch', checked: draft.mcpEnabled !== false, disabled: S.settingsBusy, 'aria-describedby': 'mcp-enabled-help', onChange: event => changed('mcpEnabled', event.target.checked) }), L('Enable MCP Streamable HTTP endpoint', '啟用 MCP Streamable HTTP 端點')), el('p', { class: 'help', id: 'mcp-enabled-help' }, L('On by default. Exposes ask_gemini, gemini_search, and gemini_quota at POST /mcp using the same Bearer API keys, Origin allowlist, and multi-account pool. Local image file paths are blocked on HTTP /mcp. Save to apply to new requests; requests already running may finish.', '預設開啟。於 POST /mcp 提供 ask_gemini、gemini_search 與 gemini_quota 工具，共用 Bearer API 金鑰、Origin 白名單及多帳戶路由池；HTTP /mcp 會封鎖本機圖片檔案路徑。儲存後套用至新請求；已執行的請求可能繼續完成。'))),
     el('div', { class: 'capability-fact', id: 'setting-continuation' }, el('strong', {}, L('Opaque continuation: unsupported', '不透明對話續接：不支援')), el('p', { class: 'help' }, L('Read-only capability. Clients replay full history; the gateway does not summarize it. Session limits control local routing, not stored conversations.', '唯讀能力說明。客戶端重播完整歷史，閘道唔會另做摘要。工作階段限制只控制本機路由，並非對話儲存。'))),
     el('p', { class: 'help', id: 'draft-state', role: 'status' }, settingsDirty() ? L('Unsaved draft retained when changing pages.', '未儲存草稿會在切換頁面時保留。') : L('No unsaved changes.', '沒有未儲存變更。')),
     el('div', { class: 'actions' }, el('button', { type: 'submit', id: 'save-settings', class: 'primary', disabled: S.settingsBusy || !settingsDirty() }, S.settingsBusy ? L('Saving…', '儲存中…') : L('Save changes', '儲存變更')), btn(L('Discard draft', '捨棄草稿'), () => { S.draft = null; S.settingsError = ''; S.settingsSaved = false; updateContent(); }, { id: 'discard-settings', disabled: S.settingsBusy || !S.draft })),
@@ -2170,7 +2370,7 @@ function settingsPage() {
     el('p', { class: 'help', id: 'diagnostics-snapshot' }, S.diagnosticsAt ? L('Read at: ', '讀取時間：') + date(S.diagnosticsAt) : L('Not loaded. No background diagnostic request.', '尚未讀取，不會在背景請求診斷。')),
     el('div', { class: 'actions' }, btn(S.diagnostics ? L('Refresh diagnostics', '重新讀取診斷') : L('Load diagnostics', '讀取診斷資料'), loadDiagnostics, { id: 'load-diagnostics', disabled: Boolean(S.diagnosticsBusy) }), btn([icon('download'), L('Export diagnostics', '匯出診斷資料')], () => download('diagnostics', { demo: DEMO, snapshotAt: S.diagnosticsAt, diagnostics: S.diagnostics }), { id: 'export-diagnostics', disabled: !S.diagnostics })),
     S.diagnostics && fold('diagnostics-details', L('Sanitized diagnostic JSON', '已清理的診斷 JSON'), el('pre', { id: 'diagnostics-output', tabindex: '0' }, JSON.stringify(S.diagnostics, null, 2)), S.diagnosticsOpen), S.diagnosticsError && notice(S.diagnosticsError, 'rose', { role: 'alert' }))));
-  return [panel(L('Resource limits', '資源限制'), L('Changes apply only when saved.', '儲存後才會套用變更。'), body(form)), fold('advanced', L('Advanced', '進階'), el('div', { class: 'stack' }, el('div', { class: 'advanced-links' }, ['models', 'requests', 'sessions', 'playground', 'overview'].map(navLink)), btn(L('Reload saved admin data', '重新載入已儲存管理資料'), () => refresh(), { id: 'refresh' }), el('p', { class: 'help' }, L('Reloads local records only; use Refresh all on Accounts to read Google usage.', '只重新載入本機紀錄；請在帳戶頁按「全部更新」查詢 Google 用量。')), panel(L('Runtime facts', '執行環境資料'), null, body(definition([[L('Version', '版本'), S.overview.version], [L('Transport', '傳輸'), mono(S.overview.mode)], [L('Tool protocol', '工具協議'), mono(S.overview.toolProtocol)], [L('Bind host', '綁定位址'), mono(settings.host)], [L('Port', '連接埠'), mono(settings.port)], [L('Maximum body size', '請求內容大小上限'), finite(settings.maxBodyBytes) ? `${num(settings.maxBodyBytes)} bytes` : L('Not supplied', '未提供')]]))), diagnostics), false, { class: 'panel advanced-area' })];
+  return [panel(L('Resource limits', '資源限制'), L('Changes apply only when saved.', '儲存後才會套用變更。'), body(form)), fold('advanced', L('Advanced', '進階'), el('div', { class: 'stack' }, el('div', { class: 'advanced-links' }, ['models', 'requests', 'sessions', 'playground', 'overview'].map(navLink)), btn(L('Reload saved admin data', '重新載入已儲存管理資料'), () => refresh(), { id: 'refresh' }), el('p', { class: 'help' }, L('Reloads local records only; use Refresh all on Accounts to read Google usage.', '只重新載入本機紀錄；請在帳戶頁按「全部更新」查詢 Google 用量。')), panel(L('Runtime facts', '執行環境資料'), null, body(definition([[L('Version', '版本'), S.overview.version], [L('Transport', '傳輸'), mono(S.overview.mode)], [L('Tool protocol', '工具協議'), mono(S.overview.toolProtocol)], [L('MCP endpoint', 'MCP 端點'), settings.mcpEnabled === false ? L('Disabled', '已停用') : mono(gatewayMcpUrl())], [L('Bind host', '綁定位址'), mono(settings.host)], [L('Port', '連接埠'), mono(settings.port)], [L('Maximum body size', '請求內容大小上限'), finite(settings.maxBodyBytes) ? `${num(settings.maxBodyBytes)} bytes` : L('Not supplied', '未提供')]]))), diagnostics), false, { class: 'panel advanced-area' })];
 }
 function settingsDirty() { return S.draft && editableSettings.some(key => S.draft[key] !== S.settings?.[key]); }
 async function saveSettings() {
@@ -2505,9 +2705,9 @@ function makeDemo() {
   ];
   const requests = Array.from({ length: 64 }, (_, i) => ({ id: `req_demo_${String(6400 - i).padStart(5, '0')}`, at: ago(i * 22 + 12), path: i % 4 ? '/v1/chat/completions' : '/v1/responses', model: ['gemini-hydrogen', 'gemini-neon', 'gemini-flash-lite'][i % 3], accountId: i % 5 === 0 ? 'acct_reserve' : i % 2 ? 'acct_primary' : 'acct_secondary', status: i % 17 === 5 ? 429 : i % 23 === 12 ? 502 : 200, durationMs: 360 + ((i * 237 + 103) % 1850) + (i % 9 === 0 ? 900 : 0), errorCode: i % 17 === 5 ? 'RATE_LIMITED' : i % 23 === 12 ? 'UPSTREAM_UNAVAILABLE' : null, toolCalls: i % 6 === 0 ? 1 : 0, continued: false }));
   const sessions = Array.from({ length: 8 }, (_, i) => ({ id: `sess_demo_${String(i + 1).padStart(3, '0')}`, accountId: i % 2 ? 'acct_secondary' : 'acct_primary', turns: [12, 6, 3, 8, 2, 17, 4, 1][i], lastUsedAt: ago(i * 58 + 12), inFlight: i < 3 ? 1 : 0 }));
-  const settings = { host: '127.0.0.1', port: 18989, timeoutMs: 120000, maxConcurrent: 6, maxBodyBytes: 4194304, continuation: false, allowRemoteImages: false, sessionTtlMs: 1800000, maxSessions: 256 };
+  const settings = { host: '127.0.0.1', port: 18989, timeoutMs: 120000, maxConcurrent: 6, maxBodyBytes: 4194304, continuation: false, allowRemoteImages: false, mcpEnabled: true, sessionTtlMs: 1800000, maxSessions: 256 };
   return syncDemoState({
-    version: '1.5.3-demo', uptimeSeconds: 31384, mode: 'native-direct', toolProtocol: 'prompt', ready: true,
+    version: 'demo', uptimeSeconds: 31384, mode: 'native-direct', toolProtocol: 'prompt', ready: true,
     metrics: { requests: 3132, errors: 20, active: 3, successRate: 99.36, p50Ms: 1248, p95Ms: 2840 },
     accounts, sessions,
     failovers: [{ at: ago(285), sessionId: 'sess_demo_003', from: 'acct_reserve', to: 'acct_primary', reason: 'rate_limit' }, { at: ago(2140), sessionId: 'sess_demo_006', from: 'acct_primary', to: 'acct_secondary', reason: 'network_error' }],

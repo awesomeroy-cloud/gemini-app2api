@@ -1,9 +1,10 @@
 import { openDirectTurn as defaultOpenDirectTurn } from '../../src/gateway/native-transport.mjs';
 import { createImageBlobCache } from '../../src/gateway/image-upload.mjs';
 import { NativeDirectProvider as DefaultNativeDirectProvider } from '../../src/native-provider.mjs';
-import { automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.mjs';
+import { TOOL_ERRORS, automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.mjs';
+import { canCompleteInterruptedOutput } from '../../src/gateway/output-recovery.mjs';
 import { buildChatPayload as defaultBuildChatPayload } from './transcript.js';
-import { estimateUsage as defaultEstimateUsage } from '../../src/openai-usage.mjs';
+import { estimateUsage as defaultEstimateUsage, measurePromptImagePayload } from '../../src/openai-usage.mjs';
 
 const PREFIX_BYTES = 2048;
 
@@ -239,6 +240,7 @@ export function createGeminiStreamHandler({
       let hasToolCalls = false;
 
       let promptChars = 0;
+      let imageCount = 0;
 
       function ensureTextBlock() {
         if (!textBlock) {
@@ -326,7 +328,8 @@ export function createGeminiStreamHandler({
 
         let body;
         let codec;
-        ({ payload: body, codec } = await buildChatPayload(model, context, options, {
+        let imageCache;
+        ({ payload: body, codec, imageCache } = await buildChatPayload(model, context, options, {
           getCurrentSystemPrompt,
           getCurrentTools,
           toToolDeclaration,
@@ -335,6 +338,7 @@ export function createGeminiStreamHandler({
         promptChars = Array.isArray(body?.messages)
           ? body.messages.reduce((n, m) => n + contentChars(m?.content), 0)
           : 0;
+        ({ imageCount } = measurePromptImagePayload(body));
 
         const authManager = {
           getValidAccessToken: async () => {
@@ -363,6 +367,7 @@ export function createGeminiStreamHandler({
 
         let attempts = 0;
         let recoveryCode;
+        let recoveryReason;
 
         while (true) {
           try {
@@ -435,9 +440,12 @@ export function createGeminiStreamHandler({
 
             const turnResult = await provider.runTurn('pi-session', body, onDelta, {
               incrementalOutput: true,
+              deferToolCalls: true,
               signal: options?.signal,
               recoveryCode,
+              recoveryReason,
               getOutputCommitState,
+              ...(imageCache?.size ? { imageCache } : {}),
             });
             if (turnResult?.thinkingLevel !== undefined && turnResult.thinkingLevel !== null) {
               observedThinking = turnResult.thinkingLevel;
@@ -448,24 +456,31 @@ export function createGeminiStreamHandler({
             break;
           } catch (turnError) {
             if (
-              !options?.signal?.aborted &&
-              turnError?.code === 'NATIVE_TURN_TIMEOUT' &&
-              turnError?.unverifiedOutput !== true &&
-              (hasToolCalls || turnError?.postOutputIdleStall === true || publishedBytes >= PREFIX_BYTES)
+              canCompleteInterruptedOutput({
+                error: turnError,
+                publishedBytes,
+                callCount: toolCallCount,
+                hasVisibleText: publishedBytes > 0 || textBuffer.trim().length > 0,
+                aborted: options?.signal?.aborted === true,
+                allowPrefixPartialOnTransport: false,
+                salvageToolErrors: true,
+                toolErrors: TOOL_ERRORS,
+              })
             ) {
               break;
             }
             if (
               !started &&
-              attempts === 0 &&
               !options?.signal?.aborted &&
               turnError?.code !== 'NATIVE_TURN_ABORTED' &&
               turnError?.code !== 'REQUEST_CANCELLED'
             ) {
               const kind = automaticRecoveryKind(turnError, model.id, { allowAutoModel: true });
-              if (ALLOWED_RECOVERY_KINDS.has(kind)) {
+              const maxRetries = kind === 'tool_protocol' || kind === 'structured_output' ? 2 : 1;
+              if (ALLOWED_RECOVERY_KINDS.has(kind) && attempts < maxRetries) {
                 attempts++;
                 recoveryCode = turnError.code;
+                recoveryReason = turnError.toolProtocolReason ?? turnError.nativeEvidence?.toolProtocolReason ?? null;
                 textBuffer = '';
                 pendingSurrogate = '';
                 observedThinking = null;
@@ -480,7 +495,7 @@ export function createGeminiStreamHandler({
         await startOutput({ flushAll: true });
         endTextBlock();
 
-        const est = estimateUsage({ promptChars, outputBytes: publishedBytes });
+        const est = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes });
         partial.usage = {
           input: est.prompt_tokens,
           output: est.completion_tokens,
@@ -502,8 +517,8 @@ export function createGeminiStreamHandler({
           error?.code === 'NATIVE_TURN_ABORTED' ||
           error?.code === 'REQUEST_CANCELLED';
         const stopReason = isAborted ? 'aborted' : 'error';
-        if (publishedBytes > 0 || promptChars > 0) {
-          const est = estimateUsage({ promptChars, outputBytes: publishedBytes });
+        if (publishedBytes > 0 || promptChars > 0 || imageCount > 0) {
+          const est = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes });
           partial.usage = {
             input: est.prompt_tokens,
             output: est.completion_tokens,
