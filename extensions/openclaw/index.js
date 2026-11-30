@@ -21,7 +21,7 @@ import { decodeSubscription as defaultDecodeSubscription } from '../../src/gatew
 export const PLUGIN_ID = PROVIDER_ID;
 export const PLUGIN_NAME = 'Gemini App';
 export const PLUGIN_DESCRIPTION =
-  'Zero-dependency native Gemini HTTP/2 provider for OpenClaw (Gemini Neon, Hydrogen, Flash Lite, Auto) using your Google Gemini subscription via OAuth.';
+  'Zero-dependency native Gemini HTTP/2 provider for OpenClaw (Gemini Neon, Carbon, Hydrogen, Flash Lite, Auto) using your Google Gemini subscription via OAuth.';
 
 export const EMPTY_CONFIG_SCHEMA = Object.freeze({
   type: 'object',
@@ -54,7 +54,7 @@ export function buildGeminiAppOpenClawProvider(deps = {}) {
         wizard: {
           choiceId: 'gemini-app-oauth',
           choiceLabel: 'Gemini App (Google OAuth)',
-          choiceHint: 'Sign in with your Google Gemini subscription (Neon 512k, Hydrogen 512k, Flash Lite, Auto)',
+          choiceHint: 'Sign in with your Google Gemini subscription (Neon 512k, Carbon 512k on Ultra, Hydrogen 512k, Flash Lite, Auto)',
           groupId: 'google',
           groupLabel: 'Google',
           methodId: 'oauth',
@@ -87,7 +87,7 @@ export function buildGeminiAppOpenClawProvider(deps = {}) {
       resolveDynamicGeminiAppModel(modelId, { baseUrl: providerConfig?.baseUrl }),
     isModernModelRef: ({ modelId }) => {
       const canonical = normalizeGeminiAppModelId(modelId);
-      return canonical === 'gemini-neon' || canonical === 'gemini-hydrogen';
+      return canonical === 'gemini-neon' || canonical === 'gemini-carbon' || canonical === 'gemini-hydrogen';
     },
     formatApiKey: (cred) => {
       if (cred?.type === 'oauth' && typeof cred.access === 'string') return cred.access;

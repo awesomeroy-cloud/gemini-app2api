@@ -43,5 +43,6 @@ export function describeRequest(canonical) {
     promptBytes: Buffer.byteLength(built.messages.map(message => message.content).join('\n'), 'utf8'),
     messageCount: Array.isArray(canonical.messages) ? canonical.messages.length : 0,
     toolCount: built.toolCount,
+    imageCount: Array.isArray(built.images) ? built.images.length : 0,
   };
 }

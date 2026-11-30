@@ -10,7 +10,7 @@ Give **Claude Code**, **Cursor**, **Codex**, **OpenCode**, **Antigravity**, or a
 
 | Tool | Description |
 |---|---|
-| `ask_gemini` | Ask Gemini (`gemini-neon`, `gemini-hydrogen`, `gemini-flash-lite`, or `gemini-auto`) with optional `system` instructions, `thinking_level` (`0`–`2` or `off`–`high`), and up to 16 static PNG/JPEG/WebP images (`path` or `data:` URL). |
+| `ask_gemini` | Ask Gemini (`gemini-neon`, `gemini-carbon` (Google AI Ultra only), `gemini-hydrogen`, `gemini-flash-lite`, or `gemini-auto`) with optional `system` instructions, `thinking_level` (`0`–`2` or `off`–`high`), and up to 16 static PNG/JPEG/WebP images (`path` or `data:` URL). |
 | `gemini_search` | Run a Google Search-grounded query via Gemini Neon (`native_search`) and return the answer with a verified Markdown `Sources` list. |
 | `gemini_quota` | Check your Google Gemini subscription tier (`Free`, `AI Plus`, `AI Pro`, `AI Ultra`) and remaining quota windows. |
 

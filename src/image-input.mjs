@@ -226,14 +226,22 @@ export function normalizeImageUrl(url, detail, decodedCache) {
   }
   return decoded.url;
 }
-export function collectImageInputs(messages, resolvedImages, decodedCache) {
+export function resolveMaxImages(maxImages) {
+  if (maxImages === undefined || maxImages === null || maxImages === 0) return MAX_IMAGES;
+  if (!Number.isSafeInteger(maxImages) || maxImages < 1 || maxImages > MAX_IMAGES) {
+    throw new RangeError(`Invalid maxImages: expected integer 0..${MAX_IMAGES}`);
+  }
+  return maxImages;
+}
+export function collectImageInputs(messages, resolvedImages, decodedCache, maxImages = MAX_IMAGES) {
+  const limit = resolveMaxImages(maxImages);
   let total = 0;
   const images = [], transcript = messages.map(message => {
     if (!Array.isArray(message.content)) return message;
     const content = message.content.map(part => {
       if (part.type === 'text') return part.text;
       if (message.role !== 'user' || part.type !== 'image_url') fail('UNSUPPORTED_IMAGE_ROLE');
-      if (images.length >= MAX_IMAGES) fail('IMAGE_COUNT_EXCEEDED', 413);
+      if (images.length >= limit) fail('IMAGE_COUNT_EXCEEDED', 413);
       const url = part.image_url?.url;
       const decoded = resolvedImages ? resolvedImages[images.length] : /^https?:/i.test(url) ? { url: parseRemoteImageUrl(url).href } : (lookupValidatedCache(decodedCache, url) ?? decodeImageDataUrl(url));
       const { data, mimeType, width, height } = decoded;

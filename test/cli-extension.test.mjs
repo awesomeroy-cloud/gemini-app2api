@@ -151,6 +151,28 @@ test('models command lists direct oauth models in text and JSON (ignoring GEMINI
   assert.match(textCap.out, /\(default\)/);
 });
 
+test('models command lists gemini-carbon with Neon-equivalent metadata in the direct oauth mode without making it the default', async () => {
+  const oauthCap = makeCapture();
+  assert.equal(await runGeminiCli(['models', '--json'], { stdout: oauthCap.stdout, stderr: oauthCap.stderr, env: {} }), 0);
+  const oauthData = JSON.parse(oauthCap.out);
+  assert.deepEqual(oauthData.models.map((m) => m.id), ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto']);
+  assert.deepEqual(oauthData.models.find((m) => m.id === 'gemini-carbon'), {
+    id: 'gemini-carbon',
+    contextWindow: 512000,
+    maxOutputTokens: 16384,
+    thinking: true,
+    default: false,
+  });
+  assert.deepEqual(oauthData.models.filter((m) => m.default).map((m) => m.id), ['gemini-neon']);
+
+  const textCap = makeCapture();
+  assert.equal(await runGeminiCli(['models'], { stdout: textCap.stdout, stderr: textCap.stderr, env: {} }), 0);
+  assert.match(textCap.out, /gemini-carbon/);
+  const helpCap = makeCapture();
+  assert.equal(await runGeminiCli(['--help'], { stdout: helpCap.stdout, stderr: helpCap.stderr, env: {} }), 0);
+  assert.match(helpCap.out, /gemini-carbon/);
+});
+
 test('ask supports positional prompts, stdin piping, -- separator, --system-file, -i images, -o output, and --json', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-cli-ask-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

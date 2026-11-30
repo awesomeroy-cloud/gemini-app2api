@@ -1556,10 +1556,14 @@ button.terms-help {
   display: grid;
   gap: 4px;
 }
+/* Four models: 2x2 up to wide screens, one row of four from 1700px; never a 3+1 orphan. */
 .telemetry-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+}
+@media (min-width: 1700px) {
+  .telemetry-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 .telemetry-card {
   background: var(--inset);

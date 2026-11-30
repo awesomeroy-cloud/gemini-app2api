@@ -40,7 +40,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, models =
     {
       name: 'ask_gemini',
       description:
-        'Ask Google Gemini (512k context Gemini Neon / Hydrogen, Flash Lite, or Auto) for a second opinion, code/architecture review, long-document analysis, or multimodal image inspection.',
+        'Ask Google Gemini (512k context Gemini Neon / Carbon / Hydrogen, Flash Lite, or Auto) for a second opinion, code/architecture review, long-document analysis, or multimodal image inspection.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -58,7 +58,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, models =
             type: 'string',
             enum: [...models],
             description:
-              'Model ID: gemini-neon (default, highest capability, 512k), gemini-hydrogen (fast, 512k), gemini-flash-lite (lightweight, 128k)' +
+              'Model ID: gemini-neon (default, highest capability, 512k), gemini-carbon (code and complex work, Google AI Ultra accounts only, 512k), gemini-hydrogen (fast, 512k), gemini-flash-lite (lightweight, 128k)' +
               (models.includes('gemini-auto') ? ', or gemini-auto (dynamic routing / Free tier).' : '.'),
           },
           thinking_level: {

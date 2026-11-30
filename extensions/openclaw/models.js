@@ -1,4 +1,5 @@
 import { MODEL_SPECS } from '../../src/openai-contract.mjs';
+import { isCarbonExcludedTier } from '../../src/gateway/subscription.mjs';
 
 export const PROVIDER_ID = 'gemini-app';
 export const BASE_URL = 'https://robinfrontend-pa.googleapis.com';
@@ -7,6 +8,7 @@ export const PROVIDER_API = 'openai-completions';
 export const MODEL_ALIASES = Object.freeze({
   'gemini-argon': 'gemini-neon',
   neon: 'gemini-neon',
+  carbon: 'gemini-carbon',
   hydrogen: 'gemini-hydrogen',
   'flash-lite': 'gemini-flash-lite',
   auto: 'gemini-auto',
@@ -44,7 +46,7 @@ export function normalizeGeminiAppModelId(modelId) {
   if (trimmed.startsWith(`${PROVIDER_ID}/`)) trimmed = trimmed.slice(PROVIDER_ID.length + 1);
   if (trimmed.startsWith('models/')) trimmed = trimmed.slice('models/'.length);
   const lower = trimmed.toLowerCase();
-  const aliased = MODEL_ALIASES[lower] || lower;
+  const aliased = Object.hasOwn(MODEL_ALIASES, lower) ? MODEL_ALIASES[lower] : lower;
   return OPENCLAW_MODELS.some((m) => m.id === aliased) ? aliased : null;
 }
 
@@ -52,6 +54,9 @@ export function filterOpenClawModels(models = OPENCLAW_MODELS, subscriptionTier)
   if (!Array.isArray(models)) return [];
   if (subscriptionTier === 'free') {
     return models.filter((m) => m.id === 'gemini-auto');
+  }
+  if (isCarbonExcludedTier(subscriptionTier)) {
+    return models.filter((m) => m.id !== 'gemini-carbon');
   }
   return [...models];
 }

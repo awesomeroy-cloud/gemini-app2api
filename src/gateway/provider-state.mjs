@@ -1,11 +1,13 @@
 import { MODEL_MODES, NATIVE_MODELS } from "../openai-contract.mjs";
 import { safeAccountError } from "./native-evidence.mjs";
-import { safeSubscription } from "./subscription.mjs";
+import { safeSubscription, isCarbonExcludedTier } from "./subscription.mjs";
 export { NATIVE_MODELS as ACCOUNT_MODELS };
 export const hasHydrogenAttribution = (value) =>
   typeof value === "string" && /\bhydrogen\b/i.test(value);
 export const hasNeonAttribution = (value) =>
   typeof value === "string" && /\bneon\b/i.test(value);
+export const hasCarbonAttribution = (value) =>
+  typeof value === "string" && /\bcarbon\b/i.test(value);
 export function isConfirmedFreeSubscription(account) {
   const sub = safeSubscription(account?.subscription);
   return (
@@ -15,21 +17,36 @@ export function isConfirmedFreeSubscription(account) {
     sub.tier === "free"
   );
 }
+export function isConfirmedCarbonExcludedSubscription(account) {
+  const sub = safeSubscription(account?.subscription);
+  return (
+    sub.source === "official" &&
+    sub.rpc === "GetUserStatus" &&
+    sub.status === "ok" &&
+    isCarbonExcludedTier(sub.tier)
+  );
+}
+// Plan-gated models: routed only after a verified turn newer than the confirmed plan snapshot.
+const isPlanGatedModel = (account, model) =>
+  (model === "gemini-neon" && isConfirmedFreeSubscription(account)) ||
+  (model === "gemini-carbon" && isConfirmedCarbonExcludedSubscription(account));
 export function modelRoutingAllowed(account, model) {
-  if (model === "gemini-neon" && isConfirmedFreeSubscription(account)) {
+  if (isPlanGatedModel(account, model)) {
     const state = account?.modelStates?.[model] ?? modelState(account, model);
     return state?.state === "verified";
   }
   return true;
 }
 const requiresAttribution = (model) =>
-  model === "gemini-hydrogen" || model === "gemini-neon";
+  model === "gemini-hydrogen" || model === "gemini-neon" || model === "gemini-carbon";
 const hasExpectedAttribution = (model, value) =>
   model === "gemini-hydrogen"
     ? hasHydrogenAttribution(value)
     : model === "gemini-neon"
       ? hasNeonAttribution(value)
-      : true;
+      : model === "gemini-carbon"
+        ? hasCarbonAttribution(value)
+        : true;
 const time = (value) =>
   Number.isSafeInteger(value) && value > 0 && value <= 8640000000000000;
 const unchecked = () => ({
@@ -66,7 +83,7 @@ export function modelState(account, model) {
     ) {
       return unchecked();
     }
-    if (model === "gemini-neon" && isConfirmedFreeSubscription(account)) {
+    if (isPlanGatedModel(account, model)) {
       const subAt = Date.parse(account.subscription?.updatedAt || "");
       if (!Number.isFinite(subAt) || subAt >= value.checkedAt) {
         return unchecked();

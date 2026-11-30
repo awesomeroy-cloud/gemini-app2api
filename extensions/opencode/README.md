@@ -34,7 +34,7 @@ Add `opencode-gemini-app` to `plugin` in your `opencode.json`:
 }
 ```
 
-The package automatically exposes OpenCode V2's server plugin on `./server` and OpenCode V1's plugin entrypoint on `.`, registering the `gemini-app` provider and its models (`gemini-neon`, `gemini-hydrogen`, `gemini-flash-lite`, `gemini-auto`) with no manual provider block required.
+The package automatically exposes OpenCode V2's server plugin on `./server` and OpenCode V1's plugin entrypoint on `.`, registering the `gemini-app` provider and its models (`gemini-neon`, `gemini-carbon`, `gemini-hydrogen`, `gemini-flash-lite`, `gemini-auto`) with no manual provider block required.
 
 ## Sign In & Select a Model
 
@@ -50,6 +50,7 @@ The package automatically exposes OpenCode V2's server plugin on `./server` and 
 | Model ID | Context Window | Notes |
 |---|---:|---|
 | `gemini-app/gemini-neon` | `512,000` | High-capability Gemini 4 Neon (`PRO`, thinking + tools + images) |
+| `gemini-app/gemini-carbon` | `512,000` | Gemini 4 Carbon (Google AI Ultra accounts only; hidden on Free, Plus and Pro) |
 | `gemini-app/gemini-hydrogen` | `512,000` | Fast Gemini 4 Hydrogen (`FAST`, ~2× faster and lower quota usage) |
 | `gemini-app/gemini-flash-lite` | `128,000` | Lightweight model for quick tasks |
 | `gemini-app/gemini-auto` | `128,000` | Dynamic routing (automatically used for Free-tier Google accounts) |

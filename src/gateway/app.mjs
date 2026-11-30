@@ -227,9 +227,14 @@ export function errorPayload(error) {
         : code === 'MALFORMED_TOOL_CALL' && toolProtocolReason === 'hallucinated_caller_result' ? `${code}: upstream emitted a synthetic caller tool result marker. No tool call was released.`
         : code === 'MALFORMED_TOOL_CALL' && toolProtocolReason ? `${code}: invalid ${toolProtocolReason} layout. No tool call was released.`
         : code === 'UNSUPPORTED_PARAMETER' && param ? `UNSUPPORTED_PARAMETER: ${param}`
-        : code === 'UNSUPPORTED_MODEL' ? 'UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)'
+        : code === 'UNSUPPORTED_MODEL' ? 'UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)'
         : code === 'NATIVE_UPSTREAM_UNAVAILABLE' ? 'NATIVE_UPSTREAM_UNAVAILABLE: upstream Google service temporarily unavailable (HTTP 503 / gRPC UNAVAILABLE)'
         : code === 'SERVER_SHUTDOWN' ? 'SERVER_SHUTDOWN: gateway is restarting; retry the request'
+        : code === 'IMAGE_COUNT_EXCEEDED' ? 'IMAGE_COUNT_EXCEEDED: Request exceeds the context window image limit (context_length_exceeded). Reduce attached images or compact conversation history, or raise maxRequestImages in gateway settings.'
+        : code === 'IMAGES_TOO_LARGE' ? 'IMAGES_TOO_LARGE: Request exceeds the context window image payload limit (context_length_exceeded). Reduce attached images or compact conversation history.'
+        : code === 'PROMPT_TOO_LARGE' ? 'PROMPT_TOO_LARGE: Request exceeds the context window limit (context_length_exceeded). Compact conversation history or reduce prompt size.'
+        : code === 'PROMPT_SIZE_LIMIT' ? 'PROMPT_SIZE_LIMIT: Request exceeds the context window prompt size limit (context_length_exceeded). Compact conversation history or raise maxPromptBytes in gateway settings.'
+        : code === 'REQUEST_TOO_LARGE' ? 'REQUEST_TOO_LARGE: Request exceeds the context window payload limit (context_length_exceeded). Compact conversation history or reduce request size.'
         : code,
       type:
         terminal ? "server_error" : error?.status === 401
@@ -249,9 +254,16 @@ export function errorPayload(error) {
     },
   };
 }
-function json(res, value, status = 200) {
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+function json(res, value, status = 200, extraHeaders = null) {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    ...(extraHeaders ?? {}),
+  });
   res.end(JSON.stringify(value));
+}
+function effectiveMaxImages(settings) {
+  const limit = settings?.maxRequestImages;
+  return Number.isSafeInteger(limit) && limit > 0 ? limit : undefined;
 }
 async function readJson(req, limit, { distinguishNonObject = false, budget = null } = {}) {
   if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? ""))
@@ -452,11 +464,12 @@ export function createGateway({
     assertPromptByteLimit(body);
     const settings = store.settings();
     if (active >= settings.maxConcurrent) throw fault("GATEWAY_BUSY", 429);
+    const maxImages = effectiveMaxImages(settings);
     const canonical =
       preNormalized ??
       (route === "responses"
-        ? protocol.normalizeResponsesRequest(body).body
-        : protocol.normalizeChatRequest(body));
+        ? protocol.normalizeResponsesRequest(body, { maxImages }).body
+        : protocol.normalizeChatRequest(body, { maxImages }));
     if (settings.allowRemoteImages !== true && canonical.messages.some(message =>
       Array.isArray(message.content) && message.content.some(part =>
         part.type === "image_url" && /^https?:/i.test(part.image_url.url))))
@@ -719,7 +732,7 @@ export function createGateway({
         ...(outputIncomplete ? { outputIncomplete: true } : {}),
         ...(nativeResponseRevisions !== null ? { nativeResponseRevisions } : {}),
         ...(description ? { promptBytes: description.promptBytes, inputMessages: description.messageCount,
-          declaredTools: description.toolCount } : {}),
+          declaredTools: description.toolCount, imageCount: description.imageCount } : {}),
         ...(nativeEvidence ? { nativeEvidence } : {}),
       });
       requests.length = Math.min(200, requests.length);
@@ -1266,7 +1279,14 @@ export function createGateway({
             const releaseLeaderBody = bodyBudget.transfer();
             return (async () => {
               try { await execute(input, output, body, { ...opts, onEnterExecute: markEntered }); }
-              catch (error) { if (output.headersSent) { output.incomplete = true; output.end(); } else { output.discard(); json(output, errorPayload(error), Number.isInteger(error.status) ? error.status : 500); } }
+              catch (error) {
+                if (output.headersSent) { output.incomplete = true; output.end(); }
+                else {
+                  output.discard();
+                  const errStatus = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 500;
+                  json(output, errorPayload(error), errStatus, errStatus === 413 ? { "X-Should-Retry": "false" } : null);
+                }
+              }
               finally { releaseLeaderBody(); }
             })();
           };
@@ -1289,9 +1309,10 @@ export function createGateway({
           if (active >= settings.maxConcurrent && !maybePiResumptionFollower) {
             throw fault("GATEWAY_BUSY", 429);
           }
+          const maxImages = effectiveMaxImages(settings);
           const canonical = route === 'responses'
-            ? protocol.normalizeResponsesRequest(body).body
-            : protocol.normalizeChatRequest(body);
+            ? protocol.normalizeResponsesRequest(body, { maxImages }).body
+            : protocol.normalizeChatRequest(body, { maxImages });
           const identity = explicitIdentity.sessionId !== undefined
             ? explicitIdentity
             : resolveSessionIdentity(req.headers, canonical);
@@ -1490,7 +1511,7 @@ export function createGateway({
           ? error.status
           : 500;
       const errBody = errorPayload(error);
-      if (!res.headersSent) json(res, errBody, status);
+      if (!res.headersSent) json(res, errBody, status, status === 413 ? { "X-Should-Retry": "false" } : null);
       else res.end();
       if (!enteredExecute && typeof req.url === "string" && req.url.startsWith("/v1/")) {
         try {

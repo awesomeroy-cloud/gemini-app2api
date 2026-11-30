@@ -68,6 +68,7 @@ export const defaults = Object.freeze({
   maxConcurrent: 8,
   maxBodyBytes: 128 * 1024 * 1024,
   maxPromptBytes: 0,
+  maxRequestImages: 24,
   continuation: false,
   allowRemoteImages: false,
   mcpEnabled: true,
@@ -87,6 +88,7 @@ export function validateSettings(input, { partial = false } = {}) {
         "sessionTtlMs",
         "maxSessions",
         "maxPromptBytes",
+        "maxRequestImages",
       ]
     : Object.keys(defaults);
   if (Object.keys(input).some((k) => !allowed.includes(k)))
@@ -97,6 +99,7 @@ export function validateSettings(input, { partial = false } = {}) {
     maxConcurrent: [1, 64],
     maxBodyBytes: [1024, 256 * 1024 * 1024],
     maxPromptBytes: [0, 16 * 1024 * 1024],
+    maxRequestImages: [0, 256],
     sessionTtlMs: [1000, 86400000],
     maxSessions: [1, 4096],
   };

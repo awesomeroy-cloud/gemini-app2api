@@ -67,8 +67,27 @@ test("HTTP health and readiness separate, models require API key and admin cooki
   const models = await f.api("/v1/models").then((r) => r.json());
   assert.deepEqual(
     models.data.map((m) => m.id),
-    ["gemini-neon", "gemini-hydrogen", "gemini-flash-lite"],
+    ["gemini-neon", "gemini-carbon", "gemini-hydrogen", "gemini-flash-lite"],
   );
+  // Carbon is advertised with the same advisory window as Neon (not measured for Carbon).
+  assert.equal(
+    models.data.find((m) => m.id === "gemini-carbon").context_window,
+    512000,
+  );
+  // Prototype-ish ids never resolve to a model, on either API, and the error names Carbon.
+  for (const id of ["__proto__", "constructor", "prototype", "models/__proto__"]) {
+    for (const [path, body] of [
+      ["/v1/chat/completions", { model: id, messages: chat.messages }],
+      ["/v1/responses", { model: id, input: "Synthetic request" }],
+    ]) {
+      const r = await f.api(path, { method: "POST", body });
+      assert.equal(r.status, 400);
+      const error = (await r.json()).error;
+      assert.equal(error.code, "UNSUPPORTED_MODEL");
+      assert.match(error.message, /gemini-carbon/);
+    }
+  }
+  assert.equal(f.seen.length, 0);
   const hostStatus = await new Promise((resolve, reject) => {
     const request = http.get(
       f.base + "/health",

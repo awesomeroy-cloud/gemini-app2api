@@ -1,7 +1,7 @@
 {
   "id": "gemini-app",
   "name": "Gemini App",
-  "description": "Zero-dependency native Gemini HTTP/2 provider for OpenClaw (Gemini Neon, Hydrogen, Flash Lite, Auto) using your Google Gemini subscription via OAuth.",
+  "description": "Zero-dependency native Gemini HTTP/2 provider for OpenClaw (Gemini Neon, Carbon, Hydrogen, Flash Lite, Auto) using your Google Gemini subscription via OAuth.",
   "categories": ["models"],
   "providers": ["gemini-app"],
   "autoEnableWhenConfiguredProviders": ["gemini-app"],
@@ -16,6 +16,7 @@
         "aliases": {
           "gemini-argon": "gemini-neon",
           "neon": "gemini-neon",
+          "carbon": "gemini-carbon",
           "hydrogen": "gemini-hydrogen",
           "flash-lite": "gemini-flash-lite",
           "auto": "gemini-auto"
@@ -33,6 +34,15 @@
           {
             "id": "gemini-neon",
             "name": "Gemini Neon",
+            "reasoning": true,
+            "input": ["text", "image"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 512000,
+            "maxTokens": 16384
+          },
+          {
+            "id": "gemini-carbon",
+            "name": "Gemini Carbon",
             "reasoning": true,
             "input": ["text", "image"],
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },

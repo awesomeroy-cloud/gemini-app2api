@@ -67,7 +67,13 @@ function buildNativeFrame(
     complete = true,
     thinking = 2,
     responseId = 'resp_synthetic_1',
-    attribution = mode === 1 ? 'Used 4 Hydrogen High model' : mode === 3 ? 'Used 4 Neon High model' : undefined,
+    attribution = mode === 1
+      ? 'Used 4 Hydrogen High model'
+      : mode === 3
+        ? 'Used 4 Neon High model'
+        : mode === 8
+          ? 'Used 4 Carbon High model'
+          : undefined,
   } = {},
 ) {
   const modelFields = Buffer.concat([
@@ -1186,7 +1192,7 @@ test('/gemini-quota command fetches token via modelRegistry and formats usage ro
   );
 
   assert.equal(registeredProvider.id, 'gemini-app');
-  assert.equal(MODELS.length, 4);
+  assert.equal(MODELS.length, 5);
   assert.ok(registeredCommands.has('gemini-quota'));
 
   await registeredCommands.get('gemini-quota').handler('', {
@@ -1248,6 +1254,7 @@ test('Pi CLI offline smoke test loads ./extensions/pi and registers gemini-app m
 
   assert.equal(result.status, 0, `pi --list-models failed: ${result.stderr}`);
   assert.match(result.stdout, /gemini-neon/);
+  assert.match(result.stdout, /gemini-carbon/);
   assert.match(result.stdout, /gemini-hydrogen/);
   assert.match(result.stdout, /gemini-flash-lite/);
   assert.match(result.stdout, /gemini-auto/);
@@ -1451,7 +1458,7 @@ test('registerGeminiAppExtension streams end-to-end when transcript helpers are 
     },
   );
 
-  const model = registeredProvider.models[1];
+  const model = registeredProvider.models.find((m) => m.id === 'gemini-hydrogen');
   const stream = registeredProvider.api.streamSimple(
     model,
     {
@@ -1531,7 +1538,7 @@ test('registerGeminiAppExtension falls back to 2-arg registerProvider(id, config
   const { id, config } = registeredByName[0];
   assert.equal(id, 'gemini-app');
   assert.equal(config.api, 'gemini-app-api');
-  assert.equal(config.models.length, 4);
+  assert.equal(config.models.length, 5);
   assert.equal(config.oauth.getApiKey({ access: 'cred-token' }), 'cred-token');
 
   const cred = await config.oauth.login({
@@ -1558,7 +1565,7 @@ test('registerGeminiAppExtension falls back to 2-arg registerProvider(id, config
 
   const result = await config
     .streamSimple(
-      config.models[1],
+      config.models.find((m) => m.id === 'gemini-hydrogen'),
       { systemPrompt: '2-arg sys', messages: [{ role: 'user', content: 'hello', timestamp: 1 }] },
       { apiKey: 'fixture-token' },
     )
@@ -1757,14 +1764,14 @@ test('filterGeminiModels restricts Free accounts to gemini-auto on both createPr
     ['gemini-app/gemini-auto', 'anthropic/claude-sonnet'],
   );
 
-  // Paid or unknown credentials keep all gemini-app models
+  // Pro keeps every gemini-app model except gemini-carbon (Google AI Ultra only); unknown credentials keep all of them
   assert.deepEqual(
     filterGeminiModels(MODELS, { type: 'oauth', subscriptionTier: 'pro' }).map((m) => m.id),
     ['gemini-neon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'],
   );
   assert.deepEqual(
     filterGeminiModels(MODELS, undefined).map((m) => m.id),
-    ['gemini-neon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'],
+    ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'],
   );
 
   let createdDef = null;
@@ -1787,6 +1794,53 @@ test('filterGeminiModels restricts Free accounts to gemini-auto on both createPr
   assert.deepEqual(
     registeredConfig.oauth.modifyModels(mixedModels, { type: 'oauth', subscriptionTier: 'free' }).map((m) => `${m.provider}/${m.id}`),
     ['gemini-app/gemini-auto', 'anthropic/claude-sonnet'],
+  );
+});
+
+test('Pi registers gemini-carbon with Neon-equivalent metadata and hides it from Free, Plus and Pro accounts only', () => {
+  const ids = MODELS.map((m) => m.id);
+  assert.deepEqual(ids, ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto']);
+  const carbon = MODELS.find((m) => m.id === 'gemini-carbon');
+  const neon = MODELS.find((m) => m.id === 'gemini-neon');
+  assert.equal(carbon.name, 'Gemini Carbon');
+  assert.equal(carbon.provider, 'gemini-app');
+  assert.equal(carbon.api, 'gemini-app-api');
+  assert.equal(carbon.contextWindow, 512000);
+  assert.equal(carbon.maxTokens, 16384);
+  assert.equal(carbon.reasoning, true);
+  assert.deepEqual(carbon.input, ['text', 'image']);
+  assert.deepEqual(carbon.thinkingLevelMap, neon.thinkingLevelMap);
+
+  const mixed = [
+    ...MODELS,
+    { id: 'gemini-carbon', name: 'Foreign Carbon', provider: 'other-provider', api: 'other-api' },
+  ];
+  const listed = (credential) => filterGeminiModels(mixed, credential).map((m) => `${m.provider}/${m.id}`);
+  const allIds = mixed.map((m) => `${m.provider}/${m.id}`);
+  const withoutOwnCarbon = allIds.filter((id) => id !== 'gemini-app/gemini-carbon');
+  // Only the gemini-app Carbon is hidden; a same-named model from another provider is left alone.
+  for (const tier of ['plus', 'pro']) {
+    assert.deepEqual(listed({ type: 'oauth', subscriptionTier: tier }), withoutOwnCarbon, `tier ${tier}`);
+  }
+  assert.deepEqual(listed({ type: 'oauth', subscriptionTier: 'free' }), ['gemini-app/gemini-auto', 'other-provider/gemini-carbon']);
+  for (const tier of ['ultra', 'ultra_neon', 'unknown', undefined]) {
+    assert.deepEqual(listed({ type: 'oauth', subscriptionTier: tier }), allIds, `tier ${tier}`);
+  }
+  // Non-OAuth credentials carry no verified tier, so nothing is hidden.
+  assert.deepEqual(listed({ type: 'api_key', subscriptionTier: 'pro' }), allIds);
+  assert.deepEqual(listed(undefined), allIds);
+  // Tier strings and model ids that look like prototype keys are plain data.
+  for (const hostile of ['__proto__', 'constructor', 'prototype']) {
+    assert.deepEqual(listed({ type: 'oauth', subscriptionTier: hostile }), allIds, `tier ${hostile}`);
+  }
+  const hostileModels = ['__proto__', 'constructor', 'prototype'].map((id) => ({ id, name: id, provider: 'gemini-app', api: 'gemini-app-api' }));
+  assert.deepEqual(
+    filterGeminiModels(hostileModels, { type: 'oauth', subscriptionTier: 'pro' }).map((m) => m.id),
+    ['__proto__', 'constructor', 'prototype'],
+  );
+  assert.deepEqual(
+    filterGeminiModels(hostileModels, { type: 'oauth', subscriptionTier: 'free' }).map((m) => m.id),
+    [],
   );
 });
 

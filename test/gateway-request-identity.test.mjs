@@ -66,8 +66,8 @@ test('diagnostics count prompt bytes and declarations without retaining fingerpr
   const secretPrompt = 'DO_NOT_RETAIN_SUPER_SECRET_PROMPT_中文';
   const body = canonical(secretPrompt);
   const desc = describeRequest(body);
-  assert.deepEqual(Object.keys(desc).sort(), ['messageCount', 'promptBytes', 'toolCount']);
-  assert.equal(desc.messageCount, 1); assert.equal(desc.toolCount, 0);
+  assert.deepEqual(Object.keys(desc).sort(), ['imageCount', 'messageCount', 'promptBytes', 'toolCount']);
+  assert.equal(desc.messageCount, 1); assert.equal(desc.toolCount, 0); assert.equal(desc.imageCount, 0);
   assert.ok(desc.promptBytes >= Buffer.byteLength(secretPrompt));
   assert.deepEqual(describeRequest({ ...body, irrelevant_metadata: 'ignored' }), desc);
   assert.notEqual(describeRequest(canonical(secretPrompt + ' extra')).promptBytes, desc.promptBytes);
@@ -80,7 +80,7 @@ test('image URLs are replay data, not a retained replay fingerprint or serialize
     { type: 'text', text: 'inspect' }, { type: 'image_url', image_url: { url: secretUrl } },
   ] }] });
   const desc = describeRequest(body);
-  assert.equal(desc.messageCount, 1); assert.equal(desc.toolCount, 0);
+  assert.equal(desc.messageCount, 1); assert.equal(desc.toolCount, 0); assert.equal(desc.imageCount, 1);
   assert.ok(Number.isSafeInteger(desc.promptBytes));
   assert.doesNotMatch(JSON.stringify(desc), /DO_NOT_RETAIN|example\.com|fingerprint/);
 });

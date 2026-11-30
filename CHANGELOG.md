@@ -2,6 +2,23 @@
 
 Release notes for Gemini App2API.
 
+## 1.10.0 — 2026-11-30
+
+### Gemini 4 Carbon Support (Fixes #13), Configurable `maxRequestImages` Overflow Gate, Performance & Backpressure Hardening, and Pure Direct Standalone Extensions (`pi-gemini-app@0.1.16`, `openclaw-gemini-app@0.1.12`, `opencode-gemini-app@0.1.8`, `mcp-gemini-app@0.1.7`, `gemini-app-cli@0.1.1`)
+- **Gemini 4 Carbon (`gemini-carbon`, Native Mode `8`) Support (Fixes #13, contributed by `@phmrmkv`)** (`src/openai-contract.mjs`, `src/native-provider.mjs`, `src/gateway/subscription.mjs`, `src/gateway/provider-state.mjs`, `src/gateway/quota.mjs`, `src/gateway/app.mjs`, `src/gateway/mcp-core.mjs`, `src/admin-v2/`, `extensions/{pi,openclaw,opencode,mcp,cli}/`):
+  - Added `gemini-carbon` (`mode = 8`, advisory `512000` context window, `16384` max tokens, `reasoning: true`) as a fourth native model while keeping `gemini-neon` first in discovery/default routing, preserving `gemini-argon -> gemini-neon` aliasing, and keeping `/ready`, `native_search`, and native diagnostics Neon-only.
+  - Enforced strict bidirectional attribution verification (`resolvedModeCategory === 8` and `/\bcarbon\b/i` in response field `30`, failing closed with `MODEL_DOWNGRADE_REJECTED` on cross-model mismatches). Live Google AI Ultra wire evidence (`GetUserStatus` mode `8` and thinking `0/1/2/4` attributions) was contributed by `@phmrmkv`; Pro/Plus/Free isolation, downgrade guards, and all 6 package builds are verified offline.
+  - Added shared single-source-of-truth `CARBON_EXCLUDED_TIERS` / `isCarbonExcludedTier()` in `src/gateway/subscription.mjs` so confirmed `free`, `plus`, and `pro` accounts stay out of `gemini-carbon` routing across the Gateway and standalone extensions (`pi`, `openclaw`, `opencode`) while `ultra`, `ultra_neon`, and `unknown` remain eligible, with trilingual Admin UI badges (`Ultra plan only · not routed`).
+- **Configurable `maxRequestImages` Gate (Default `24`), HTTP `413` Context-Overflow Contract & `imageCount` Telemetry** (`src/image-input.mjs`, `src/openai-contract.mjs`, `src/gateway/state.mjs`, `src/gateway/request-identity.mjs`, `src/gateway/app.mjs`, `src/admin-v2/app.js`):
+  - Added operator-configurable `maxRequestImages` (default `24`, range `0..256`, `0` = `256` protocol ceiling) enforced early in `requestBudget()` before PNG decoding, account reservation, or image upload so screenshot-heavy multi-turn sessions trigger client auto-compaction before hitting upstream multimodal stalls while pure-text 512K sessions stay completely untouched.
+  - Upgraded HTTP `413` overflow responses (`IMAGE_COUNT_EXCEEDED`, `IMAGES_TOO_LARGE`, `PROMPT_TOO_LARGE`, `PROMPT_SIZE_LIMIT`, `REQUEST_TOO_LARGE`) with OpenAI-standard `exceeds the context window` / `context_length_exceeded` phrasing and `X-Should-Retry: false` (preserving existing machine `error.code` values) so clients like Pi immediately trigger reactive auto-compaction.
+  - Recorded `imageCount` in `describeRequest()` and request diagnostics history and exposed `maxRequestImages` in Admin UI Settings.
+- **Performance, Backpressure & Hot-Path Hardening (Batches 1, 2 & 3A)** (`src/image-input.mjs`, `src/openai-contract.mjs`, `src/native-provider.mjs`, `src/gateway/image-download.mjs`, `src/gateway/request-resumption.mjs`, `src/gateway/request-timings.mjs`, `src/gateway/app.mjs`, `extensions/opencode/fetch.js`, `native-wire/robin-current.mjs`):
+  - Accelerated image/UTF-8/protocol hot paths with native `zlib.crc32` (with JS fallback), $O(1)$ canonical base64 tail validation, single-pass validated image cache handoff, request-scoped lazy resumption digests, bounded parallel remote image downloads, incremental `visibleText` assembly, single-pass `frameInfo`/codec decoding, and monotonic per-stage request timing telemetry.
+  - Hardened OpenCode SSE stream backpressure and keepalive handling, eliminating CI drain races.
+- **Pure Direct Native HTTP/2 Standalone `mcp-gemini-app` & `gemini-app-cli`** (`extensions/mcp/`, `extensions/cli/`, `README.md`, `README.zh.md`, `README.zh-CN.md`):
+  - Removed the `GEMINI_GATEWAY_URL` OpenAI HTTP wrapper from `mcp-gemini-app` and `gemini-app-cli` so all 5 standalone npm extensions use direct native HTTP/2 Google OAuth exclusively, and updated the trilingual READMEs to clarify direct vs multi-account gateway usage.
+
 ## 1.9.0 — 2026-11-27
 
 ### Standalone One-Shot & Read-Only Harness CLI (`gemini-app-cli@0.1.0`), `GetUserStatus` Subscription Provenance & Free-Account Routing Safety, Gateway Hardening, and Admin UI Updates (`pi-gemini-app@0.1.15`, `openclaw-gemini-app@0.1.11`, `opencode-gemini-app@0.1.7`, `mcp-gemini-app@0.1.6`, `gemini-app-cli@0.1.0`)

@@ -39,7 +39,9 @@ export const textFrame = (
     ? "Used 4 Hydrogen High model"
     : mode === 3
       ? "Used 4 Neon High model"
-      : null,
+      : mode === 8
+        ? "Used 4 Carbon High model"
+        : null,
 ) =>
   m(
     1003,
@@ -159,7 +161,9 @@ export async function fixture({
                     ? "Used 4 Hydrogen High model"
                     : frameMode === 3
                       ? "Used 4 Neon High model"
-                      : null,
+                      : frameMode === 8
+                        ? "Used 4 Carbon High model"
+                        : null,
               ),
             };
             yield {

@@ -7,6 +7,7 @@ import { parse, lengthDelimited as m, varintField as v } from '../native-wire/pr
 import { frameGrpcMessage } from '../native-wire/robin-current.mjs';
 import { decodeSubscription, safeSubscription, buildSubscriptionRequest, SUBSCRIPTION_CAPABILITY_USER_TIER } from '../src/gateway/subscription.mjs';
 import { fetchGoogleSubscription, SUBSCRIPTION_ORIGIN, SUBSCRIPTION_RPC } from '../src/gateway/subscription-transport.mjs';
+import { hasCarbonAttribution, isConfirmedCarbonExcludedSubscription, modelRoutingAllowed, modelState, verifiedState } from '../src/gateway/provider-state.mjs';
 import { fixture } from './gateway-fixture.mjs';
 const snapshot = (tier = 2) => v(21, tier);
 const observedAt = '2026-10-28T12:00:00.000Z';
@@ -359,7 +360,7 @@ test('confirmed Free subscription invalidates stale pre-Free Neon verification a
   assert.equal(snapAfterFree.routingEligibilityByModel['gemini-neon'], false);
   assert.equal(snapAfterFree.routingEligibilityByModel['gemini-hydrogen'], true);
   assert.equal(snapAfterFree.routingEligibilityByModel['gemini-flash-lite'], true);
-  assert.deepEqual(snapAfterFree.planExcludedModels, ['gemini-neon']);
+  assert.deepEqual(snapAfterFree.planExcludedModels, ['gemini-neon', 'gemini-carbon']);
   assert.equal(snapAfterFree.routingEligible, true);
   assert.equal(f.app.pool.available('gemini-neon').some(a => a.id === 'acc-0'), false);
   assert.equal(f.app.pool.available('gemini-hydrogen').some(a => a.id === 'acc-0'), true);
@@ -368,7 +369,7 @@ test('confirmed Free subscription invalidates stale pre-Free Neon verification a
   // Disabling acc-0 must NOT misclassify hydrogen/flash-lite as planExcludedModels.
   f.store.data.accounts[0].enabled = false;
   const disabledSnap = f.app.pool.snapshotAccounts().find(a => a.id === 'acc-0');
-  assert.deepEqual(disabledSnap.planExcludedModels, ['gemini-neon']);
+  assert.deepEqual(disabledSnap.planExcludedModels, ['gemini-neon', 'gemini-carbon']);
   f.store.data.accounts[0].enabled = true;
 
   // If Google actually serves real Neon attribution AFTER freeObservedAt, verification & routing recover honestly.
@@ -376,7 +377,7 @@ test('confirmed Free subscription invalidates stale pre-Free Neon verification a
   const recoveredSnap = f.app.pool.snapshotAccounts().find(a => a.id === 'acc-0');
   assert.equal(recoveredSnap.modelStates['gemini-neon'].state, 'verified');
   assert.equal(recoveredSnap.routingEligibilityByModel['gemini-neon'], true);
-  assert.deepEqual(recoveredSnap.planExcludedModels, []);
+  assert.deepEqual(recoveredSnap.planExcludedModels, ['gemini-carbon']); // Carbon stays out for a confirmed Free account until it is verified after the snapshot
 
   // A subsequent MODEL_DOWNGRADE_REJECTED on a verified model clears its stale verified state persistently.
   f.app.accounts.recordUpstreamError('acc-0', {
@@ -396,4 +397,114 @@ test('confirmed Free subscription invalidates stale pre-Free Neon verification a
   });
   assert.equal(f.app.accounts.list()[0].modelStates['gemini-neon'].state, 'unverified');
   assert.equal(f.app.accounts.list()[0].modelStates['gemini-hydrogen'].state, 'verified');
+});
+
+test('Carbon verification needs mode 8 plus Carbon attribution and records attributionVerified; Neon, Hydrogen and Flash Lite keep their own rules', () => {
+  const CARBON = 'gemini-carbon';
+  // Real attributions seen on a Google AI Ultra account: High (level 2), Medium (level 4) and the plain form (levels 0 and 1).
+  for (const value of ['Used 4 Carbon High model', 'Used 4 Carbon Medium model', 'Used 4 Carbon model']) assert.equal(hasCarbonAttribution(value), true, value);
+  for (const value of ['Used 4 Neon High model', 'Used 4 Hydrogen High model', 'Used 4 Carbonara model', 'Used 4 Carbonated model', '', null, undefined, 8]) assert.equal(hasCarbonAttribution(value), false);
+  assert.deepEqual(verifiedState(CARBON, { model: CARBON, resolvedModeCategory: 8, attribution: 'Used 4 Carbon High model' }, 1000), { state: 'verified', checkedAt: 1000, mode: 8, attributionVerified: true });
+  for (const result of [
+    { model: CARBON, resolvedModeCategory: 8 },
+    { model: CARBON, resolvedModeCategory: 8, attribution: 'Used 4 Neon High model' },
+    { model: CARBON, resolvedModeCategory: 3, attribution: 'Used 4 Carbon High model' },
+    { model: CARBON, resolvedModeCategory: 6, attribution: 'Used 4 Carbon High model' },
+    { model: 'gemini-neon', resolvedModeCategory: 8, attribution: 'Used 4 Carbon High model' },
+  ]) assert.equal(verifiedState(CARBON, result), null);
+  // The other models neither accept Carbon evidence nor change what they need.
+  assert.equal(verifiedState('gemini-neon', { model: 'gemini-neon', resolvedModeCategory: 3, attribution: 'Used 4 Carbon High model' }), null);
+  assert.equal(verifiedState('gemini-neon', { model: 'gemini-neon', resolvedModeCategory: 3, attribution: 'Used 4 Neon High model' }).attributionVerified, true);
+  assert.equal(verifiedState('gemini-hydrogen', { model: 'gemini-hydrogen', resolvedModeCategory: 1, attribution: 'Used 4 Carbon High model' }), null);
+  assert.equal(verifiedState('gemini-hydrogen', { model: 'gemini-hydrogen', resolvedModeCategory: 1, attribution: 'Used 4 Hydrogen High model' }).attributionVerified, true);
+  assert.equal(Object.hasOwn(verifiedState('gemini-flash-lite', { model: 'gemini-flash-lite', resolvedModeCategory: 6 }, 1000), 'attributionVerified'), false);
+  // A persisted Carbon state without the attribution flag, or with another mode, is not trusted.
+  const now = Date.now();
+  const stateOf = persisted => modelState({ providerStates: { [CARBON]: persisted } }, CARBON).state;
+  assert.equal(stateOf({ state: 'verified', checkedAt: now, mode: 8 }), 'unverified');
+  assert.equal(stateOf({ state: 'verified', checkedAt: now, mode: 3, attributionVerified: true }), 'unverified');
+  assert.equal(stateOf({ state: 'verified', checkedAt: now, mode: 8, attributionVerified: true }), 'verified');
+  // Prototype-like ids are never a model.
+  for (const model of ['__proto__', 'constructor', 'prototype']) assert.equal(verifiedState(model, { model, resolvedModeCategory: 8, attribution: 'Used 4 Carbon High model' }), null);
+});
+
+test('Carbon routing leaves confirmed Free, Plus and Pro accounts out unless verified after the plan snapshot; Ultra, Ultra Neon and unconfirmed plans are not excluded', () => {
+  const CARBON = 'gemini-carbon';
+  const snapshotAt = Date.parse('2026-11-20T12:00:00.000Z');
+  const official = (nativeTier, extra = {}) => safeSubscription({ source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: 'ok', nativeTier, updatedAt: new Date(snapshotAt).toISOString(), ...extra });
+  const verifiedAt = at => ({ [CARBON]: { state: 'verified', checkedAt: at, mode: 8, attributionVerified: true } });
+  for (const [nativeTier, plan] of [[1, 'free'], [4, 'plus'], [2, 'pro']]) {
+    const account = { subscription: official(nativeTier) };
+    assert.equal(account.subscription.tier, plan);
+    assert.equal(isConfirmedCarbonExcludedSubscription(account), true, plan);
+    assert.equal(modelRoutingAllowed(account, CARBON), false, plan + ' never verified');
+    // Verification at or before the plan snapshot is stale evidence and is invalidated.
+    for (const at of [snapshotAt - 1000, snapshotAt]) {
+      const stale = { ...account, providerStates: verifiedAt(at) };
+      assert.equal(modelState(stale, CARBON).state, 'unverified', plan + ' stale');
+      assert.equal(modelRoutingAllowed(stale, CARBON), false, plan + ' stale');
+    }
+    // Verification after the snapshot is honest evidence of access.
+    const fresh = { ...account, providerStates: verifiedAt(snapshotAt + 1000) };
+    assert.equal(modelState(fresh, CARBON).state, 'verified', plan + ' fresh');
+    assert.equal(modelRoutingAllowed(fresh, CARBON), true, plan + ' fresh');
+    // Only Free keeps gating Neon, exactly as before; Hydrogen and Flash Lite are never gated.
+    assert.equal(modelRoutingAllowed(account, 'gemini-neon'), plan !== 'free', plan);
+    for (const other of ['gemini-hydrogen', 'gemini-flash-lite']) assert.equal(modelRoutingAllowed(account, other), true, plan + ' ' + other);
+  }
+  for (const [label, account] of [
+    ['ultra', { subscription: official(3) }],
+    ['ultra_neon', { subscription: official(5) }],
+    ['unknown tier', { subscription: official(99) }],
+    ['error status', { subscription: official(1, { status: 'error', errorCode: 'SUBSCRIPTION_TIMEOUT' }) }],
+    ['not official', { subscription: { source: 'unknown', rpc: 'GetUserStatus', status: 'ok', tier: 'pro', nativeTier: 2 } }],
+    ['unqueried', { subscription: safeSubscription({}) }],
+    ['no subscription', {}],
+  ]) {
+    assert.equal(isConfirmedCarbonExcludedSubscription(account), false, label);
+    assert.equal(modelRoutingAllowed(account, CARBON), true, label);
+  }
+  for (const model of ['__proto__', 'constructor', 'prototype']) assert.equal(modelRoutingAllowed({ subscription: official(1) }, model), true);
+});
+
+test('Pool and HTTP keep Carbon off confirmed Free/Plus/Pro accounts, route it to Ultra, and record mode 8 with Carbon attribution', async t => {
+  const f = await fixture({ accountCount: 2, allowFailover: false });
+  t.after(f.close);
+  const official = nativeTier => ({ source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: 'ok', nativeTier, updatedAt: '2026-11-20T12:00:00.000Z' });
+  const snap = id => f.app.pool.snapshotAccounts().find(a => a.id === id);
+  const ids = model => f.app.pool.available(model).map(a => a.id).sort();
+  assert.deepEqual(snap('acc-0').planExcludedModels, []);
+  assert.equal(snap('acc-0').routingEligibilityByModel['gemini-carbon'], true);
+  for (const [nativeTier, excluded] of [[1, ['gemini-neon', 'gemini-carbon']], [4, ['gemini-carbon']], [2, ['gemini-carbon']], [3, []], [5, []]]) {
+    f.store.data.accounts[0].subscription = official(nativeTier);
+    const a = snap('acc-0');
+    assert.deepEqual(a.planExcludedModels, excluded, 'tier ' + nativeTier);
+    assert.equal(a.routingEligibilityByModel['gemini-carbon'], !excluded.includes('gemini-carbon'));
+    assert.equal(a.routingEligibilityByModel['gemini-hydrogen'], true);
+    assert.equal(a.routingEligibilityByModel['gemini-flash-lite'], true);
+    assert.equal(ids('gemini-carbon').includes('acc-0'), !excluded.includes('gemini-carbon'));
+  }
+  assert.deepEqual(snap('acc-1').planExcludedModels, []);
+  // acc-0 is a confirmed Pro plan and acc-1 a confirmed Ultra plan: only acc-1 may serve Carbon.
+  f.store.data.accounts[0].subscription = official(2);
+  f.store.data.accounts[1].subscription = official(3);
+  f.store.save();
+  assert.deepEqual(ids('gemini-carbon'), ['acc-1']);
+  assert.deepEqual(ids('gemini-neon'), ['acc-0', 'acc-1']);
+  const body = { model: 'gemini-carbon', messages: [{ role: 'user', content: 'Synthetic Carbon request' }] };
+  const served = await f.api('/v1/chat/completions', { method: 'POST', body });
+  assert.equal(served.status, 200); assert.equal(served.headers.get('x-native-mode'), '8'); await served.text();
+  assert.equal(f.seen.length, 1); assert.equal(f.seen[0].modeCategory, 8);
+  const [pro, ultra] = f.app.accounts.list();
+  assert.equal(pro.modelStates['gemini-carbon'].state, 'unverified');
+  assert.equal(ultra.modelStates['gemini-carbon'].state, 'verified'); assert.equal(ultra.modelStates['gemini-carbon'].mode, 8);
+  assert.equal(f.store.data.accounts[1].providerStates['gemini-carbon'].attributionVerified, true);
+  assert.equal(ultra.modelStates['gemini-neon'].state, 'unverified');
+  assert.equal((await (await f.request('/ready')).json()).upstreamVerified, false); // /ready stays Neon-only: a verified Carbon turn does not move it
+  // Without an Ultra account in the pool Carbon is refused before any upstream call, while Neon is still served.
+  f.store.data.accounts[1].enabled = false;
+  const refused = await f.api('/v1/chat/completions', { method: 'POST', body }); assert.equal(refused.status, 503); await refused.text();
+  assert.equal(f.seen.length, 1);
+  const neon = await f.api('/v1/chat/completions', { method: 'POST', body: { ...body, model: 'gemini-neon' } });
+  assert.equal(neon.status, 200); await neon.text(); assert.equal(f.seen.at(-1).modeCategory, 3);
 });

@@ -4,7 +4,7 @@ import {
 } from '../../native-wire/oauth-loopback.mjs';
 import { acceptGoogleMainTerms as defaultAcceptGoogleMainTerms } from '../../src/gateway/terms.mjs';
 import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
-import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.mjs';
+import { decodeSubscription as defaultDecodeSubscription, isCarbonExcludedTier } from '../../src/gateway/subscription.mjs';
 import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src/gateway/oauth-identity.mjs';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.mjs';
 import { createGeminiOAuthAuth, resolveOAuthConfig } from '../pi/auth.js';
@@ -158,7 +158,9 @@ export function createOpenClawAuthHandlers({
           `Signed in to Google Gemini (${tierLabel}${email ? ` · ${email}` : ''}).`,
           subscriptionTier === 'free'
             ? 'Free tier detected: configured gemini-auto.'
-            : 'Configured gemini-neon (512k), gemini-hydrogen (512k), gemini-flash-lite (128k), and gemini-auto.',
+            : isCarbonExcludedTier(subscriptionTier)
+              ? 'Configured gemini-neon (512k), gemini-hydrogen (512k), gemini-flash-lite (128k), and gemini-auto.'
+              : 'Configured gemini-neon (512k), gemini-carbon (512k, Google AI Ultra), gemini-hydrogen (512k), gemini-flash-lite (128k), and gemini-auto.',
         ];
 
         progress?.stop?.('Google Gemini sign-in complete.');

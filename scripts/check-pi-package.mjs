@@ -202,7 +202,7 @@ export async function verifyPiPackageStaging({
         '});',
         'assert.equal(providers.length, 1);',
         'assert.equal(providers[0].id, "gemini-app");',
-        'assert.equal(providers[0].models.length, 4);',
+        'assert.equal(providers[0].models.length, 5);',
         'assert.deepEqual(commands.map((c) => c.name), ["gemini-quota"]);',
       ].join('\n');
 
@@ -293,6 +293,7 @@ export async function verifyPiPackageStaging({
           `pi --list-models failed (status=${cliResult.status}, error=${cliResult.error?.message || 'none'}): ${cliResult.stderr}`,
         );
         assert.match(cliResult.stdout, /gemini-neon/);
+        assert.match(cliResult.stdout, /gemini-carbon/);
         assert.match(cliResult.stdout, /gemini-hydrogen/);
         assert.match(cliResult.stdout, /gemini-flash-lite/);
         assert.match(cliResult.stdout, /gemini-auto/);

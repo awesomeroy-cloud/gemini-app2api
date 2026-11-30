@@ -31,6 +31,23 @@ test('Chat canonical normalization preserves model, system/developer, text block
   assert.equal(input.messages[0].content, 'instruction'); assert.equal(input.tools[0].function.description, 'Caller lookup');
 });
 
+test('gemini-carbon is a native model on Chat and Responses, the unsupported-model error names it, and prototype-like ids stay rejected', () => {
+  for (const model of ['gemini-carbon', 'models/gemini-carbon']) {
+    const chat = normalizeChatRequest({ model, messages: [user] });
+    assert.equal(chat.model, 'gemini-carbon'); assert.equal(chat.thinking_level, 2);
+    assert.deepEqual(normalizeChatRequest(chat), chat, 'canonical normalization is idempotent');
+    assert.equal(normalizeResponsesRequest({ model, input: 'hello' }).body.model, 'gemini-carbon');
+  }
+  // Mode 8 is Carbon now, but the retired gemini-argon alias still resolves to Neon, and native_search stays Neon-only.
+  assert.equal(normalizeChatRequest({ model: 'gemini-argon', messages: [user] }).model, 'gemini-neon');
+  invalid(() => normalizeChatRequest({ model: 'gemini-carbon', messages: [user], native_search: true }), 'UNSUPPORTED_NATIVE_SEARCH_MODE');
+  for (const model of ['__proto__', 'constructor', 'prototype', 'models/__proto__', 'models/constructor', 'gemini-carbon ', 'GEMINI-CARBON']) {
+    invalid(() => normalizeChatRequest({ model, messages: [user] }), 'UNSUPPORTED_MODEL', 'model');
+    invalid(() => normalizeResponsesRequest({ model, input: 'hello' }), 'UNSUPPORTED_MODEL', 'model');
+  }
+  assert.match(errorPayload({ code: 'UNSUPPORTED_MODEL', status: 400 }).error.message, /supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite \(alias: gemini-argon -> gemini-neon\)/);
+});
+
 test('Chat rejects unsupported keys, invalid images/roles/types/settings and ambiguous tool results', () => {
   for (const key of ['session_id', 'continuation', 'unexpected_vendor_flag']) invalid(() => normalizeChatRequest({ messages: [user], [key]: 'secret' }), 'UNSUPPORTED_PARAMETER', key);
   for (const badN of [0, 2, 'secret']) invalid(() => normalizeChatRequest({ messages: [user], n: badN }), 'UNSUPPORTED_PARAMETER', 'n');
@@ -190,7 +207,7 @@ function sdkFixture() {
     openTurn: (_token, options) => {
       const hasResult = canonical.messages.at(-1).role === 'tool';
       const output = hasResult ? 'Based on caller: ' + canonical.messages.at(-1).content : canonical.tools.length ? '```tool_call\n{"name":"lookup","arguments":{"key":"fixture"}}\n```' : 'Hello 世界';
-      const bytes = m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from(output)))), ...(options.modeCategory === 1 ? [m(30, Buffer.from('Used 4 Hydrogen High model'))] : options.modeCategory === 3 ? [m(30, Buffer.from('Used 4 Neon High model'))] : []), v(41, options.modeCategory), v(42, options.thinkingLevel), v(9, 1)])));
+      const bytes = m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from(output)))), ...(options.modeCategory === 1 ? [m(30, Buffer.from('Used 4 Hydrogen High model'))] : options.modeCategory === 3 ? [m(30, Buffer.from('Used 4 Neon High model'))] : options.modeCategory === 8 ? [m(30, Buffer.from('Used 4 Carbon High model'))] : []), v(41, options.modeCategory), v(42, options.thinkingLevel), v(9, 1)])));
       return { events: { async *[Symbol.asyncIterator]() { yield { type: 'frame', bytes }; yield { type: 'end', httpStatus: 200, grpcStatus: 0 }; } }, cancel() {} };
     },
   });

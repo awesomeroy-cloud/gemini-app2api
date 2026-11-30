@@ -12,6 +12,7 @@ import { parse } from '../native-wire/protobuf.mjs';
 import { openDirectTurn } from '../src/gateway/native-transport.mjs';
 import { uploadNativeImages } from '../src/gateway/image-upload.mjs';
 import { protocolError } from '../src/tool-protocol.mjs';
+import { StateStore } from '../src/gateway/state.mjs';
 import { fixture, textFrame, tools, toolBlock } from './gateway-fixture.mjs';
 
 const url = (data, mime = 'image/png') => `data:${mime};base64,${data.toString('base64')}`;
@@ -607,4 +608,169 @@ test('same-process validated image cache isolates private bytes, rejects forged 
   const corruptUrl = 'data:image/png;base64,AB==';
   const forgedCache = new Map([[corruptUrl, { mimeType: 'image/png', data: PNG, width: 1, height: 1, url: corruptUrl }]]);
   rejected(() => normalizeChatRequest({ messages: [user([image(corruptUrl)])] }, { _imageCache: forgedCache }), 'INVALID_IMAGE_DATA_URL');
+});
+
+test('maxRequestImages enforces configurable gateway image gate (default 24) with HTTP 413 context-overflow contract and imageCount diagnostics', async t => {
+  // 1. Direct protocol helpers keep 256 default when omitted or 0, honor custom maxImages, and fail closed on invalid values.
+  assert.equal(normalizeChatRequest({ messages: [user(Array(25).fill(image()))] }).messages.length, 1);
+  assert.equal(normalizeChatRequest({ messages: [user(Array(25).fill(image()))] }, { maxImages: 0 }).messages.length, 1);
+  assert.equal(normalizeChatRequest({ messages: [user(Array(3).fill(image()))] }, { maxImages: 3 }).messages.length, 1);
+  rejected(() => normalizeChatRequest({ messages: [user(Array(4).fill(image()))] }, { maxImages: 3 }), 'IMAGE_COUNT_EXCEEDED', 413);
+  rejected(() => normalizeResponsesRequest({ input: [{ role: 'user', content: Array.from({ length: 4 }, () => ({ type: 'input_image', image_url: url(PNG) })) }] }, { maxImages: 3 }), 'IMAGE_COUNT_EXCEEDED', 413);
+  for (const invalid of [-1, 257, 1.5, '24', NaN]) {
+    assert.throws(() => normalizeChatRequest({ messages: [user()] }, { maxImages: invalid }), RangeError);
+    assert.throws(() => collectImageInputs([user()], undefined, undefined, invalid), RangeError);
+  }
+
+  // 2. Gateway defaults to maxRequestImages = 24, accepts <=24 images, and rejects 25+ before account/upload work with HTTP 413 + X-Should-Retry: false + Pi overflow wording.
+  const f = await fixture({ accountCount: 1, allowFailover: false }); t.after(() => f.close());
+  assert.equal(f.store.settings().maxRequestImages, 24);
+  let uploadCalls = 0;
+  f.app.provider.uploadImages = async (_token, imgs) => {
+    uploadCalls++;
+    return imgs.map((img, i) => ({ blobId: `blob_${i}`, mimeType: img.mimeType }));
+  };
+
+  // Exactly 24 images on Chat succeeds and records imageCount: 24 in request telemetry.
+  const ok24 = await f.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { model: 'gemini-neon', messages: [user(Array(24).fill(image()))] },
+  });
+  assert.equal(ok24.status, 200);
+  assert.equal(uploadCalls, 1);
+  assert.equal(f.app.overview().requests[0].imageCount, 24);
+
+  // Pure-text request records imageCount: 0 and is completely unaffected by maxRequestImages.
+  const okText = await f.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { model: 'gemini-neon', messages: [{ role: 'user', content: 'Pure text turn' }] },
+  });
+  assert.equal(okText.status, 200);
+  assert.equal(f.app.overview().requests[0].imageCount, 0);
+
+  // 25 images on Chat -> immediate HTTP 413 with X-Should-Retry: false, Pi-compatible context-overflow wording, zero upload/provider work.
+  const seenBefore = f.seen.length;
+  const overChat = await f.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { model: 'gemini-neon', messages: [user(Array(25).fill(image()))] },
+  });
+  assert.equal(overChat.status, 413);
+  assert.equal(overChat.headers.get('x-should-retry'), 'false');
+  const overChatBody = await overChat.json();
+  assert.equal(overChatBody.error.code, 'IMAGE_COUNT_EXCEEDED');
+  assert.equal(overChatBody.error.type, 'invalid_request_error');
+  assert.match(overChatBody.error.message, /exceeds the context window/i);
+  assert.match(overChatBody.error.message, /context_length_exceeded/i);
+  assert.equal(uploadCalls, 1, 'rejected request must not upload images');
+  assert.equal(f.seen.length, seenBefore, 'rejected request must not open upstream turn');
+
+  // 25 images on Responses (including function_call_output array images) -> immediate HTTP 413 + X-Should-Retry: false.
+  const readImgTool = {
+    type: 'function',
+    name: 'read_img',
+    description: 'Read screenshot',
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+  };
+  const overResponses = await f.api('/v1/responses', {
+    method: 'POST',
+    body: {
+      model: 'gemini-neon',
+      tools: [readImgTool],
+      input: [
+        { role: 'user', content: [{ type: 'input_text', text: 'check screenshots' }, ...Array.from({ length: 20 }, () => ({ type: 'input_image', image_url: url(PNG) }))] },
+        { type: 'function_call', call_id: 'call_shots', name: 'read_img', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_shots', output: Array.from({ length: 5 }, () => ({ type: 'input_image', image_url: url(PNG) })) },
+      ],
+    },
+  });
+  assert.equal(overResponses.status, 413);
+  assert.equal(overResponses.headers.get('x-should-retry'), 'false');
+  const overRespBody = await overResponses.json();
+  assert.equal(overRespBody.error.code, 'IMAGE_COUNT_EXCEEDED');
+  assert.match(overRespBody.error.message, /exceeds the context window/i);
+  assert.match(overRespBody.error.message, /context_length_exceeded/i);
+  assert.equal(f.seen.length, seenBefore);
+
+  // 3. Admin PATCH /admin/api/settings validates range 0..256 and 0 restores the 256 protocol ceiling.
+  for (const badVal of [-1, 257, 1.5, '24', null]) {
+    const badPatch = await f.admin('settings', { method: 'PATCH', body: { maxRequestImages: badVal } });
+    assert.equal(badPatch.status, 400);
+    assert.equal((await badPatch.json()).error.code, 'INVALID_SETTINGS');
+  }
+  const patchZero = await f.admin('settings', { method: 'PATCH', body: { maxRequestImages: 0 } });
+  assert.equal(patchZero.status, 200);
+  assert.equal(f.store.settings().maxRequestImages, 0);
+
+  const ok25WhenZero = await f.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { model: 'gemini-neon', messages: [user(Array(25).fill(image()))] },
+  });
+  assert.equal(ok25WhenZero.status, 200);
+  assert.equal(f.app.overview().requests[0].imageCount, 25);
+
+  // 4. PROMPT_SIZE_LIMIT also returns HTTP 413 + X-Should-Retry: false + context-overflow wording.
+  const patchPrompt = await f.admin('settings', { method: 'PATCH', body: { maxPromptBytes: 1024 } });
+  assert.equal(patchPrompt.status, 200);
+  const overPrompt = await f.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { model: 'gemini-neon', messages: [{ role: 'user', content: 'x'.repeat(2048) }] },
+  });
+  assert.equal(overPrompt.status, 413);
+  assert.equal(overPrompt.headers.get('x-should-retry'), 'false');
+  const overPromptBody = await overPrompt.json();
+  assert.equal(overPromptBody.error.code, 'PROMPT_SIZE_LIMIT');
+  assert.match(overPromptBody.error.message, /exceeds the context window/i);
+  assert.match(overPromptBody.error.message, /context_length_exceeded/i);
+
+  // 5. REQUEST_TOO_LARGE (HTTP 413) also carries context-overflow phrasing + X-Should-Retry: false.
+  await f.admin('settings', { method: 'PATCH', body: { maxPromptBytes: 0 } });
+  const overReq = await f.api('/v1/chat/completions', {
+    method: 'POST',
+    body: {
+      model: 'gemini-neon',
+      messages: Array.from({ length: 22 }, () => ({ role: 'user', content: 'x'.repeat(200000) })),
+    },
+  });
+  assert.equal(overReq.status, 413);
+  assert.equal(overReq.headers.get('x-should-retry'), 'false');
+  const overReqBody = await overReq.json();
+  assert.equal(overReqBody.error.code, 'REQUEST_TOO_LARGE');
+  assert.match(overReqBody.error.message, /exceeds the context window/i);
+  assert.match(overReqBody.error.message, /context_length_exceeded/i);
+
+  // 6. Legacy state.json missing maxRequestImages inherits default 24 on reload, and explicit 0 persists as 0.
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const legacyDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'gemini-legacy-img-limit-'));
+  fs.chmodSync(legacyDir, 0o700);
+  t.after(() => fs.rmSync(legacyDir, { recursive: true, force: true }));
+  const initialStore = new StateStore({ directory: legacyDir });
+  initialStore.save();
+  const stateFile = path.join(legacyDir, 'state.json');
+  const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  delete persisted.settings.maxRequestImages;
+  fs.writeFileSync(stateFile, JSON.stringify(persisted), { mode: 0o600 });
+  fs.chmodSync(stateFile, 0o600);
+  const reopenedLegacy = new StateStore({ directory: legacyDir });
+  assert.equal(reopenedLegacy.settings().maxRequestImages, 24);
+  reopenedLegacy.updateSettings({ maxRequestImages: 0 });
+  const reopenedZero = new StateStore({ directory: legacyDir });
+  assert.equal(reopenedZero.settings().maxRequestImages, 0);
+
+  // 7. Resumable-leader 413 (inside execute()) emits X-Should-Retry: false and context-overflow phrasing.
+  const fResumable = await fixture({ accountCount: 1, allowFailover: false, allowAutomaticRecovery: true });
+  t.after(() => fResumable.close());
+  fResumable.app.provider.runTurn = async () => { throw protocolError('IMAGES_TOO_LARGE', 413); };
+  const resumable413 = await fResumable.api('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'X-Session-ID': 'resumable-413-sess' },
+    body: { model: 'gemini-neon', messages: [user()] },
+  });
+  assert.equal(resumable413.status, 413);
+  assert.equal(resumable413.headers.get('x-should-retry'), 'false');
+  const resumable413Body = await resumable413.json();
+  assert.equal(resumable413Body.error.code, 'IMAGES_TOO_LARGE');
+  assert.match(resumable413Body.error.message, /exceeds the context window/i);
+  assert.match(resumable413Body.error.message, /context_length_exceeded/i);
 });

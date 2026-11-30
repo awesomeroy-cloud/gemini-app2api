@@ -1,4 +1,6 @@
 import { MODEL_SPECS, canonicalModel } from '../../src/openai-contract.mjs';
+import { isCarbonExcludedTier } from '../../src/gateway/subscription.mjs';
+export { isCarbonExcludedTier };
 
 export const PROVIDER_ID = 'gemini-app';
 export const PROVIDER_NAME = 'Gemini App (Direct HTTP/2)';
@@ -110,5 +112,7 @@ export function filterOpenCodeModels(models, subscriptionTier) {
     const auto = models['gemini-auto'];
     return auto ? { 'gemini-auto': auto } : {};
   }
-  return { ...models };
+  const all = { ...models };
+  if (isCarbonExcludedTier(subscriptionTier)) delete all['gemini-carbon'];
+  return all;
 }

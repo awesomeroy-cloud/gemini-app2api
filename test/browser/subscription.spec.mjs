@@ -96,10 +96,16 @@ test('confirmed Free subscription clears stale pre-Free Neon access badge on car
     await expect(neonRow).toHaveAttribute('data-provider-state', 'unverified');
     await expect(neonRow).toHaveAttribute('data-plan-excluded', 'true');
     await expect(neonRow).toContainText('Free plan · not routed');
+    const carbonRow = page.locator('#account-drawer [data-provider-model="gemini-carbon"]');
+    await expect(carbonRow).toHaveAttribute('data-plan-excluded', 'true');
+    await expect(carbonRow).toContainText('Ultra plan only · not routed');
+    await expect(carbonRow).not.toContainText('Free plan');
     await expect(page.locator('#account-drawer [data-provider-model="gemini-hydrogen"]')).toHaveAttribute('data-provider-state', 'verified');
     await page.keyboard.press('Escape');
     await expect(card.locator('[data-model-chip="gemini-neon"]')).toHaveClass(/unavailable/);
     await expect(card.locator('[data-model-chip="gemini-neon"]')).not.toHaveClass(/\bok\b/);
+    await expect(card.locator('[data-model-chip="gemini-carbon"]')).toHaveClass(/unavailable/);
+    await expect(card.locator('[data-model-chip="gemini-carbon"]')).toHaveText('carbon');
     await expect(card.locator('[data-model-chip="gemini-hydrogen"]')).toHaveClass(/ok/);
   } finally { await f.close(); }
 });

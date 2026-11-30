@@ -1369,8 +1369,8 @@ test("drawer preserves deep links across delayed account list refresh, keeps scr
     failures: 0,
     inFlight: 0,
     modelStates: {
-      'gemini-neon': { state: 'unverified' },
       'gemini-hydrogen': { state: 'unverified' },
+      'gemini-neon': { state: 'unverified' },
       'gemini-flash-lite': { state: 'unverified' },
     },
   };
@@ -1385,8 +1385,8 @@ test("drawer preserves deep links across delayed account list refresh, keeps scr
     failures: 0,
     inFlight: 0,
     modelStates: {
-      'gemini-neon': { state: 'unverified' },
       'gemini-hydrogen': { state: 'unverified' },
+      'gemini-neon': { state: 'unverified' },
     },
   };
   const accRetry = {
@@ -1400,8 +1400,8 @@ test("drawer preserves deep links across delayed account list refresh, keeps scr
     failures: 0,
     inFlight: 0,
     modelStates: {
-      'gemini-neon': { state: 'unverified' },
       'gemini-hydrogen': { state: 'unverified' },
+      'gemini-neon': { state: 'unverified' },
     },
   };
 

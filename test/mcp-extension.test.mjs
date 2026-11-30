@@ -315,6 +315,60 @@ test('ask_gemini, gemini_search, and gemini_quota work in direct mode and free-t
   assert.match(unsignedRes.content[0].text, /npx mcp-gemini-app login/);
 });
 
+test('MCP ask_gemini offers gemini-carbon in the direct schema, sends native mode 8 on Ultra, and still routes Free to gemini-auto', async () => {
+  const direct = MCP_TOOL_DEFINITIONS.find((x) => x.name === 'ask_gemini').inputSchema.properties.model.enum;
+  assert.deepEqual(direct, ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto']);
+  // The handlers expose the same direct enum (the standalone extension is direct native HTTP/2 only).
+  const handlerEnum = createMcpToolHandlers({ authManager: {} }).tools.find((x) => x.name === 'ask_gemini').inputSchema.properties.model.enum;
+  assert.deepEqual(handlerEnum, direct);
+
+  const str = (n, value) => m(n, Buffer.from(value));
+  const frame = (text, { mode, thinking, attribution }) =>
+    m(1003, m(1, Buffer.concat([
+      m(1, Buffer.concat([str(1, 'resp-1'), m(2, str(1, text))])),
+      v(9, 1),
+      str(30, attribution),
+      v(41, mode),
+      v(42, thinking),
+    ])));
+  const run = async (tier) => {
+    const seen = [];
+    const handlers = createMcpToolHandlers({
+      authManager: {
+        getValidCredential: async () => ({ type: 'oauth', refresh: 'r1', access: 'tok-1', expires: Date.now() + 600_000, subscriptionTier: tier }),
+      },
+      env: {},
+      openTurn: (_token, opts) => {
+        seen.push(opts);
+        const bytes = tier === 'free'
+          ? frame('reply:gemini-auto', { mode: 1, thinking: 0, attribution: 'Used 4 Hydrogen model' })
+          : frame('reply:gemini-carbon', { mode: 8, thinking: 2, attribution: 'Used 4 Carbon High model' });
+        return {
+          cancel() {},
+          getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 0, ended: true }),
+          events: (async function* () {
+            yield { type: 'frame', bytes };
+            yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+          })(),
+        };
+      },
+    });
+    const res = await handlers.callTool('ask_gemini', { prompt: 'hello', model: 'gemini-carbon' });
+    return { res, seen };
+  };
+
+  const ultra = await run('ultra');
+  assert.equal(ultra.res.isError, undefined, ultra.res.content?.[0]?.text);
+  assert.equal(ultra.res.content[0].text, 'reply:gemini-carbon');
+  assert.equal(ultra.seen.length, 1);
+  assert.equal(ultra.seen[0].modeCategory, 8);
+
+  const free = await run('free');
+  assert.equal(free.res.isError, undefined, free.res.content?.[0]?.text);
+  assert.equal(free.res.content[0].text, 'reply:gemini-auto');
+  assert.equal(free.seen.at(-1).smartModelSelection, true);
+});
+
 test('MCP authManager treats external multi-provider Pi auth.json as strictly read-only on refresh, login, and logout', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-pi-auth-ro-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));

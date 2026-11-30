@@ -10,20 +10,22 @@ import { plainObject, protocolError, parseBoundedJson, compileToolPolicy, isComp
 import { stripSchemaAnnotations } from './prompt-tool-schema.mjs';
 import { normalizeChatResponseFormat, normalizeResponsesText, buildStructuredOutputInstruction } from './gateway/structured-output.mjs';
 import { isSafeWebUrl } from './gateway/native-search-metadata.mjs';
-import { MAX_IMAGES, MAX_IMAGE_URL_BYTES, MAX_TOTAL_IMAGE_URL_BYTES, createValidatedImageCache, normalizeImageUrl, collectImageInputs } from './image-input.mjs';
+import { MAX_IMAGES, MAX_IMAGE_URL_BYTES, MAX_TOTAL_IMAGE_URL_BYTES, createValidatedImageCache, normalizeImageUrl, resolveMaxImages, collectImageInputs } from './image-input.mjs';
 import { RESPONSE_TOOL_IDENTITIES, normalizeResponsesTools, responsesCallFields } from './responses-tool-namespaces.mjs';
 import { toResponsesUsage } from './openai-usage.mjs';
 
 export const CANONICAL_BUILT = Symbol('canonicalBuilt');
 const fail = (code, status = 400, param = null) => { throw protocolError(code, status, param); };
-export const NATIVE_MODELS = Object.freeze(['gemini-neon', 'gemini-hydrogen', 'gemini-flash-lite']);
-// Temporary compatibility alias while clients migrate from retired gemini-argon (mode 8) to gemini-neon (mode 3).
+export const NATIVE_MODELS = Object.freeze(['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite']);
+// Temporary compatibility alias while clients migrate from retired gemini-argon to gemini-neon (mode 3). Mode 8 is no longer Argon: it is Gemini 4 Carbon.
 export const MODEL_ALIASES = Object.freeze({ 'gemini-argon': 'gemini-neon' });
-// Native ModeCategory wire values: PRO=3 (Gemini 4 Neon), FAST=1 (Gemini 4 Hydrogen), FLASH_LITE=6. Never auto/Plus.
-export const MODEL_MODES = Object.freeze({ 'gemini-neon': 3, 'gemini-hydrogen': 1, 'gemini-flash-lite': 6 });
+// Native ModeCategory wire values: PRO=3 (Gemini 4 Neon), ULTRA=8 (Gemini 4 Carbon, Google AI Ultra accounts), FAST=1 (Gemini 4 Hydrogen), FLASH_LITE=6. Never auto/Plus.
+export const MODEL_MODES = Object.freeze({ 'gemini-neon': 3, 'gemini-carbon': 8, 'gemini-hydrogen': 1, 'gemini-flash-lite': 6 });
 // Shared model metadata source of truth across Gateway (/v1/models), Pi, and OpenClaw.
 export const MODEL_SPECS = Object.freeze({
   'gemini-neon': Object.freeze({ name: 'Gemini Neon', contextWindow: 512000, maxTokens: 16384, reasoning: true, advertiseContextWindow: true }),
+  // Same advisory window as Neon (same app path); not measured with a needle test for Carbon.
+  'gemini-carbon': Object.freeze({ name: 'Gemini Carbon', contextWindow: 512000, maxTokens: 16384, reasoning: true, advertiseContextWindow: true }),
   'gemini-hydrogen': Object.freeze({ name: 'Gemini Hydrogen', contextWindow: 512000, maxTokens: 16384, reasoning: true, advertiseContextWindow: true }),
   'gemini-flash-lite': Object.freeze({ name: 'Gemini Flash Lite', contextWindow: 128000, maxTokens: 8192, reasoning: true, advertiseContextWindow: false }),
   'gemini-auto': Object.freeze({ name: 'Gemini Auto', contextWindow: 128000, maxTokens: 8192, reasoning: false, advertiseContextWindow: false }),
@@ -73,7 +75,8 @@ function keys(value, allowed, prefix = '') {
 }
 // Bound work before compiling schemas, cloning tools or joining text blocks.
 // This is independent of the gateway's raw HTTP body limit.
-function requestBudget(root) {
+function requestBudget(root, { maxImages = MAX_IMAGES } = {}) {
+  const imageLimit = resolveMaxImages(maxImages);
   let nodes = 0, bytes = 0, imageBytes = 0, strippedReasoningBytes = 0, imageCount = 0;
   // Only declared user-image URL slots and stripped reasoning ciphertext get separate budgets.
   const imageSlots = new WeakMap();
@@ -81,7 +84,7 @@ function requestBudget(root) {
   const mark = (part, responses = false) => {
     if (!plainObject(part)) return;
     if ((responses && part.type === 'input_image') || (!responses && part.type === 'image_url')) {
-      if (++imageCount > MAX_IMAGES) fail('IMAGE_COUNT_EXCEEDED', 413);
+      if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
       if (responses) imageSlots.set(part, 'image_url');
       else if (plainObject(part.image_url)) imageSlots.set(part.image_url, 'url');
     }
@@ -273,8 +276,8 @@ function stripToolAnnotations(tools) {
 }
 
 /** Also used by the provider; computes the EXACT budgeted wire prompt. */
-export function buildCanonicalPrompt(body, resolvedImages, decodedImageCache, compiledPolicy) {
-  const { messages: transcript, images } = collectImageInputs(body.messages, resolvedImages, decodedImageCache);
+export function buildCanonicalPrompt(body, resolvedImages, decodedImageCache, compiledPolicy, maxImages = MAX_IMAGES) {
+  const { messages: transcript, images } = collectImageInputs(body.messages, resolvedImages, decodedImageCache, resolveMaxImages(maxImages));
   if (body.native_search && images.length) fail('NATIVE_SEARCH_IMAGES_UNSUPPORTED');
   const { systemText, userText } = flattenMessages(transcript, { maxChars: MAX_CHARS });
   const policy = body.native_search
@@ -357,10 +360,11 @@ function validateInertOpenAIFields(payload, { responses = false } = {}) {
   }
 }
 
-export function normalizeChatRequest(payload, { allowAutoModel = false, _imageCache } = {}) {
+export function normalizeChatRequest(payload, { allowAutoModel = false, maxImages = MAX_IMAGES, _imageCache } = {}) {
+  const imageLimit = resolveMaxImages(maxImages);
   const imageCache = _imageCache ?? createValidatedImageCache();
   keys(payload, ['model', 'messages', 'tools', 'tool_choice', 'thinking_level', 'reasoning_effort', 'stream', 'stream_options', 'store', 'parallel_tool_calls', 'reasoning', 'include', 'prompt_cache_key', 'client_metadata', 'native_search', 'max_tokens', 'max_completion_tokens', 'temperature', 'top_p', 'presence_penalty', 'frequency_penalty', 'seed', 'logprobs', 'top_logprobs', 'response_format', 'user', 'metadata', 'stop', 'n', 'service_tier', 'logit_bias', 'verbosity', 'modalities']);
-  requestBudget(payload);
+  requestBudget(payload, { maxImages: imageLimit });
   validateInertOpenAIFields(payload);
   const compat = compatibility(payload);
   const resolved = settings(payload, { allowAutoModel });
@@ -439,7 +443,7 @@ export function normalizeChatRequest(payload, { allowAutoModel = false, _imageCa
       body.stream_options = { include_usage: payload.stream_options.include_usage };
     }
   }
-  const built = buildCanonicalPrompt(body, undefined, imageCache, policy); // Validate budgets BEFORE any account reservation.
+  const built = buildCanonicalPrompt(body, undefined, imageCache, policy, imageLimit); // Validate budgets BEFORE any account reservation.
   body[CANONICAL_PROMPT_CHARS] = built.messages.reduce((sum, m) => sum + (typeof m?.content === 'string' ? m.content.length : 0), 0);
   body[CANONICAL_IMAGE_COUNT] = built.images.length;
   Object.defineProperty(body, CANONICAL_BUILT, {
@@ -503,10 +507,11 @@ function validateReasoningItem(item) {
   }
 }
 
-export function normalizeResponsesRequest(payload, { allowAutoModel = false } = {}) {
+export function normalizeResponsesRequest(payload, { allowAutoModel = false, maxImages = MAX_IMAGES } = {}) {
+  const imageLimit = resolveMaxImages(maxImages);
   const imageCache = createValidatedImageCache();
   keys(payload, ['model', 'input', 'instructions', 'tools', 'tool_choice', 'thinking_level', 'reasoning_effort', 'stream', 'store', 'parallel_tool_calls', 'reasoning', 'include', 'prompt_cache_key', 'client_metadata', 'native_search', 'temperature', 'top_p', 'max_output_tokens', 'text', 'user', 'metadata', 'service_tier', 'truncation']);
-  requestBudget(payload);
+  requestBudget(payload, { maxImages: imageLimit });
   validateInertOpenAIFields(payload, { responses: true });
   const compat = compatibility(payload, true);
   const resolved = settings(payload, { allowAutoModel });
@@ -663,8 +668,8 @@ export function normalizeResponsesRequest(payload, { allowAutoModel = false } = 
   if (!hasNormalizedInput) fail('INPUT_REQUIRED', 400, 'input');
   if (messages.length > MAX_MESSAGES) fail('REQUEST_TOO_LARGE', 413, 'input');
   const { include: _include, ...inertCompat } = compat;
-  const body = normalizeChatRequest({ ...resolved, ...inertCompat, ...(response_format ? { response_format } : {}), messages, tools, tool_choice: choice, [RESPONSE_TOOL_IDENTITIES]: identities }, { allowAutoModel, _imageCache: imageCache });
-  const projected = collectImageInputs(body.messages, undefined, imageCache).messages;
+  const body = normalizeChatRequest({ ...resolved, ...inertCompat, ...(response_format ? { response_format } : {}), messages, tools, tool_choice: choice, [RESPONSE_TOOL_IDENTITIES]: identities }, { allowAutoModel, maxImages: imageLimit, _imageCache: imageCache });
+  const projected = collectImageInputs(body.messages, undefined, imageCache, imageLimit).messages;
   return {
     body,
     systemPrompt: projected.filter(m => ['system', 'developer'].includes(m.role)).map(m => m.content).join('\n'),

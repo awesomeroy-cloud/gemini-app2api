@@ -13,6 +13,7 @@ import {
   resolveDynamicGeminiAppModel,
   buildOpenClawProviderConfig,
   filterOpenClawModels,
+  MODEL_ALIASES,
   OPENCLAW_MODELS,
 } from '../extensions/openclaw/models.js';
 import {
@@ -83,6 +84,69 @@ test('model normalization, alias resolution, and Free-tier filtering work determ
   assert.equal(buildOpenClawProviderConfig({ subscriptionTier: 'free' }).models.length, 1);
 });
 
+test('Gemini Carbon is cataloged with Neon-equivalent metadata, aliased, and listed only for Google AI Ultra or unknown tiers', () => {
+  const manifestPath = path.resolve(import.meta.dirname, '..', 'extensions/openclaw/openclaw.plugin.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const catalog = manifest.modelCatalog.providers['gemini-app'].models;
+  assert.deepEqual(catalog.map((x) => x.id), ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto']);
+  assert.deepEqual(catalog.find((x) => x.id === 'gemini-carbon'), {
+    id: 'gemini-carbon',
+    name: 'Gemini Carbon',
+    reasoning: true,
+    input: ['text', 'image'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 512000,
+    maxTokens: 16384,
+  });
+  assert.deepEqual(manifest.modelIdNormalization.providers['gemini-app'].aliases, MODEL_ALIASES);
+  assert.equal(MODEL_ALIASES.carbon, 'gemini-carbon');
+  assert.equal(MODEL_ALIASES['gemini-argon'], 'gemini-neon');
+
+  const runtimeCarbon = OPENCLAW_MODELS.find((x) => x.id === 'gemini-carbon');
+  assert.equal(runtimeCarbon.name, 'Gemini Carbon');
+  assert.equal(runtimeCarbon.contextWindow, 512000);
+  assert.equal(runtimeCarbon.maxTokens, 16384);
+  assert.equal(runtimeCarbon.reasoning, true);
+  assert.equal(typeof runtimeCarbon.thinkingLevelMap, 'object');
+  assert.equal(OPENCLAW_MODELS.findIndex((x) => x.id === 'gemini-carbon'), OPENCLAW_MODELS.findIndex((x) => x.id === 'gemini-neon') + 1);
+
+  assert.equal(normalizeGeminiAppModelId('carbon'), 'gemini-carbon');
+  assert.equal(normalizeGeminiAppModelId('gemini-carbon'), 'gemini-carbon');
+  assert.equal(normalizeGeminiAppModelId('gemini-app/gemini-carbon'), 'gemini-carbon');
+  assert.equal(normalizeGeminiAppModelId('models/gemini-carbon'), 'gemini-carbon');
+  assert.equal(normalizeGeminiAppModelId('GEMINI-CARBON'), 'gemini-carbon');
+  for (const hostile of ['__proto__', 'constructor', 'prototype', 'hasOwnProperty', 'toString']) {
+    assert.equal(normalizeGeminiAppModelId(hostile), null, `${hostile} must not resolve to a model`);
+    assert.equal(resolveDynamicGeminiAppModel(hostile), null, `${hostile} must not resolve dynamically`);
+  }
+  const resolved = resolveDynamicGeminiAppModel('carbon');
+  assert.equal(resolved.id, 'gemini-carbon');
+  assert.equal(resolved.provider, 'gemini-app');
+  assert.equal(resolved.contextWindow, 512000);
+  assert.equal(resolved.maxTokens, 16384);
+
+  const carbonIds = ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'];
+  const withoutCarbon = carbonIds.filter((id) => id !== 'gemini-carbon');
+  for (const tier of ['ultra', 'ultra_neon', 'unknown', undefined]) {
+    assert.deepEqual(filterOpenClawModels(OPENCLAW_MODELS, tier).map((x) => x.id), carbonIds, `tier ${tier} keeps Carbon`);
+    assert.deepEqual(buildOpenClawProviderConfig({ subscriptionTier: tier }).models.map((x) => x.id), carbonIds);
+  }
+  for (const tier of ['plus', 'pro']) {
+    assert.deepEqual(filterOpenClawModels(OPENCLAW_MODELS, tier).map((x) => x.id), withoutCarbon, `tier ${tier} hides Carbon`);
+    assert.deepEqual(buildOpenClawProviderConfig({ subscriptionTier: tier }).models.map((x) => x.id), withoutCarbon);
+  }
+  assert.deepEqual(filterOpenClawModels(OPENCLAW_MODELS, 'free').map((x) => x.id), ['gemini-auto']);
+  // Tier strings are not property lookups: prototype names behave like an unknown tier.
+  for (const hostile of ['__proto__', 'constructor', 'prototype']) {
+    assert.deepEqual(filterOpenClawModels(OPENCLAW_MODELS, hostile).map((x) => x.id), carbonIds);
+  }
+
+  const providers = [];
+  createGeminiAppOpenClawPlugin().register({ registerProvider: (p) => providers.push(p), registerCommand: () => {} });
+  assert.equal(providers[0].isModernModelRef({ modelId: 'gemini-carbon' }), true);
+  assert.equal(providers[0].isModernModelRef({ modelId: 'carbon' }), true);
+});
+
 test('plugin register(api) registers gemini-app provider and /gemini-quota command', () => {
   const providers = [];
   const commands = [];
@@ -146,6 +210,32 @@ test('OAuth login supports local browser flow, remote VPS callback flow, scoped 
   assert.equal(localRes.profiles[0].credential.access, 'tok_scoped_1');
   assert.equal(localRes.defaultModel, 'gemini-app/gemini-neon');
   assert.equal(localRes.configPatch.models.providers['gemini-app'].models.length, 4);
+  // The end-of-login text follows the plan: Pro does not mention Carbon, Ultra does.
+  const loginNotes = (res) => res.notes[res.notes.length - 1];
+  assert.equal(localRes.notes[0].includes('(AI Pro'), true);
+  assert.equal(loginNotes(localRes).includes('gemini-carbon'), false);
+  const ultraProvider = buildGeminiAppOpenClawProvider({
+    startLoopbackLogin: async () => ({
+      authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?state=synthetic',
+      done: Promise.resolve({ accessToken: 'tok_initial_flexible', refreshToken: 'tok_refresh_1', expiresInSeconds: 3600 }),
+      completeCallbackUrl: async () => {},
+      close() {},
+    }),
+    acceptGoogleMainTerms: async () => ({ accepted: true }),
+    fetchGoogleUsageInfo: async () => ({ payload: Buffer.from('synthetic') }),
+    decodeSubscription: () => ({ tier: 'ultra' }),
+    identifyGoogleAccount: async () => ({ email: 'Dev@Example.com', subject: 'sub_1' }),
+    refreshNativeCredential: async () => ({ accessToken: 'tok_scoped_ultra', refreshToken: 'tok_refresh_ultra', expiresInSeconds: 3600 }),
+  });
+  const ultraRes = await ultraProvider.auth[0].run({
+    isRemote: false,
+    openUrl: async () => {},
+    prompter: { note: async () => {}, progress: () => ({ update() {}, stop() {} }) },
+    assertCurrent() {},
+  });
+  assert.equal(ultraRes.profiles[0].credential.subscriptionTier, 'ultra');
+  assert.equal(loginNotes(ultraRes).includes('gemini-carbon (512k, Google AI Ultra)'), true);
+  assert.equal(ultraRes.configPatch.models.providers['gemini-app'].models.length, 5);
 
   // Remote VPS flow (copy-paste localhost callback URL)
   const remoteRes = await provider.auth[0].run({

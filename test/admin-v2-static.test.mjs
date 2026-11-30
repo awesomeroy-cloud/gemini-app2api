@@ -39,7 +39,7 @@ function fixture(demo = false, fetchImpl = () => { throw Error('Unexpected netwo
     window: { addEventListener() {} }, localStorage: { getItem: () => null, setItem() {} }, fetch: fetchImpl,
   };
   const context = vm.createContext(sandbox);
-  vm.runInContext(source.replace(/\nboot\(\);\s*$/, '\n') + '\nglobalThis.subject = { api, versionTag, shouldShowStarPrompt, dismissStarPrompt, hasSignedInAccountOrActivity, GITHUB_REPO_URL, requestMetadata, isNormalRequest, presetSnippetText, snippet, sanitizeDiagnostics, safeError, makeDemo, demoApi, setDemoScenario, syncDemoState, formatBytes, overviewModelTelemetry, accountModelTelemetryView, S, words, I18N, t, toZhCN, reasonLabel, modelStateLabel, accountCoolingDown, accountNeedsSignIn, accountRoutingEligible, accountRoutingLabel, accountAttentionReasons, accountHasAttention, poolCurrentWindowSummary, filteredAccounts, editableSettings, filteredRequests, addAccount, modelEvidence, localRoutingState, readableMilliseconds, quotaRowIdentity, applyRouteFromHash, openAccountDrawer, closeAccountDrawer, renderAccountDrawer, refresh, focusRouteTarget, copyApiKey, toggleRevealKey, revealedKeys, expireSession };', context, { timeout: 2000 });
+  vm.runInContext(source.replace(/\nboot\(\);\s*$/, '\n') + '\nglobalThis.subject = { api, versionTag, shouldShowStarPrompt, dismissStarPrompt, hasSignedInAccountOrActivity, GITHUB_REPO_URL, requestMetadata, isNormalRequest, presetSnippetText, snippet, sanitizeDiagnostics, safeError, makeDemo, demoApi, setDemoScenario, syncDemoState, formatBytes, overviewModelTelemetry, accountModelTelemetryView, planExcludedLabel, modelExcludedByPlan, accountModelChips, S, words, I18N, t, toZhCN, reasonLabel, modelStateLabel, accountCoolingDown, accountNeedsSignIn, accountRoutingEligible, accountRoutingLabel, accountAttentionReasons, accountHasAttention, poolCurrentWindowSummary, filteredAccounts, editableSettings, filteredRequests, addAccount, modelEvidence, localRoutingState, readableMilliseconds, quotaRowIdentity, applyRouteFromHash, openAccountDrawer, closeAccountDrawer, renderAccountDrawer, refresh, focusRouteTarget, copyApiKey, toggleRevealKey, revealedKeys, expireSession };', context, { timeout: 2000 });
   return { ...sandbox.subject, nodesById, createdTexts, location: sandbox.location };
 }
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -103,7 +103,7 @@ test('demo API actions are synthetic and never call fetch', async () => {
   const overview = await f.api('/overview');
   assert.equal(overview.mode, 'native-direct');
   assert.equal(overview.toolProtocol, 'prompt');
-  assert.deepEqual(overview.models, ['gemini-neon', 'gemini-hydrogen', 'gemini-flash-lite']);
+  assert.deepEqual(overview.models, ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite']);
   assert.ok(overview.accounts.every(a => a.quota.remainingPercent === null));
   assert.equal(calls, 0);
   await f.api('/accounts/acct_primary', { method: 'PATCH', data: { enabled: false } });
@@ -888,7 +888,9 @@ test('admin-v2 supports /mcp path metadata, mcpEnabled editable setting, and MCP
   assert.equal(f.requestMetadata({ path: '/mcp' }).path, '/mcp');
   assert.equal(f.requestMetadata({ path: '/mcp?token=secret' }).path, '[other endpoint]');
   assert.ok(f.editableSettings.includes('mcpEnabled'));
+  assert.ok(f.editableSettings.includes('maxRequestImages'));
   assert.equal(f.makeDemo().settings.mcpEnabled, true);
+  assert.equal(f.makeDemo().settings.maxRequestImages, 24);
   f.S.lang = 'en';
   assert.match(f.safeError({ code: 'MCP_DISABLED', status: 403 }), /MCP endpoint.*disabled.*MCP_DISABLED.*HTTP 403/i);
   f.S.lang = 'zh-HK';
@@ -941,4 +943,49 @@ test('GitHub star prompt shows only for real active workspaces and stays permane
   demo.S.overview = demo.makeDemo();
   demo.S.accounts = demo.S.overview.accounts;
   assert.equal(demo.shouldShowStarPrompt(), false);
+});
+
+test('Carbon is the fourth model: demo lists it, plan-gated to Ultra with its own wording, short chip label, snippets keep Neon as default', () => {
+  const f = fixture(true);
+  f.S.overview = f.makeDemo();
+  f.S.accounts = f.S.overview.accounts;
+  assert.deepEqual(plain(f.S.overview.models), ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite']);
+  assert.deepEqual(Object.keys(f.S.overview.modelTelemetry.byModel), plain(f.S.overview.models));
+  const [primary, secondary] = f.S.accounts;
+  // Demo Pro account is plan-excluded from Carbon only; accounts with unknown plan are not excluded.
+  assert.deepEqual(plain(primary.planExcludedModels), ['gemini-carbon']);
+  assert.equal(f.modelExcludedByPlan(primary, 'gemini-carbon'), true);
+  assert.equal(f.modelExcludedByPlan(primary, 'gemini-neon'), false);
+  assert.equal(f.modelExcludedByPlan(secondary, 'gemini-carbon'), false);
+  // Carbon exclusion is not worded as a Free-plan case; Neon keeps the Free wording. Every language has both.
+  f.S.lang = 'en';
+  assert.equal(f.planExcludedLabel('gemini-carbon'), 'Ultra plan only · not routed');
+  assert.equal(f.planExcludedLabel('gemini-neon'), 'Free plan · not routed');
+  f.S.lang = 'zh-HK';
+  assert.equal(f.planExcludedLabel('gemini-carbon'), '僅限 Ultra 方案 · 不路由');
+  assert.equal(f.planExcludedLabel('gemini-neon'), '免費方案 · 不路由');
+  f.S.lang = 'zh-CN';
+  assert.equal(f.planExcludedLabel('gemini-carbon'), '仅限 Ultra 方案 · 不路由');
+  assert.equal(f.planExcludedLabel('gemini-neon'), '免费方案 · 不路由');
+  // Short chip label is "carbon"; model ids from outside (__proto__, constructor, prototype) never hit an inherited property.
+  f.S.lang = 'en';
+  f.createdTexts.length = 0;
+  f.accountModelChips(primary);
+  for (const label of ['neon', 'carbon', 'hydrogen', 'lite']) assert.ok(f.createdTexts.includes(label), `chip ${label}`);
+  const hostile = ['__proto__', 'constructor', 'prototype'];
+  f.S.overview.models = [...hostile, 'gemini-carbon'];
+  f.createdTexts.length = 0;
+  f.accountModelChips(primary);
+  for (const id of hostile) { assert.ok(f.createdTexts.includes(id), `chip ${id}`); assert.equal(f.modelExcludedByPlan(primary, id), false); }
+  assert.ok(f.createdTexts.includes('carbon'));
+  // Client examples: Neon stays the default and Carbon is only mentioned in one comment line, with no figures.
+  const cline = f.presetSnippetText('cline');
+  assert.match(cline, /"openAiModelId": "gemini-neon"/);
+  assert.match(cline, /Google AI Ultra only:\s+gemini-carbon\n/);
+  assert.equal((cline.match(/gemini-carbon/g) || []).length, 1);
+  assert.match(f.presetSnippetText('codex'), /^model = "gemini-neon"/);
+  assert.doesNotMatch(f.presetSnippetText('curl'), /carbon/);
+  // Four telemetry cards never leave a 3+1 orphan: 2 columns by default, 4 columns on very wide windows.
+  assert.match(css, /\.telemetry-grid \{\s*display: grid;\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
+  assert.match(css, /@media \(min-width: 1700px\) \{\s*\.telemetry-grid \{ grid-template-columns: repeat\(4, minmax\(0, 1fr\)\); \}/);
 });

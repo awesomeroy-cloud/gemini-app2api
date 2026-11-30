@@ -82,6 +82,11 @@ export async function verifyCliPackageStaging({ baseRoot } = {}) {
     assert.equal(neon?.contextWindow, 512000);
     assert.equal(neon?.maxOutputTokens, 16384);
     assert.equal(neon?.thinking, true);
+    const carbon = parsedModels.models.find((m) => m.id === 'gemini-carbon');
+    assert.equal(carbon?.contextWindow, 512000);
+    assert.equal(carbon?.maxOutputTokens, 16384);
+    assert.equal(carbon?.thinking, true);
+    assert.equal(carbon?.default, false);
     assert.equal(auto?.contextWindow, 128000);
     assert.equal(auto?.thinking, false);
 

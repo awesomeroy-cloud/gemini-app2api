@@ -89,7 +89,7 @@ export async function verifyOpenCodePackageStaging({ baseRoot } = {}) {
     assert.equal(cfg.provider['gemini-app'].npm, '@ai-sdk/openai-compatible');
     assert.deepEqual(
       Object.keys(cfg.provider['gemini-app'].models),
-      ['gemini-neon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'],
+      ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'],
     );
 
     const loaderRes = await hooks.auth.loader(async () => ({
@@ -156,7 +156,7 @@ export async function verifyOpenCodePackageStaging({ baseRoot } = {}) {
       assert.match(v2Providers[0].info.settings.baseURL, /^http:\/\/127\.0\.0\.1:\d+\/v1$/);
       assert.deepEqual(
         v2Providers[0].models.map((m) => m.id),
-        ['gemini-neon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'],
+        ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'],
       );
       for (const m of v2Providers[0].models) {
         assert.equal(m.providerID, 'gemini-app');
