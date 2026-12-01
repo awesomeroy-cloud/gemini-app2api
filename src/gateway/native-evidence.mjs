@@ -44,8 +44,22 @@ export function sanitizeUpstreamMessage(value) {
       /\b(?:sk-|gsk_|gw_|gk_|gapi_)[A-Za-z0-9_-]{16,}|\b[0-9]{7,}\b|\b[A-Za-z0-9_-]{64,}\b/g,
       "[identifier redacted]",
     )
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "");
+    .replace(/[\x00-\x08\x0b-\x0d\x0e-\x1f\x7f-\x9f]/g, "");
   return text.length > 2048 ? text.slice(0, 2036) + "\n[truncated]" : text;
+}
+export function extractSafeUpstreamMessage(error, { singleLine = false } = {}) {
+  const raw =
+    typeof error?.nativeEvidence?.upstreamMessage === "string" &&
+    error.nativeEvidence.upstreamMessage.length > 0
+      ? error.nativeEvidence.upstreamMessage
+      : typeof error?.upstreamMessage === "string" &&
+          error.upstreamMessage.length > 0
+        ? error.upstreamMessage
+        : null;
+  if (!raw) return null;
+  const clean = sanitizeUpstreamMessage(raw);
+  if (!clean) return null;
+  return singleLine ? clean.replace(/[\t\n]+/g, " ").replace(/\s{2,}/g, " ").trim() || null : clean;
 }
 export function decodeGrpcMessage(value) {
   if (typeof value !== "string" || value.length > 32768) return null;

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { runNativeSearchDiagnostic } from "../src/gateway/native-search-diagnostic.mjs";
+import { runNativeSearchDiagnostic, INTERNAL_ATTRIBUTION } from "../src/gateway/native-search-diagnostic.mjs";
 import { buildConsumerToolInitial } from "../native-wire/consumer-tool-codec.mjs";
 import {
   parse,
@@ -20,8 +20,16 @@ const fixed = {
     uiSource: 1,
   },
 };
-const textFrame = (text = "Synthetic answer", mode = 3, thinking = 2) =>
-  m(
+const textFrame = (text = "Synthetic answer", mode = 3, thinking = 2, attribution = undefined) => {
+  const attrText =
+    attribution !== undefined
+      ? attribution
+      : mode === 3
+        ? "Used 4 Neon High model"
+        : mode === 1
+          ? "Used 4 Hydrogen model"
+          : null;
+  return m(
     1003,
     m(
       1,
@@ -33,15 +41,16 @@ const textFrame = (text = "Synthetic answer", mode = 3, thinking = 2) =>
             m(2, m(1, Buffer.from(text))),
           ]),
         ),
-        ...(mode === 3 ? [m(30, Buffer.from("Used 4 Neon High model"))] : []),
+        ...(attrText ? [m(30, Buffer.from(attrText))] : []),
         v(9, 1),
         v(11, 0),
         v(31, 0),
         v(41, mode),
-        v(42, thinking),
+        ...(thinking === null ? [] : [v(42, thinking)]),
       ]),
     ),
   );
+};
 const synthetic = (events) => ({
   cancel() {},
   events: (async function* () {
@@ -419,4 +428,136 @@ test("precondition and credential failures stop the diagnostic round", async () 
     assert.equal(opened, false);
     assert.deepEqual(report.citations, []);
   }
+});
+
+test("native-search diagnostic supports gemini-hydrogen across thinking levels 0/1/2, scoped 0->1 promotion, and rejects mismatches/invalid inputs", async () => {
+  for (const [reqLevel, obsLevel] of [[2, 2], [1, 1], [0, 0], [0, 1]]) {
+    const report = await runNativeSearchDiagnostic({
+      getAccessToken: async () => "token",
+      openTurn: (_token, options) => {
+        assert.equal(options.modeCategory, 1);
+        assert.equal(options.thinkingLevel, reqLevel);
+        return synthetic([
+          { type: "frame", bytes: textFrame(`hydrogen level ${reqLevel}->${obsLevel}`, 1, obsLevel) },
+          { type: "end", httpStatus: 200, grpcStatus: 0 },
+        ]);
+      },
+      query: "Synthetic hydrogen search",
+      model: "gemini-hydrogen",
+      thinkingLevel: reqLevel,
+      allowNativeTools: true,
+    });
+    assert.equal(report.ok, true, `${reqLevel}->${obsLevel}`);
+    assert.equal(report.requestedModel, "gemini-hydrogen");
+    assert.equal(report.resolvedModeCategory, 1);
+    assert.equal(report.requestedThinkingLevel, reqLevel);
+    assert.equal(report.thinkingLevel, obsLevel);
+    assert.equal(report[INTERNAL_ATTRIBUTION], "Used 4 Hydrogen model");
+    assert.doesNotMatch(JSON.stringify(report), /Used 4 Hydrogen model|"attribution"/);
+  }
+
+  // Non-search baseline diagnostic (allowNativeTools: false) keeps strict thinking equality.
+  const controlMismatch = await runNativeSearchDiagnostic({
+    getAccessToken: async () => "token",
+    openTurn: () => synthetic([
+      { type: "frame", bytes: textFrame("baseline promoted", 1, 1) },
+      { type: "end", httpStatus: 200, grpcStatus: 0 },
+    ]),
+    query: "Synthetic hydrogen control",
+    model: "gemini-hydrogen",
+    thinkingLevel: 0,
+    allowNativeTools: false,
+  });
+  assert.equal(controlMismatch.ok, false);
+  assert.equal(controlMismatch.errorCode, "NATIVE_THINKING_MISMATCH");
+
+  // Unexpected thinking levels (including absent field 42) fail closed.
+  for (const [reqLevel, obsLevel] of [[0, 2], [0, null], [1, 0], [1, 2], [2, 1]]) {
+    const mismatch = await runNativeSearchDiagnostic({
+      getAccessToken: async () => "token",
+      openTurn: () => synthetic([
+        { type: "frame", bytes: textFrame("wrong level", 1, obsLevel) },
+        { type: "end", httpStatus: 200, grpcStatus: 0 },
+      ]),
+      query: "Synthetic hydrogen mismatch",
+      model: "gemini-hydrogen",
+      thinkingLevel: reqLevel,
+      allowNativeTools: true,
+    });
+    assert.equal(mismatch.ok, false, `mismatch ${reqLevel}->${obsLevel}`);
+    assert.equal(mismatch.errorCode, "NATIVE_THINKING_MISMATCH");
+  }
+
+  // Wrong or missing Hydrogen attribution fails closed with MODEL_DOWNGRADE_REJECTED.
+  for (const badAttr of ["Used 4 Neon High model", "Used 3.5 Flash model", null]) {
+    const downgraded = await runNativeSearchDiagnostic({
+      getAccessToken: async () => "token",
+      openTurn: () => synthetic([
+        { type: "frame", bytes: textFrame("wrong attr", 1, 2, badAttr) },
+        { type: "end", httpStatus: 200, grpcStatus: 0 },
+      ]),
+      query: "Synthetic hydrogen attribution check",
+      model: "gemini-hydrogen",
+      thinkingLevel: 2,
+      allowNativeTools: true,
+    });
+    assert.equal(downgraded.ok, false);
+    assert.equal(downgraded.errorCode, "MODEL_DOWNGRADE_REJECTED");
+  }
+
+  // Unsupported model/level pairs and prototype keys are rejected before transport.
+  for (const [badModel, badLevel] of [
+    ["gemini-flash-lite", 2],
+    ["gemini-carbon", 2],
+    ["gemini-hydrogen", 4],
+    ["gemini-neon", 0],
+    ["gemini-neon", 1],
+    ["__proto__", 2],
+    ["constructor", 2],
+  ]) {
+    let opened = false;
+    const invalid = await runNativeSearchDiagnostic({
+      getAccessToken: async () => "token",
+      openTurn: () => { opened = true; return synthetic([]); },
+      query: "Synthetic unsupported model",
+      model: badModel,
+      thinkingLevel: badLevel,
+      allowNativeTools: true,
+    });
+    assert.equal(invalid.ok, false, `${badModel}:${badLevel}`);
+    assert.equal(invalid.errorCode, "INVALID_DIAGNOSTIC_INPUT");
+    assert.equal(opened, false);
+  }
+
+  // Diagnostic preserves provider errorStatus and stopRound for quota/refusal, and omits errorStatus on wrapper failures.
+  const quotaBytes = m(1003, m(1, Buffer.concat([
+    m(1, Buffer.concat([m(1, Buffer.from("r1")), m(2, m(1, Buffer.from("q")))])),
+    m(30, Buffer.from("Used 4 Hydrogen model")),
+    v(9, 1), v(11, 0), v(31, 8), v(41, 1), v(42, 2),
+  ])));
+  const quotaReport = await runNativeSearchDiagnostic({
+    getAccessToken: async () => "token",
+    openTurn: () => synthetic([{ type: "frame", bytes: quotaBytes }, { type: "end", httpStatus: 200, grpcStatus: 0 }]),
+    query: "Synthetic quota check",
+    model: "gemini-hydrogen",
+    thinkingLevel: 2,
+    allowNativeTools: true,
+  });
+  assert.equal(quotaReport.ok, false);
+  assert.equal(quotaReport.errorCode, "NATIVE_QUOTA_INSUFFICIENT");
+  assert.equal(quotaReport.errorStatus, 429);
+  assert.equal(quotaReport.stopRound, true);
+
+  const badWrapperBytes = m(1003, Buffer.concat([m(1, Buffer.alloc(0)), m(1, Buffer.alloc(0))]));
+  const wrapperReport = await runNativeSearchDiagnostic({
+    getAccessToken: async () => "token",
+    openTurn: () => synthetic([{ type: "frame", bytes: badWrapperBytes }, { type: "end", httpStatus: 200, grpcStatus: 0 }]),
+    query: "Synthetic wrapper failure check",
+    model: "gemini-hydrogen",
+    thinkingLevel: 2,
+    allowNativeTools: true,
+  });
+  assert.equal(wrapperReport.ok, false);
+  assert.equal(wrapperReport.errorCode, "INVALID_NATIVE_RESPONSE");
+  assert.equal(wrapperReport.errorStatus, undefined);
 });

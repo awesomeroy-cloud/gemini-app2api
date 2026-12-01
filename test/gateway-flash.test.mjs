@@ -28,7 +28,17 @@ test('Neon=3/Carbon=8/Hydrogen=1/Lite=6 with temporary gemini-argon alias; retir
   assert.throws(() => normalizeChatRequest({ ...input, model: 'gemini-flash' }), { code: 'UNSUPPORTED_MODEL', status: 400 });
   assert.throws(() => normalizeChatRequest({ ...input, model: 'models/gemini-flash' }), { code: 'UNSUPPORTED_MODEL', status: 400 });
   assert.throws(() => normalizeResponsesRequest({ model: 'gemini-flash', input: 'Synthetic' }), { code: 'UNSUPPORTED_MODEL', status: 400 });
-  assert.throws(() => normalizeChatRequest({ ...input, native_search: true }), { code: 'UNSUPPORTED_NATIVE_SEARCH_MODE' });
+  assert.equal(normalizeChatRequest({ ...input, native_search: true }).model, HYDROGEN);
+  assert.equal(normalizeChatRequest({ ...input, native_search: true, reasoning_effort: 'none' }).thinking_level, 0);
+  assert.equal(normalizeChatRequest({ ...input, native_search: true, reasoning_effort: 'low' }).thinking_level, 1);
+  assert.equal(normalizeResponsesRequest({ model: HYDROGEN, input: 'Synthetic', native_search: true, reasoning: { effort: 'low' } }).body.thinking_level, 1);
+  assert.equal(normalizeResponsesRequest({ model: 'gemini-argon', input: 'Synthetic', native_search: true }).body.model, 'gemini-neon');
+  assert.throws(() => normalizeChatRequest({ ...input, native_search: true, thinking_level: 3 }), { code: 'NATIVE_DEEP_THINK_UNSUPPORTED', status: 422 });
+  assert.throws(() => normalizeChatRequest({ ...input, native_search: true, thinking_level: 4 }), { code: 'UNSUPPORTED_NATIVE_SEARCH_MODE', status: 400 });
+  assert.throws(() => normalizeResponsesRequest({ model: HYDROGEN, input: 'Synthetic', native_search: true, thinking_level: 4 }), { code: 'UNSUPPORTED_NATIVE_SEARCH_MODE', status: 400 });
+  assert.throws(() => normalizeChatRequest({ ...input, model: 'gemini-flash-lite', native_search: true }), { code: 'UNSUPPORTED_NATIVE_SEARCH_MODE', status: 400 });
+  assert.throws(() => normalizeResponsesRequest({ model: 'gemini-carbon', input: 'Synthetic', native_search: true }), { code: 'UNSUPPORTED_NATIVE_SEARCH_MODE', status: 400 });
+  assert.throws(() => normalizeResponsesRequest({ model: 'gemini-auto', input: 'Synthetic', native_search: true }, { allowAutoModel: true }), { code: 'UNSUPPORTED_NATIVE_SEARCH_MODE', status: 400 });
   for (const thinking of [0, 1, 2, 3, 4]) {
     const initial = buildConsumerToolInitial({ userText: 'Synthetic', modeCategory: 1, thinkingLevel: thinking });
     const request = only(only(only(initial, 1000).payload, 1001).payload, 1).payload;

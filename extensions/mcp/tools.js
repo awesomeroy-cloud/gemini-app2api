@@ -10,6 +10,7 @@ import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/g
 import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
 import { decodeUsageInfo as defaultDecodeUsageInfo } from '../../src/gateway/quota.mjs';
 import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.mjs';
+import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.mjs';
 import {
   buildMcpToolDefinitions,
   normalizeAskGeminiArgs,
@@ -260,11 +261,14 @@ function formatFriendlyMcpError(err, loginCommand = 'npx mcp-gemini-app login') 
   if (code === 'NATIVE_QUOTA_EXHAUSTED' || code === 'QUOTA_RATE_LIMITED') {
     return `Google Gemini quota exhausted or rate-limited (${code}). Try \`gemini-hydrogen\` or wait for quota reset.`;
   }
-  if (code === 'NATIVE_PRECONDITION_REQUIRED' && err?.upstreamMessage) {
-    return `Google rejected the request (${code}): ${err.upstreamMessage}`;
+  const upstreamMessage = extractSafeUpstreamMessage(err, { singleLine: true });
+  if (code === 'NATIVE_PRECONDITION_REQUIRED') {
+    const detail = upstreamMessage ? ` (upstream: ${upstreamMessage})` : '';
+    return `Google rejected the request (${code})${detail}. Try \`gemini-auto\` or reconnect with \`${loginCommand} --accept-terms\` if native Gemini Terms of Service have not been accepted.`;
   }
   const msg = err?.message || String(err || 'Unknown error');
-  return code && !msg.includes(code) ? `[${code}] ${msg}` : msg;
+  const base = code && !msg.includes(code) ? `[${code}] ${msg}` : msg;
+  return upstreamMessage ? `${base} (upstream: ${upstreamMessage})` : base;
 }
 
 export function createMcpToolHandlers({

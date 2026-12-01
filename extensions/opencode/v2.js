@@ -849,7 +849,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
               return {
                 url: authUrl,
                 instructions:
-                  'Complete Google sign-in in your browser, or paste the full localhost redirect URL (containing code=...) if running remotely. Sign-in does not auto-accept Gemini ToS; accept in https://gemini.google.com/ (or opt in via GEMINI_OPENCODE_ACCEPT_TERMS=1).',
+                  'Complete Google sign-in in your browser, or paste the full localhost redirect URL (containing code=...) if running remotely. Sign-in does not auto-accept native Gemini Terms of Service (web acceptance at https://gemini.google.com/ may not cover the native mobile endpoint); to opt in, start OpenCode with GEMINI_OPENCODE_ACCEPT_TERMS=1 before running /connect.',
                 mode: 'auto',
                 callback,
                 async submit(redirect) {

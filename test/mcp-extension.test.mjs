@@ -728,3 +728,32 @@ test('MCP async local image preload preserves symlink/regular-file guards, error
   assert.equal(res.content, 'Async image ok');
   assert.equal(uploadedCount, 1);
 });
+
+test('MCP/CLI surfaces sanitized nativeEvidence.upstreamMessage on NATIVE_PRECONDITION_REQUIRED with --accept-terms guidance', async () => {
+  const handlers = createMcpToolHandlers({
+    authManager: {
+      getValidCredential: async () => ({ access: 'tok-mcp-precond', accountEpoch: 1 }),
+    },
+    loginCommand: 'npx gemini-app-cli login',
+    env: {},
+    openTurn: () => ({
+      cancel() {},
+      getSafeStatus: () => ({
+        httpStatus: 200,
+        grpcStatus: 9,
+        grpcMessage: 'BardStatusException: TOS_NOT_ACCEPTED for bob@example.com\nBearer ya29.secret456',
+      }),
+      events: (async function* () {
+        yield { type: 'end', httpStatus: 200, grpcStatus: 9 };
+      })(),
+    }),
+  });
+
+  const out = await handlers.callTool('ask_gemini', { prompt: 'Reply only with OK.', model: 'gemini-hydrogen' });
+  assert.equal(out.isError, true);
+  const msg = out.content[0].text;
+  assert.match(msg, /NATIVE_PRECONDITION_REQUIRED/);
+  assert.match(msg, /upstream: BardStatusException: TOS_NOT_ACCEPTED for \[email redacted\] \[credential redacted\]/);
+  assert.match(msg, /npx gemini-app-cli login --accept-terms/);
+  assert.doesNotMatch(msg, /bob@example\.com|ya29\.secret456/);
+});

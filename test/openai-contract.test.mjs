@@ -38,7 +38,7 @@ test('gemini-carbon is a native model on Chat and Responses, the unsupported-mod
     assert.deepEqual(normalizeChatRequest(chat), chat, 'canonical normalization is idempotent');
     assert.equal(normalizeResponsesRequest({ model, input: 'hello' }).body.model, 'gemini-carbon');
   }
-  // Mode 8 is Carbon now, but the retired gemini-argon alias still resolves to Neon, and native_search stays Neon-only.
+  // Mode 8 is Carbon now; retired gemini-argon still aliases to Neon, and native_search supports Neon (level 2) and Hydrogen (levels 0, 1, 2), not Carbon.
   assert.equal(normalizeChatRequest({ model: 'gemini-argon', messages: [user] }).model, 'gemini-neon');
   invalid(() => normalizeChatRequest({ model: 'gemini-carbon', messages: [user], native_search: true }), 'UNSUPPORTED_NATIVE_SEARCH_MODE');
   for (const model of ['__proto__', 'constructor', 'prototype', 'models/__proto__', 'models/constructor', 'gemini-carbon ', 'GEMINI-CARBON']) {

@@ -1516,3 +1516,94 @@ test('OpenCode fetch: byte-bounded SSE backpressure pauses slow consumer without
   const timeoutWire = await timeoutRes.text();
   assert.match(timeoutWire, /data: \[DONE\]/);
 });
+
+test('OpenCode surfaces sanitized upstream grpc-message on NATIVE_PRECONDITION_REQUIRED (JSON + pre-output stream + mid-stream SSE), returns 412 + x-should-retry: false, and never retries internally', async () => {
+  const { extractSafeUpstreamMessage } = await import('../src/gateway/native-evidence.mjs');
+  assert.equal(
+    extractSafeUpstreamMessage(
+      { nativeEvidence: { upstreamMessage: 'Before proceeding\r\naccept ToS for user@example.com https://gemini.google.com/tos ya29.secretToken\x7f\x9b31m' } },
+      { singleLine: true },
+    ),
+    'Before proceeding accept ToS for [email redacted] [URL redacted] [credential redacted]31m',
+  );
+
+  // 1. Pre-output JSON and stream=true both return 412 + x-should-retry: false with sanitized upstream detail and 1 attempt.
+  for (const [label, grpcMessage, stream] of [
+    ['JSON with grpc-message', 'BardStatusException: TOS_NOT_ACCEPTED for user@example.com\nBearer ya29.secret123', false],
+    ['stream pre-output with grpc-message', 'BardStatusException: REQUIRES_ADVANCED\x1b[31m\x9b2J', true],
+    ['JSON without grpc-message', null, false],
+  ]) {
+    let calls = 0;
+    const fn = createOpenCodeFetch({
+      resolveAccessToken: async () => ({ accessToken: 'tok-precond', subscriptionTier: 'pro' }),
+      keepaliveMs: 0,
+      openTurn: () => {
+        calls++;
+        return {
+          cancel() {},
+          getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 9, ...(grpcMessage ? { grpcMessage } : {}) }),
+          events: (async function* () {
+            yield { type: 'end', httpStatus: 200, grpcStatus: 9 };
+          })(),
+        };
+      },
+    });
+    const res = await fn(`${VIRTUAL_BASE_URL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-hydrogen', stream, messages: [{ role: 'user', content: 'Reply only with OK.' }] }),
+    });
+    assert.equal(calls, 1, `${label}: must not retry NATIVE_PRECONDITION_REQUIRED`);
+    assert.equal(res.status, 412, `${label}: standalone bridge maps precondition to 412`);
+    assert.equal(res.headers.get('x-should-retry'), 'false', `${label}: emits x-should-retry: false`);
+    const body = await res.json();
+    assert.equal(body.error.code, 'NATIVE_PRECONDITION_REQUIRED');
+    assert.match(body.error.message, /GEMINI_OPENCODE_ACCEPT_TERMS=1/);
+    assert.match(body.error.message, /gemini-app\/gemini-auto/);
+    if (grpcMessage) {
+      assert.match(body.error.message, /upstream:/);
+      assert.doesNotMatch(body.error.message, /user@example\.com|ya29\.secret|[\x00-\x1f\x7f-\x9f]/);
+    } else {
+      assert.doesNotMatch(body.error.message, /upstream:/);
+    }
+  }
+
+  // 2. Mid-stream SSE error after initial output also surfaces sanitized nativeEvidence.upstreamMessage.
+  const midStreamFetch = createOpenCodeFetch({
+    resolveAccessToken: async () => ({ accessToken: 'tok-mid', subscriptionTier: 'pro' }),
+    keepaliveMs: 0,
+    openTurn: () => ({
+      cancel() {},
+      getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 9, grpcMessage: 'Midstream precondition for alice@example.com' }),
+      events: (async function* () {
+        yield {
+          type: 'frame',
+          bytes: m(
+            1003,
+            m(
+              1,
+              Buffer.concat([
+                m(1, Buffer.concat([m(1, Buffer.from('resp-mid')), m(2, m(1, Buffer.from('A'.repeat(2100))))])),
+                v(9, 0),
+                m(30, Buffer.from('Used 4 Hydrogen model')),
+                v(41, 1),
+                v(42, 2),
+              ]),
+            ),
+          ),
+        };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 9 };
+      })(),
+    }),
+  });
+  const midRes = await midStreamFetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini-hydrogen', stream: true, messages: [{ role: 'user', content: 'Stream test' }] }),
+  });
+  assert.equal(midRes.status, 200);
+  const sseText = await midRes.text();
+  assert.match(sseText, /NATIVE_PRECONDITION_REQUIRED/);
+  assert.match(sseText, /Midstream precondition for \[email redacted\]/);
+  assert.doesNotMatch(sseText, /alice@example\.com/);
+});

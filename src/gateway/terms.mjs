@@ -84,17 +84,18 @@ function termsMetadata(language) {
   // Do not borrow a device ID, App version, audit token or consent flag.
   return buildRequestMetadata({ clientType: 21, uiSource: 1, languageCode: language, interfaceLanguageCode: language });
 }
-export async function fetchGoogleTermsVersion(accessToken, { signal, rpc = termsRpc, language = "en" } = {}) {
+export async function fetchGoogleTermsVersion(accessToken, { signal, timeoutMs, rpc = termsRpc, language = "en" } = {}) {
   if (!/^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(language) || language.length > 35) throw fail("TOS_INVALID_RESPONSE");
   if (signal?.aborted) throw fail("TOS_CANCELLED", 499);
-  const response = await rpc(accessToken, TERMS_VERSION_RPC, Buffer.concat([message(1, Buffer.from(language)), message(2, termsMetadata(language))]), { signal });
+  const rpcOptions = { signal, ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
+  const response = await rpc(accessToken, TERMS_VERSION_RPC, Buffer.concat([message(1, Buffer.from(language)), message(2, termsMetadata(language))]), rpcOptions);
   const fs = fields(response), version = versionValue(one(fs, 1, 0)), legacyVersion = versionValue(one(fs, 2, 0));
   for (const n of [3, 4, 5]) one(fs, n, 2);
   if (version === null && legacyVersion === null) throw fail("TOS_VERSION_MISSING");
   return { version, legacyVersion, versionResponseSha256: crypto.createHash("sha256").update(response).digest("hex") };
 }
-export async function acceptGoogleMainTerms(accessToken, { signal, rpc = termsRpc, beforeAccept = () => {}, now = Date.now, language = "en" } = {}) {
-  const current = await fetchGoogleTermsVersion(accessToken, { signal, rpc, language });
+export async function acceptGoogleMainTerms(accessToken, { signal, timeoutMs, rpc = termsRpc, beforeAccept = () => {}, now = Date.now, language = "en" } = {}) {
+  const current = await fetchGoogleTermsVersion(accessToken, { signal, ...(timeoutMs !== undefined ? { timeoutMs } : {}), rpc, language });
   const versionNo = current.legacyVersion;
   if (versionNo === null) throw fail("TOS_VERSION_MISSING");
   if (signal?.aborted) throw fail("TOS_CANCELLED", 499);
@@ -108,7 +109,8 @@ export async function acceptGoogleMainTerms(accessToken, { signal, rpc = termsRp
     integer(6, versionNo), message(7, termsMetadata(language)),
     message(10, Buffer.concat([integer(1, seconds), ...(nanos ? [integer(2, nanos)] : [])])),
   ]);
-  const accepted = fields(await rpc(accessToken, TERMS_ACCEPT_RPC, body, { signal }));
+  const rpcOptions = { signal, ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
+  const accepted = fields(await rpc(accessToken, TERMS_ACCEPT_RPC, body, rpcOptions));
   one(accepted, 1, 2);
   return { status: "accepted", version: versionNo, legacyVersion: versionNo, versionResponseSha256: current.versionResponseSha256, acceptedAt: new Date(at).toISOString() };
 }

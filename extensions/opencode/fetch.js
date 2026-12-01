@@ -6,6 +6,7 @@ import { TOOL_ERRORS, automaticRecoveryKind as defaultAutomaticRecoveryKind } fr
 import { canCompleteInterruptedOutput } from '../../src/gateway/output-recovery.mjs';
 import { measurePromptImagePayload, estimateUsage } from '../../src/openai-usage.mjs';
 import { toChatAnnotations } from '../../src/openai-contract.mjs';
+import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.mjs';
 import { normalizeOpenCodeModelId } from './models.js';
 
 const KEEPALIVE_INTERVAL_MS = 15_000;
@@ -13,18 +14,33 @@ const DEFAULT_TIMEOUT_MS = 300_000;
 const DEFAULT_SSE_HIGH_WATER_BYTES = 256 * 1024;
 const DEFAULT_SSE_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
 
+const NON_RETRYABLE_ERROR_CODES = new Set([
+  'NATIVE_PRECONDITION_REQUIRED',
+  'MODEL_DOWNGRADE_REJECTED',
+  'NATIVE_RESPONSE_REFUSED',
+  'NATIVE_ASYNC_RESPONSE_UNSUPPORTED',
+  'NATIVE_DEEP_THINK_UNSUPPORTED',
+  'OAUTH_LOGGED_OUT',
+  'OAUTH_REFRESH_FAILED',
+  'OAUTH_ACCOUNT_CHANGED',
+]);
+
 function jsonErrorResponse(error) {
-  const status = Number.isInteger(error?.status) && error.status >= 400 && error.status < 600
-    ? error.status
-    : error?.code === 'NATIVE_PERMISSION_OR_AUTH' ||
-        error?.code === 'OAUTH_REFRESH_FAILED' ||
-        error?.code === 'OAUTH_LOGGED_OUT' ||
-        error?.code === 'OAUTH_ACCOUNT_CHANGED'
-      ? 401
-      : error?.code === 'NATIVE_QUOTA_EXHAUSTED'
-        ? 429
-        : 502;
   const code = typeof error?.code === 'string' && error.code ? error.code : 'UPSTREAM_ERROR';
+  // Standalone OpenCode bridge maps deterministic precondition failures to 412 so AI SDK does not
+  // waste retries on 5xx; shared gateway /v1/* keeps its documented 502 contract unchanged.
+  const status = code === 'NATIVE_PRECONDITION_REQUIRED'
+    ? 412
+    : Number.isInteger(error?.status) && error.status >= 400 && error.status < 600
+      ? error.status
+      : code === 'NATIVE_PERMISSION_OR_AUTH' ||
+          code === 'OAUTH_REFRESH_FAILED' ||
+          code === 'OAUTH_LOGGED_OUT' ||
+          code === 'OAUTH_ACCOUNT_CHANGED'
+        ? 401
+        : code === 'NATIVE_QUOTA_EXHAUSTED' || code === 'NATIVE_QUOTA_INSUFFICIENT'
+          ? 429
+          : 502;
   const type = status === 429
     ? 'rate_limit_error'
     : status === 401 || status === 403
@@ -32,9 +48,16 @@ function jsonErrorResponse(error) {
       : status >= 500
         ? 'server_error'
         : 'invalid_request_error';
-  const message = error?.upstreamMessage
-    ? `${code}: ${error.upstreamMessage}`
-    : error?.message || code;
+  const upstreamMessage = extractSafeUpstreamMessage(error, { singleLine: true });
+  const message = code === 'NATIVE_PRECONDITION_REQUIRED'
+    ? `[${code}] Google rejected this request as a precondition failure${upstreamMessage ? ` (upstream: ${upstreamMessage})` : ''}. Try gemini-app/gemini-auto to check whether an explicit model mode is restricted, or if native Gemini Terms of Service have not been accepted, restart OpenCode with GEMINI_OPENCODE_ACCEPT_TERMS=1 and run /connect again.`
+    : upstreamMessage
+      ? `${code} (upstream: ${upstreamMessage})`
+      : error?.message || code;
+  const headers = { 'content-type': 'application/json' };
+  if (status === 413 || NON_RETRYABLE_ERROR_CODES.has(code)) {
+    headers['x-should-retry'] = 'false';
+  }
   return new Response(
     JSON.stringify({
       error: {
@@ -46,7 +69,7 @@ function jsonErrorResponse(error) {
     }),
     {
       status,
-      headers: { 'content-type': 'application/json' },
+      headers,
     },
   );
 }
@@ -580,11 +603,15 @@ export function createOpenCodeFetch({
             }
             await pushSse('data: [DONE]\n\n');
           } else {
+            const upstreamMessage = extractSafeUpstreamMessage(err, { singleLine: true });
+            const errCode = err?.code || 'UPSTREAM_ERROR';
             await pushSse(
               `data: ${JSON.stringify({
                 error: {
-                  code: err?.code || 'UPSTREAM_ERROR',
-                  message: err?.upstreamMessage || err?.message || 'Generation failed',
+                  code: errCode,
+                  message: upstreamMessage
+                    ? `${errCode} (upstream: ${upstreamMessage})`
+                    : err?.message || 'Generation failed',
                 },
                 incomplete: true,
               })}\n\n`,

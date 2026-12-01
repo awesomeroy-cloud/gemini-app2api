@@ -63,6 +63,15 @@ The package automatically exposes OpenCode V2's server plugin on `./server` and 
 - **Full Tool Calling & Multimodal Images**: Up to 256 caller tools, strict schema validation, hallucinated tool-result suppression, and parallel HTTP/2 image uploads with per-session in-memory Blob-ID caching.
 - **Built-in Proxy Support**: Honors standard `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` environment variables.
 
+## Troubleshooting & Terms of Service (`NATIVE_PRECONDITION_REQUIRED`)
+
+- **Native Gemini Terms of Service**: Even if the web app (`https://gemini.google.com/`) works in your browser, Google's native Robin endpoint can require accepting the native main-service terms separately. Sign-in does **not** auto-accept Terms of Service by default. To opt in, start OpenCode with `GEMINI_OPENCODE_ACCEPT_TERMS=1` **before** running `/connect`:
+  ```sh
+  GEMINI_OPENCODE_ACCEPT_TERMS=1 opencode
+  ```
+  Setting the variable only on a later `opencode run` does not trigger acceptance—you must reconnect via `/connect`.
+- **Mode / tier checks**: If an explicit model (`gemini-neon`, `gemini-hydrogen`, `gemini-flash-lite`) fails with `NATIVE_PRECONDITION_REQUIRED`, try `gemini-app/gemini-auto` to distinguish an explicit-mode/subscription restriction from an account-wide precondition. The error response includes Google's sanitized `grpc-message` (when supplied).
+
 ## Disclaimer & License
 
 Independent open-source community project, not affiliated with Google. See [DISCLAIMER.md](DISCLAIMER.md) and [LICENSE](LICENSE).

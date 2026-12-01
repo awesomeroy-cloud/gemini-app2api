@@ -5,6 +5,7 @@ import { TOOL_ERRORS, automaticRecoveryKind as defaultAutomaticRecoveryKind } fr
 import { canCompleteInterruptedOutput } from '../../src/gateway/output-recovery.mjs';
 import { buildChatPayload as defaultBuildChatPayload } from './transcript.js';
 import { estimateUsage as defaultEstimateUsage, measurePromptImagePayload } from '../../src/openai-usage.mjs';
+import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.mjs';
 
 const PREFIX_BYTES = 2048;
 
@@ -49,11 +50,7 @@ function formatFriendlyError(error, isAborted, modelId) {
   ) {
     return `Google Gemini authentication expired or permission denied${error?.code ? ` (${error.code})` : ''}. Please run /login gemini-app to sign in again.`;
   }
-  const upstreamMessage =
-    typeof error?.nativeEvidence?.upstreamMessage === 'string' &&
-    error.nativeEvidence.upstreamMessage.length > 0
-      ? error.nativeEvidence.upstreamMessage
-      : '';
+  const upstreamMessage = extractSafeUpstreamMessage(error, { singleLine: true }) ?? '';
   const code = typeof error?.code === 'string' && error.code.length > 0 ? error.code : '';
   if (code === 'NATIVE_PRECONDITION_REQUIRED') {
     if (/terms of service|tos_not_accepted/i.test(upstreamMessage)) {

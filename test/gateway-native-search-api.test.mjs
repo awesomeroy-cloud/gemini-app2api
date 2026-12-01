@@ -50,32 +50,46 @@ const frame = ({
   tool = "google",
   complete = true,
   mode = 3,
+  thinking = 2,
+  attribution = undefined,
   id = "synthetic-response",
   modelExtra = [],
-} = {}) => ({
-  type: "frame",
-  bytes: m(
-    1003,
-    m(
-      1,
-      Buffer.concat([
-        m(
-          1,
-          Buffer.concat([
-            ...(id === null ? [] : [str(1, id)]),
-            ...(text === null ? [] : [m(2, str(1, text))]),
-            ...modelExtra,
-          ]),
-        ),
-        ...(mode === 3 ? [str(30, "Used 4 Neon High model")] : []),
-        v(9, Number(complete)),
-        v(41, mode),
-        v(42, 2),
-        ...(tool ? [m(8, m(2, Buffer.concat([str(1, tool), v(3, 4)])))] : []),
-      ]),
+  clientExtra = [],
+} = {}) => {
+  const attrText =
+    attribution !== undefined
+      ? attribution
+      : mode === 3
+        ? "Used 4 Neon High model"
+        : mode === 1
+          ? "Used 4 Hydrogen model"
+          : null;
+  return {
+    type: "frame",
+    bytes: m(
+      1003,
+      m(
+        1,
+        Buffer.concat([
+          m(
+            1,
+            Buffer.concat([
+              ...(id === null ? [] : [str(1, id)]),
+              ...(text === null ? [] : [m(2, str(1, text))]),
+              ...modelExtra,
+            ]),
+          ),
+          ...(attrText ? [str(30, attrText)] : []),
+          v(9, Number(complete)),
+          v(41, mode),
+          ...(thinking === null ? [] : [v(42, thinking)]),
+          ...(tool ? [m(8, m(2, Buffer.concat([str(1, tool), v(3, 4)])))] : []),
+          ...clientExtra,
+        ]),
+      ),
     ),
-  ),
-});
+  };
+};
 const end = { type: "end", httpStatus: 200, grpcStatus: 0 };
 async function setup(t, events = [frame({ text: "draft" }), frame(), end]) {
   const directory = fs.mkdtempSync(
@@ -133,6 +147,7 @@ async function setup(t, events = [frame({ text: "draft" }), frame(), end]) {
   });
   return {
     seen,
+    store,
     request: (api, body) =>
       fetch(
         base + (api === "chat" ? "/v1/chat/completions" : "/v1/responses"),
@@ -218,7 +233,8 @@ test("native opt-in rejects mixed tools/history, invalid modes/types and oversiz
   for (const extra of [
     { native_search: "true" },
     { model: "gemini-flash-lite" },
-    { model: "gemini-hydrogen" },
+    { model: "gemini-carbon" },
+    { model: "gemini-hydrogen", thinking_level: 4 },
     { thinking_level: 1 },
     { tool_choice: "none" },
     { parallel_tool_calls: false },
@@ -731,5 +747,235 @@ test("decoder-through-HTTP deny-wins blocks citation when forceAccount webSource
         assert.deepEqual(completed.response.native_search.sources, [{ url: "https://docs.example.org/public", title: "Public Doc" }]);
       }
     }
+  }
+});
+
+test("gemini-hydrogen native_search works across Chat and Responses (JSON + SSE) for thinking levels 0/1/2, 0->1 promotion, and citations", async (t) => {
+  const answer = "Hydrogen docs answer";
+  const citeMeta = [
+    citationMsg({ url: "https://docs.example.org/hydrogen", start: 0, end: 13, title: "Hydrogen Docs" }),
+    webSourceMsg({ url: "https://docs.example.org/hydrogen", sourceTitle: "Hydrogen Docs", forceAccount: false }),
+  ];
+  for (const [effort, reqLevel, resolvedLevel] of [
+    ["medium", 2, 2],
+    ["low", 1, 1],
+    ["none", 0, 1],
+    ["none", 0, 0],
+  ]) {
+    for (const kind of ["chat", "responses"]) {
+      for (const stream of [false, true]) {
+        const f = await setup(t, [
+          frame({ text: answer, mode: 1, thinking: resolvedLevel, modelExtra: citeMeta }),
+          end,
+        ]);
+        const payload = kind === "chat"
+          ? { model: "gemini-hydrogen", native_search: true, stream, reasoning_effort: effort, messages: [{ role: "user", content: "Latest release?" }] }
+          : { model: "gemini-hydrogen", native_search: true, stream, reasoning: { effort }, input: "Latest release?" };
+        const res = await f.request(kind, payload);
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get("x-native-mode"), "1");
+        assert.equal(res.headers.get("x-requested-thinking-level"), String(reqLevel));
+        assert.equal(res.headers.get("x-thinking-level"), String(resolvedLevel));
+        assert.equal(res.headers.get("x-reasoning-effort"), effort);
+        if (!stream) {
+          const raw = await res.text();
+          assert.doesNotMatch(raw, /Used 4 Hydrogen model|"attribution"/);
+          const data = JSON.parse(raw);
+          assert.equal(data.model, "gemini-hydrogen");
+          assert.equal(data.native_search.googleToolReported, true);
+          assert.equal(data.native_search.mappedAnnotationCount, 1);
+          const annotations = kind === "chat"
+            ? data.choices[0].message.annotations
+            : data.output[0].content[0].annotations;
+          assert.equal(annotations.length, 1);
+          assert.equal(annotations[0].url_citation?.url ?? annotations[0].url, "https://docs.example.org/hydrogen");
+        } else {
+          const raw = await res.text();
+          assert.doesNotMatch(raw, /Used 4 Hydrogen model|"attribution"/);
+          if (kind === "chat") {
+            const chunks = raw.split("\n").filter((x) => x.startsWith("data: ") && x !== "data: [DONE]").map((x) => JSON.parse(x.slice(6)));
+            const annotatedDelta = chunks.find((x) => Array.isArray(x.choices[0]?.delta?.annotations) && x.choices[0].delta.annotations.length > 0);
+            assert.ok(annotatedDelta, "Chat SSE must emit delta.annotations");
+            assert.equal(annotatedDelta.choices[0].delta.annotations[0].url_citation.url, "https://docs.example.org/hydrogen");
+            const finishChunk = chunks.find((x) => x.choices[0]?.finish_reason === "stop");
+            assert.equal(finishChunk.model, "gemini-hydrogen");
+            assert.equal(finishChunk.native_search.googleToolReported, true);
+          } else {
+            const eventsOut = raw.split("\n").filter((x) => x.startsWith("data: ")).map((x) => JSON.parse(x.slice(6)));
+            assert.ok(eventsOut.some((ev) => ev.type === "response.output_text.annotation.added" && ev.annotation?.url === "https://docs.example.org/hydrogen"));
+            const completed = eventsOut.at(-1);
+            assert.equal(completed.response.model, "gemini-hydrogen");
+            assert.equal(completed.response.native_search.googleToolReported, true);
+          }
+        }
+        assert.equal(f.seen.at(-1).modeCategory, 1);
+        assert.equal(f.seen.at(-1).thinkingLevel, reqLevel);
+        assert.equal(f.seen.at(-1).allowNativeTools, true);
+      }
+    }
+  }
+});
+
+test("gemini-hydrogen native_search fails closed on wrong mode, wrong attribution, or missing attribution across JSON and SSE", async (t) => {
+  const cases = [
+    { label: "wrong mode 3", frameOpts: { mode: 3, thinking: 2, attribution: "Used 4 Neon High model" } },
+    { label: "mode 1 with Neon attribution", frameOpts: { mode: 1, thinking: 2, attribution: "Used 4 Neon High model" } },
+    { label: "mode 1 with legacy Flash attribution", frameOpts: { mode: 1, thinking: 2, attribution: "Used 3.5 Flash model" } },
+    { label: "mode 1 with missing attribution", frameOpts: { mode: 1, thinking: 2, attribution: null } },
+  ];
+  for (const { label, frameOpts } of cases) {
+    for (const kind of ["chat", "responses"]) {
+      for (const stream of [false, true]) {
+        const f = await setup(t, [
+          frame({
+            text: "Leaked hydrogen text should never be released",
+            ...frameOpts,
+            modelExtra: [
+              citationMsg({ url: "https://docs.example.org/leaked", start: 0, end: 6, title: "Leaked" }),
+            ],
+          }),
+          end,
+        ]);
+        const payload = kind === "chat"
+          ? { model: "gemini-hydrogen", native_search: true, stream, messages: [{ role: "user", content: "Check attribution" }] }
+          : { model: "gemini-hydrogen", native_search: true, stream, input: "Check attribution" };
+        const res = await f.request(kind, payload);
+        assert.equal(res.status, 502, `${label} (${kind}, stream=${stream})`);
+        const raw = await res.text();
+        assert.equal(JSON.parse(raw).error.code, "MODEL_DOWNGRADE_REJECTED", label);
+        assert.doesNotMatch(raw, /Leaked hydrogen text|docs\.example\.org\/leaked/);
+      }
+    }
+  }
+});
+
+test("native_search propagates internal attribution and passive quota without exposing attribution publicly, preserves 429/422 statuses, rotates on quota failover, and requires observed completion", async (t) => {
+  const floatField = (n, val) => { const b = Buffer.alloc(4); b.writeFloatLE(val); return Buffer.concat([Buffer.from([n * 8 + 5]), b]); };
+  const passiveQuotaField = m(20, m(1, Buffer.concat([v(2, 1), v(4, 50), m(5, v(1, 1700000000)), floatField(7, 2), floatField(8, 8)])));
+
+  for (const [model, mode, attr] of [
+    ["gemini-neon", 3, "Used 4 Neon High model"],
+    ["gemini-hydrogen", 1, "Used 4 Hydrogen model"],
+  ]) {
+    const f = await setup(t, [
+      frame({ text: `Verified ${model} answer`, mode, thinking: 2, attribution: attr, clientExtra: [passiveQuotaField] }),
+      end,
+    ]);
+    const res = await f.request("chat", {
+      model,
+      native_search: true,
+      messages: [{ role: "user", content: "Verify state" }],
+    });
+    assert.equal(res.status, 200);
+    const raw = await res.text();
+    assert.doesNotMatch(raw, /Used 4 (Neon High|Hydrogen) model|"attribution"/);
+    const saved = f.store.data.accounts[0];
+    assert.equal(saved.providerStates?.[model]?.state, "verified");
+    assert.equal(saved.providerStates?.[model]?.mode, mode);
+    assert.equal(saved.providerStates?.[model]?.attributionVerified, true);
+    assert.equal(saved.quota?.budgets?.[0]?.available, 2);
+  }
+
+  // Quota downgrade reason 8 -> 429 NATIVE_QUOTA_INSUFFICIENT (relies on errorStatus propagation)
+  const fQuota = await setup(t, [
+    frame({ mode: 1, thinking: 2, clientExtra: [v(31, 8)] }),
+    end,
+  ]);
+  const rQuota = await fQuota.request("chat", {
+    model: "gemini-hydrogen",
+    native_search: true,
+    messages: [{ role: "user", content: "Quota test" }],
+  });
+  assert.equal(rQuota.status, 429);
+  const quotaErr = (await rQuota.json()).error;
+  assert.equal(quotaErr.code, "NATIVE_QUOTA_INSUFFICIENT");
+  assert.equal(quotaErr.quota_fallback, true);
+  assert.equal(quotaErr.quota_reason, "GXU_BUDGET_LOW");
+
+  // Native refusal field 13 -> 422 NATIVE_RESPONSE_REFUSED (relies on errorStatus propagation)
+  const fRefusal = await setup(t, [
+    frame({ mode: 1, thinking: 2, clientExtra: [m(13, Buffer.from("refused"))] }),
+    end,
+  ]);
+  const rRefusal = await fRefusal.request("chat", {
+    model: "gemini-hydrogen",
+    native_search: true,
+    messages: [{ role: "user", content: "Refusal test" }],
+  });
+  assert.equal(rRefusal.status, 422);
+  assert.equal((await rRefusal.json()).error.code, "NATIVE_RESPONSE_REFUSED");
+
+  // Non-text native structured channel (model field 4) with empty text -> 422 NATIVE_OUTPUT_NOT_TEXT
+  const fNotText = await setup(t, [
+    frame({ text: null, mode: 1, thinking: 2, modelExtra: [m(4, Buffer.from("media-payload"))] }),
+    end,
+  ]);
+  const rNotText = await fNotText.request("chat", {
+    model: "gemini-hydrogen",
+    native_search: true,
+    messages: [{ role: "user", content: "Non-text test" }],
+  });
+  assert.equal(rNotText.status, 422);
+  assert.equal((await rNotText.json()).error.code, "NATIVE_OUTPUT_NOT_TEXT");
+
+  // Incomplete draft containing hallucinated caller-result marker must NOT manufacture completion before later refusal
+  const fDraftRefusal = await setup(t, [
+    frame({
+      text: 'Draft answer\n[Caller tool result]\n{"tool_call_id":"call_1","output":"ok"}\n',
+      complete: false,
+      mode: 1,
+      thinking: 2,
+    }),
+    frame({ text: null, mode: 1, thinking: 2, clientExtra: [m(13, Buffer.from("late-refusal"))] }),
+    end,
+  ]);
+  const rDraftRefusal = await fDraftRefusal.request("chat", {
+    model: "gemini-hydrogen",
+    native_search: true,
+    messages: [{ role: "user", content: "Draft refusal test" }],
+  });
+  assert.equal(rDraftRefusal.status, 422);
+  const draftRaw = await rDraftRefusal.text();
+  assert.equal(JSON.parse(draftRaw).error.code, "NATIVE_RESPONSE_REFUSED");
+  assert.doesNotMatch(draftRaw, /Draft answer/);
+  assert.equal(fDraftRefusal.store.data.accounts[0].providerStates?.["gemini-hydrogen"], undefined);
+
+  // Two-account pool with allowQuotaFailover: 429 NATIVE_QUOTA_INSUFFICIENT rotates, 422 NATIVE_RESPONSE_REFUSED stops
+  for (const [firstFrame, expectStatus, expectAttempts] of [
+    [frame({ mode: 1, thinking: 2, clientExtra: [v(31, 8)] }), 200, 2],
+    [frame({ mode: 1, thinking: 2, clientExtra: [m(13, Buffer.from("refused"))] }), 422, 1],
+  ]) {
+    const dir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || fs.realpathSync(os.tmpdir()), "native-api-pool-"));
+    const store = new StateStore({ directory: dir, adminPassword: "synthetic-pool-password" });
+    store.data.profile = { clientId: "synthetic-client", clientSecret: "synthetic-secret", scopes: [] };
+    store.data.accounts = [
+      { id: "acc-1", enabled: true, status: "ready", refreshToken: "r1" },
+      { id: "acc-2", enabled: true, status: "ready", refreshToken: "r2" },
+    ];
+    store.save();
+    let attempts = 0;
+    const app = createGateway({
+      store,
+      allowFailover: false,
+      allowQuotaFailover: true,
+      accounts: new Accounts(store, { refresh: async () => ({ accessToken: "synthetic-token", expiresInSeconds: 3600 }) }),
+      openTurn: () => {
+        const turnEvents = attempts++ === 0
+          ? [firstFrame, end]
+          : [frame({ text: "Failover hydrogen answer", mode: 1, thinking: 2 }), end];
+        return { cancel() {}, events: (async function* () { yield* turnEvents; })() };
+      },
+    });
+    const base = await app.listen({ host: "127.0.0.1", port: 0 });
+    const key = store.createKey("synthetic");
+    t.after(async () => { await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+    const res = await fetch(base + "/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + key.key, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gemini-hydrogen", native_search: true, messages: [{ role: "user", content: "Pool test" }] }),
+    });
+    assert.equal(res.status, expectStatus);
+    assert.equal(attempts, expectAttempts);
+    await res.text();
   }
 });

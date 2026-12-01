@@ -292,21 +292,25 @@ export class NativeDirectProvider {
     const timeoutMs = context.timeoutMs ?? this.timeoutMs;
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) fail('INVALID_TIMEOUT', 400);
     // Dynamic import avoids initialization recursion; diagnostic's inner turn has no native_search flag.
-    const { runNativeSearchDiagnostic } = await import('./gateway/native-search-diagnostic.mjs');
+    const { runNativeSearchDiagnostic, INTERNAL_ATTRIBUTION } = await import('./gateway/native-search-diagnostic.mjs');
     const { messages } = buildCanonicalPrompt(body);
     const report = await runNativeSearchDiagnostic({
       getAccessToken: () => this.authManager.getValidAccessToken(accountId),
       openTurn: this.openTurn, query: messages[0].content,
+      model: body.model, thinkingLevel: body.thinking_level,
       allowNativeTools: true, timeoutMs: Math.min(timeoutMs, 180000), signal: context.signal,
       ...(context.timing ? { timing: context.timing } : {}),
     });
     if (!report.ok) {
-      const status = ['NATIVE_RATE_LIMITED','NATIVE_QUOTA_EXHAUSTED'].includes(report.errorCode) ? 429
-        : ['NATIVE_CREDENTIAL_REQUIRED', 'NATIVE_UPSTREAM_UNAVAILABLE'].includes(report.errorCode) ? 503
-        : report.errorCode === 'NATIVE_TURN_TIMEOUT' ? 504
-        : report.errorCode === 'NATIVE_TURN_ABORTED' ? 499
-        : report.errorCode === 'ACCOUNT_LOGIN_REQUIRED' ? 401
-        : report.errorCode === 'NATIVE_PERMISSION_OR_AUTH' ? 403 : 502;
+      const status =
+        Number.isInteger(report.errorStatus) && report.errorStatus >= 400 && report.errorStatus <= 599
+          ? report.errorStatus
+          : ['NATIVE_RATE_LIMITED', 'NATIVE_QUOTA_EXHAUSTED'].includes(report.errorCode) ? 429
+          : ['NATIVE_CREDENTIAL_REQUIRED', 'NATIVE_UPSTREAM_UNAVAILABLE'].includes(report.errorCode) ? 503
+          : report.errorCode === 'NATIVE_TURN_TIMEOUT' ? 504
+          : report.errorCode === 'NATIVE_TURN_ABORTED' ? 499
+          : report.errorCode === 'ACCOUNT_LOGIN_REQUIRED' ? 401
+          : report.errorCode === 'NATIVE_PERMISSION_OR_AUTH' ? 403 : 502;
       const error = protocolError(report.errorCode, status);
       if (report.nativeEvidence) error.nativeEvidence = report.nativeEvidence;
       throw error;
@@ -318,6 +322,7 @@ export class NativeDirectProvider {
     const result = {
       id: 'chatcmpl-' + crypto.randomBytes(16).toString('hex'), created: Math.floor(Date.now()/1000),
       model: body.model, resolvedModeCategory: report.resolvedModeCategory,
+      ...(report[INTERNAL_ATTRIBUTION] !== undefined ? { attribution: report[INTERNAL_ATTRIBUTION] } : {}),
       content: report.answer, calls: [],
       ...(annotations.length ? { annotations } : {}),
       thinkingLevel: report.thinkingLevel,
@@ -911,7 +916,7 @@ export class NativeDirectProvider {
               break;
             }
           }
-          if (!incremental && rawText.length > 0 && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
+          if (!incremental && !this.allowTextSnapshotReplacement && rawText.length > 0 && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
             const snap = probeFullRawText();
             if (snap.kind === 'closed_tool_error' && snap.error?.toolProtocolReason === 'hallucinated_caller_result') {
               liveToolError = snap.error;

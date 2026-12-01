@@ -1,6 +1,7 @@
 import { TextDecoder } from "node:util";
 import { parse } from "../../native-wire/protobuf.mjs";
 import { NativeDirectProvider } from "../native-provider.mjs";
+import { MODEL_MODES, isNativeSearchModeAllowed } from "../openai-contract.mjs";
 import { decodeNativeSearchMetadata } from "./native-search-metadata.mjs";
 
 const MAX_FRAMES = 4096;
@@ -8,6 +9,7 @@ const MAX_WIRE_BYTES = 8 * 1024 * 1024;
 const MAX_FRAME_BYTES = 1024 * 1024;
 const MAX_METADATA_FRAMES = 128;
 const MAX_METADATA_ITEMS = 256;
+export const INTERNAL_ATTRIBUTION = Symbol("nativeSearchInternalAttribution");
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
 function validUtf8Query(value) {
   try {
@@ -25,6 +27,7 @@ const fail = (code, extra = {}) => ({
     "NATIVE_PERMISSION_REJECTED",
     "NATIVE_PERMISSION_OR_AUTH",
     "NATIVE_QUOTA_EXHAUSTED",
+    "NATIVE_QUOTA_INSUFFICIENT",
     "NATIVE_AUTH_FAILED",
     "NATIVE_PRECONDITION_REQUIRED",
     "ACCOUNT_LOGIN_REQUIRED",
@@ -55,6 +58,8 @@ export async function runNativeSearchDiagnostic({
   getAccessToken,
   openTurn,
   query,
+  model = "gemini-neon",
+  thinkingLevel = 2,
   signal,
   timeoutMs = 180000,
   allowNativeTools = false,
@@ -67,6 +72,7 @@ export async function runNativeSearchDiagnostic({
     !query.trim() ||
     !validUtf8Query(query) ||
     Buffer.byteLength(query, "utf8") > 16 * 1024 ||
+    !isNativeSearchModeAllowed(model, thinkingLevel) ||
     !Number.isInteger(timeoutMs) ||
     timeoutMs < 1 ||
     timeoutMs > 180000 ||
@@ -221,23 +227,30 @@ export async function runNativeSearchDiagnostic({
     const result = await provider.runTurn(
       "diagnostic",
       {
-        model: "gemini-neon",
+        model,
         messages: [{ role: "user", content: query }],
-        thinking_level: 2,
+        thinking_level: thinkingLevel,
       },
       () => {},
       { signal, ...(timing ? { timing } : {}) },
     );
-    if (result.resolvedModeCategory !== 3 || result.thinkingLevel !== 2)
+    const expectedMode = Object.hasOwn(MODEL_MODES, model) ? MODEL_MODES[model] : null;
+    // Upstream may promote Hydrogen native_search thinking_level 0 to 1.
+    const thinkingOk =
+      allowNativeTools && model === "gemini-hydrogen" && thinkingLevel === 0
+        ? (result.thinkingLevel === 0 || result.thinkingLevel === 1)
+        : result.thinkingLevel === thinkingLevel;
+    if (result.resolvedModeCategory !== expectedMode || !thinkingOk)
       return fail("NATIVE_THINKING_MISMATCH");
     return {
       ok: true,
       answer: result.content,
       query,
-      requestedModel: "gemini-neon",
+      requestedModel: model,
       revisionCount: result.revisionCount,
       resolvedModeCategory: result.resolvedModeCategory,
-      requestedThinkingLevel: 2,
+      ...(result.attribution !== undefined ? { [INTERNAL_ATTRIBUTION]: result.attribution } : {}),
+      requestedThinkingLevel: thinkingLevel,
       thinkingLevel: result.thinkingLevel,
       nativeToolsRequested: allowNativeTools,
       searchExecuted: null,
@@ -277,7 +290,17 @@ export async function runNativeSearchDiagnostic({
       (typeof error?.code === "string" && /^[A-Z0-9_]{1,80}$/.test(error.code)
         ? error.code
         : "NATIVE_TURN_FAILED");
+    const errorStatus =
+      !wrapperFailure &&
+      Number.isInteger(error?.status) &&
+      error.status >= 400 &&
+      error.status <= 599
+        ? error.status
+        : null;
     const evidence = error?.nativeEvidence;
-    return fail(code, evidence ? { nativeEvidence: evidence } : {});
+    return fail(code, {
+      ...(errorStatus !== null ? { errorStatus } : {}),
+      ...(evidence ? { nativeEvidence: evidence } : {}),
+    });
   }
 }

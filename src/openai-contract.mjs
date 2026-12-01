@@ -21,6 +21,13 @@ export const NATIVE_MODELS = Object.freeze(['gemini-neon', 'gemini-carbon', 'gem
 export const MODEL_ALIASES = Object.freeze({ 'gemini-argon': 'gemini-neon' });
 // Native ModeCategory wire values: PRO=3 (Gemini 4 Neon), ULTRA=8 (Gemini 4 Carbon, Google AI Ultra accounts), FAST=1 (Gemini 4 Hydrogen), FLASH_LITE=6. Never auto/Plus.
 export const MODEL_MODES = Object.freeze({ 'gemini-neon': 3, 'gemini-carbon': 8, 'gemini-hydrogen': 1, 'gemini-flash-lite': 6 });
+export const NATIVE_SEARCH_THINKING_LEVELS = Object.freeze({
+  'gemini-neon': Object.freeze([2]),
+  'gemini-hydrogen': Object.freeze([0, 1, 2]),
+});
+export function isNativeSearchModeAllowed(model, thinkingLevel) {
+  return typeof model === 'string' && Object.hasOwn(NATIVE_SEARCH_THINKING_LEVELS, model) && NATIVE_SEARCH_THINKING_LEVELS[model].includes(thinkingLevel);
+}
 // Shared model metadata source of truth across Gateway (/v1/models), Pi, and OpenClaw.
 export const MODEL_SPECS = Object.freeze({
   'gemini-neon': Object.freeze({ name: 'Gemini Neon', contextWindow: 512000, maxTokens: 16384, reasoning: true, advertiseContextWindow: true }),
@@ -370,7 +377,7 @@ export function normalizeChatRequest(payload, { allowAutoModel = false, maxImage
   const resolved = settings(payload, { allowAutoModel });
   const response_format = normalizeChatResponseFormat(payload.response_format);
   if (resolved.native_search) {
-    if (resolved.model !== 'gemini-neon' || resolved.thinking_level !== 2) fail('UNSUPPORTED_NATIVE_SEARCH_MODE');
+    if (!isNativeSearchModeAllowed(resolved.model, resolved.thinking_level)) fail('UNSUPPORTED_NATIVE_SEARCH_MODE');
     if (response_format) fail('NATIVE_SEARCH_RESPONSE_FORMAT_CONFLICT');
     if ((payload.tools !== undefined && (!Array.isArray(payload.tools) || payload.tools.length)) || (payload.tool_choice !== undefined && payload.tool_choice !== 'auto') || payload.parallel_tool_calls !== undefined) fail('NATIVE_SEARCH_TOOL_CONFLICT');
     if (Array.isArray(payload.messages) && payload.messages.some(message => message?.role === 'tool' || message?.tool_calls !== undefined || message?.tool_call_id !== undefined)) fail('NATIVE_SEARCH_TOOL_HISTORY_UNSUPPORTED');
