@@ -16,9 +16,9 @@ import { scanEcmaModule } from '../scripts/js-module-scanner.mjs';
 
 const scratchBase = () => process.env.PI_SCRATCH_DIR || os.tmpdir();
 
-test('tracePiRuntimeClosure resolves exact 38 ESM files with zero child_process and no state.mjs', () => {
+test('tracePiRuntimeClosure resolves exact 39 ESM files with zero child_process and no state.mjs', () => {
   const traced = tracePiRuntimeClosure({ baseRoot: root });
-  assert.equal(traced.length, 38);
+  assert.equal(traced.length, 39);
   assert.deepEqual(traced, [...ALLOWED_PI_RUNTIME_FILES].sort());
   assert.equal(traced.includes('src/gateway/state.mjs'), false);
   assert.equal(traced.includes('src/gateway/oauth-client-defaults.mjs'), true);
@@ -60,9 +60,40 @@ test('assertSafeOutDir blocks symlink parent resolving into protected repository
     () => assertSafeOutDir(symlinkParent, fakeRepo),
     /Refusing to target symlink output path/,
   );
+
+  // Leading-dotdot subdirectory name inside a protected dir must still be blocked
+  assert.throws(
+    () => assertSafeOutDir(path.join(fakeRepo, 'src', '..cache'), fakeRepo),
+    /Refusing to target protected repository path/,
+  );
+
+  // Intermediate symlink inside a protected subdir pointing outside must still be blocked
+  const externalDir = path.join(sandbox, 'external-target');
+  fs.mkdirSync(externalDir, { recursive: true });
+  const escapeLink = path.join(protectedSrc, 'escape-link');
+  fs.symlinkSync(externalDir, escapeLink, 'dir');
+  assert.throws(
+    () => assertSafeOutDir(path.join(escapeLink, 'out'), fakeRepo),
+    /Refusing to target protected repository path/,
+  );
+
+  // Symlinked TMPDIR baseline must not reject an unrelated safe output directory
+  const tmpTarget = path.join(sandbox, 'real-tmp');
+  const tmpLink = path.join(sandbox, 'tmp-link');
+  fs.mkdirSync(tmpTarget, { recursive: true });
+  fs.symlinkSync(tmpTarget, tmpLink, 'dir');
+  const safeOut = path.join(sandbox, 'safe-out');
+  const prevTmpDir = process.env.TMPDIR;
+  process.env.TMPDIR = tmpLink;
+  try {
+    assert.equal(assertSafeOutDir(safeOut, fakeRepo), path.resolve(safeOut));
+  } finally {
+    if (prevTmpDir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmpDir;
+  }
 });
 
-test('buildPiPackage and verifyPiPackageStaging produce clean 42-file Marketplace package', async (t) => {
+test('buildPiPackage and verifyPiPackageStaging produce clean 43-file Marketplace package', async (t) => {
   const stageRoot = fs.mkdtempSync(path.join(scratchBase(), 'pi-pkg-stage-'));
   t.after(() => fs.rmSync(stageRoot, { recursive: true, force: true }));
   const outDir = path.join(stageRoot, 'package');
@@ -75,8 +106,8 @@ test('buildPiPackage and verifyPiPackageStaging produce clean 42-file Marketplac
   });
   assert.equal(buildRes.built, true);
   assert.equal(buildRes.name, 'pi-gemini-app');
-  assert.equal(buildRes.runtimeFiles, 38);
-  assert.equal(buildRes.files, 42);
+  assert.equal(buildRes.runtimeFiles, 39);
+  assert.equal(buildRes.files, 43);
   assert.ok(buildRes.runtimeBytes < 500 * 1024);
 
   // Re-running without --clean must fail closed
@@ -113,7 +144,7 @@ test('buildPiPackage and verifyPiPackageStaging produce clean 42-file Marketplac
   const verifyRes = await verifyPiPackageStaging({ baseRoot: root });
   assert.equal(verifyRes.verified, true);
   assert.equal(verifyRes.package, 'pi-gemini-app');
-  assert.equal(verifyRes.unpackedFiles, 42);
+  assert.equal(verifyRes.unpackedFiles, 43);
   assert.ok(verifyRes.unpackedBytes < 500 * 1024);
 });
 
@@ -260,7 +291,7 @@ test('scripts/build-pi-package.mjs CLI builds and packs tarball cleanly in isola
   const summary = JSON.parse(run.stdout);
   assert.equal(summary.built, true);
   assert.equal(summary.name, 'pi-gemini-app');
-  assert.equal(summary.files, 42);
+  assert.equal(summary.files, 43);
   assert.ok(summary.tarball && fs.existsSync(summary.tarball));
 });
 

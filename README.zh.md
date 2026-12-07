@@ -98,7 +98,7 @@ docker run -d --name gemini-app2api --init --restart unless-stopped \
 | **Base URL** | `http://127.0.0.1:18989/v1` *（或 Compose 內網 `http://gateway:18989/v1`／自訂 HTTPS 代理）* |
 | **MCP 端點** | `http://127.0.0.1:18989/mcp` *（Streamable HTTP；可於後台 **設定** 一鍵開關；stdio 橋接可用 `bin/gemini-gateway mcp`）* |
 | **API Key** | 於後台 **API keys** 建立的客戶端金鑰 *（同時驗證 `/v1/*` 與 `/mcp`）* |
-| **模型** | `gemini-neon` *（旗艦 Pro；`gemini-argon` 自動別名至此）*、`gemini-carbon` *（Gemini 4 Carbon；僅限 Google AI Ultra 帳戶）*、`gemini-hydrogen` *（高速）*、`gemini-flash-lite` |
+| **模型** | `gemini-neon` *（旗艦 Pro；`gemini-argon` 自動別名至此）*、`gemini-carbon` *（Gemini 4 Carbon；僅限 Google AI Ultra 帳戶）*、`gemini-hydrogen` *（高速）*、`gemini-flash-lite`（[參考型號對照](docs/API_SUPPORT.md#reference-model-mapping-and-downstream-catalog-boundary)） |
 | **端點** | `GET /v1/models` · `POST /v1/chat/completions` · `POST /v1/responses` · `POST /mcp`（[完整規格](docs/API_SUPPORT.md)） |
 
 ```sh

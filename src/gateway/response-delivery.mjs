@@ -185,6 +185,7 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
       res.removeHeader?.('X-Gemini-Failover-Count');
       res.removeHeader?.('X-Gemini-Failover-Reason');
       res.removeHeader?.('X-Gemini-Recovery-Errors');
+      res.removeHeader?.('X-Gemini-Prefix-Cache');
       writeSseHeaders({ 'X-Gemini-Keepalive-Headers': '1' });
       wirePhase = 'comments_only';
       if (!res.writableNeedDrain) {
@@ -206,7 +207,11 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
   // Ordinary upstream responses carry no token accounting. Usage is therefore a
   // labelled estimate over the caller request and the delivered output, never a
   // value read from Google.
-  const estimateUsage = (outputBytes = bytes) => estimateTokenUsage({ promptChars, imageCount, outputBytes });
+  let cachedPromptChars = 0;
+  const setCachedPromptChars = (chars) => {
+    cachedPromptChars = Number.isFinite(chars) && chars > 0 ? Math.floor(chars) : 0;
+  };
+  const estimateUsage = (outputBytes = bytes) => estimateTokenUsage({ promptChars, imageCount, outputBytes, cachedPromptChars });
   const output = [];
   const sendWire = async (chunk, onWrite = null) => {
     if (firstDataAt === null) firstDataAt = Date.now();
@@ -222,10 +227,13 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
     incomplete_details: incompleteDetails, model: meta.model,
     output: output.map(item => ({ ...item, status: status === 'completed' ? 'completed' : 'incomplete' })),
     usage: status === 'in_progress' ? null : toResponsesUsage(estimateUsage()),
-    parallel_tool_calls: parallelToolCalls, ...(meta.nativeSearch ? { native_search: meta.nativeSearch } : {}),
+    parallel_tool_calls: parallelToolCalls,
+    ...(meta.nativeSearch ? { native_search: meta.nativeSearch } : {}),
+    ...(meta.nativeYoutube ? { native_youtube: meta.nativeYoutube } : {}),
     ...(meta.requestedReasoningEffort === undefined ? {} : { reasoning: { effort: meta.requestedReasoningEffort } }) });
   const sendChat = (delta, finish_reason = null, onWrite = null) => sendWire('data: ' + JSON.stringify({ ...chatBase(),
     ...(finish_reason && meta.nativeSearch ? { native_search: meta.nativeSearch } : {}),
+    ...(finish_reason && meta.nativeYoutube ? { native_youtube: meta.nativeYoutube } : {}),
     choices: [{ index: 0, delta, finish_reason }], ...(includeUsage ? { usage: null } : {}) }) + '\n\n', onWrite);
   const sendResponse = (type, data, onWrite = null) => sendWire('event: ' + type + '\ndata: ' + JSON.stringify({ type, sequence_number: sequence++, ...data }) + '\n\n', onWrite);
   async function finishResponseItems() {
@@ -355,7 +363,7 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
       return;
     }
     if (wirePhase !== 'events_started') meta = { ...meta, ...result };
-    else for (const key of ['nativeSearch', 'thinkingLevel', 'annotations']) if (result[key] !== undefined) meta[key] = result[key];
+    else for (const key of ['nativeSearch', 'nativeYoutube', 'thinkingLevel', 'annotations']) if (result[key] !== undefined) meta[key] = result[key];
     if (!result.content.startsWith(content)) {
       const sameResponse = result.id === meta.id && result.nativeEvidence?.nativeResponseIdentityVerified === true;
       if (publishedBytes > 0 || calls.length > 0 || !sameResponse) throw Object.assign(fault('NON_MONOTONIC_NATIVE_RESPONSE', 502), {
@@ -433,6 +441,7 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
         // finished turn while still being marked incomplete.
         await sendWire('data: ' + JSON.stringify({ ...chatBase(),
           ...(meta.nativeSearch ? { native_search: meta.nativeSearch } : {}),
+          ...(meta.nativeYoutube ? { native_youtube: meta.nativeYoutube } : {}),
           choices: [{ index: 0, delta: {}, finish_reason: calls.length ? 'tool_calls' : 'stop' }],
           incomplete: true, incomplete_details: { reason: 'upstream_interrupted', code: detail.code },
           ...(includeUsage ? { usage: null } : {}) }) + '\n\n');
@@ -477,6 +486,7 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
     if (isSettled()) return;
     if (!stream || res.destroyed || res.writableEnded) stopKeepalive();
     delete meta.annotations;
+    cachedPromptChars = 0;
     content = ''; calls = []; bytes = 0; publishedLength = 0; publishedBytes = 0; message = null; output.length = 0;
   }
   function attemptDisposition(error) {
@@ -495,7 +505,7 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
       bytes < PREFIX_BYTES;
     return { replayBlocked, shortOutput };
   }
-  return { accept, complete, interrupt, discard, close: stopKeepalive,
+  return { accept, complete, interrupt, discard, setCachedPromptChars, close: stopKeepalive,
     outputCommitState: () => ({ publishedBytes, toolCallCount: stream ? calls.length : 0 }),
     attemptDisposition,
     get wirePhase() { return wirePhase; },

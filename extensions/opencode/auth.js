@@ -7,14 +7,9 @@ import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../..
 import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.mjs';
 import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src/gateway/oauth-identity.mjs';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.mjs';
-import { resolveOAuthConfig } from '../pi/auth.js';
+import { resolveOAuthConfig, computeExpiresAtMs } from '../pi/auth.js';
 import { PROVIDER_ID } from './models.js';
 import { createOpenCodeFetch } from './fetch.js';
-
-function computeExpiresAtMs(expiresInSeconds) {
-  const ttlSeconds = Number.isFinite(expiresInSeconds) && expiresInSeconds > 0 ? expiresInSeconds : 3600;
-  return Date.now() + Math.max(60, ttlSeconds - 300) * 1000;
-}
 
 export function createOpenCodeAuthHook({
   client,

@@ -1,15 +1,20 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   root,
   checkFiles,
   assertContainedRegularFile,
-  resolveCanonicalTarget,
 } from './release-files.mjs';
-import { scanEcmaModule } from './js-module-scanner.mjs';
+import {
+  assertSafePackageOutDir,
+  assertCleanablePackageOutDir,
+  traceZeroDepRuntimeClosure,
+  cleanStagedBuildOutputs,
+  stagePackageFiles,
+  packStagedPackage,
+  parsePackageBuilderArgs,
+} from './lib/package-builder.mjs';
 
 export const MCP_ENTRY_FILE = 'extensions/mcp/cli.js';
 export const MCP_BUILD_MARKER = '.mcp-package-build-marker';
@@ -45,6 +50,7 @@ export const ALLOWED_MCP_RUNTIME_FILES = Object.freeze([
   'src/gateway/native-response-limits.mjs',
   'src/gateway/native-search-citations.mjs',
   'src/gateway/native-search-diagnostic.mjs',
+  'src/gateway/native-conversation-cleanup.mjs',
   'src/gateway/native-search-metadata.mjs',
   'src/gateway/native-transport.mjs',
   'src/gateway/outbound-proxy.mjs',
@@ -65,89 +71,10 @@ export const MCP_DOC_FILES = Object.freeze([
   { source: 'DISCLAIMER.md', target: 'DISCLAIMER.md' },
 ]);
 
-const PROTECTED_SUBDIRS = [
-  'src',
-  'extensions',
-  'native-wire',
-  'scripts',
-  'test',
-  'docs',
-  'examples',
-  'bin',
-  '.git',
-  '.github',
-];
-
-const FORBIDDEN_MODULES = new Set([
-  'node:child_process',
-  'child_process',
-  'node:worker_threads',
-  'worker_threads',
-  'node:vm',
-  'vm',
-  'node:module',
-  'module',
-  'node:inspector',
-  'inspector',
-]);
-
-function isSameOrDescendant(candidate, ancestor) {
-  const rel = path.relative(ancestor, candidate);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-}
-
-function isInsideManagedBuildRoot(resolvedOut, baseRoot) {
-  const realBase = fs.realpathSync(baseRoot);
-  const { canonical } = resolveCanonicalTarget(resolvedOut);
-  const managedRoot = path.resolve(realBase, '.mcp-package-build');
-  const rel = path.relative(managedRoot, canonical);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
+const MANAGED_BUILD_DIR = '.mcp-package-build';
 
 export function assertSafeMcpOutDir(outDir, baseRoot = root) {
-  if (typeof outDir !== 'string' || !outDir.trim()) {
-    throw new Error('Output directory must be a non-empty path');
-  }
-  const { resolved, canonical } = resolveCanonicalTarget(outDir);
-  const realBase = fs.realpathSync(baseRoot);
-  const { canonical: home } = resolveCanonicalTarget(os.homedir());
-  const { canonical: tmp } = resolveCanonicalTarget(os.tmpdir());
-  const fsRoot = path.parse(canonical).root;
-
-  if (canonical === fsRoot || canonical === home || canonical === tmp) {
-    throw new Error(`Refusing unsafe output directory: ${resolved}`);
-  }
-  if (canonical === realBase || isSameOrDescendant(realBase, canonical)) {
-    throw new Error(`Refusing repository root or ancestor as output directory: ${resolved}`);
-  }
-  for (const sub of PROTECTED_SUBDIRS) {
-    const protectedPath = path.resolve(realBase, sub);
-    if (isSameOrDescendant(canonical, protectedPath)) {
-      throw new Error(`Refusing protected repository path as output directory: ${resolved}`);
-    }
-  }
-  const existing = fs.lstatSync(resolved, { throwIfNoEntry: false });
-  if (existing && existing.isSymbolicLink()) {
-    throw new Error(`Refusing symlink as output directory: ${resolved}`);
-  }
-  return resolved;
-}
-
-function assertCleanableOutDir(resolvedOut, baseRoot) {
-  const stat = fs.lstatSync(resolvedOut, { throwIfNoEntry: false });
-  if (!stat) return;
-  if (!stat.isDirectory() || stat.isSymbolicLink()) {
-    throw new Error(`Refusing --clean on non-directory output path: ${resolvedOut}`);
-  }
-  const entries = fs.readdirSync(resolvedOut);
-  if (entries.length === 0) return;
-  const markerPath = path.join(resolvedOut, MCP_BUILD_MARKER);
-  const markerStat = fs.lstatSync(markerPath, { throwIfNoEntry: false });
-  if (markerStat && markerStat.isFile() && !markerStat.isSymbolicLink()) return;
-  if (isInsideManagedBuildRoot(resolvedOut, baseRoot)) return;
-  throw new Error(
-    `Refusing --clean on non-empty directory without ${MCP_BUILD_MARKER}: ${resolvedOut}`,
-  );
+  return assertSafePackageOutDir(outDir, baseRoot);
 }
 
 export function traceMcpRuntimeClosure({
@@ -155,44 +82,12 @@ export function traceMcpRuntimeClosure({
   entry = MCP_ENTRY_FILE,
   allowedRuntimeFiles = ALLOWED_MCP_RUNTIME_FILES,
 } = {}) {
-  const allowed = new Set(allowedRuntimeFiles);
-  const visited = new Set();
-  const queue = [entry];
-
-  while (queue.length > 0) {
-    const relPosix = queue.shift();
-    if (visited.has(relPosix)) continue;
-    if (!allowed.has(relPosix)) {
-      throw new Error(`Unapproved MCP runtime import: ${relPosix}`);
-    }
-    assertContainedRegularFile(baseRoot, relPosix, 'Unsafe file in MCP package');
-    const absPath = path.join(baseRoot, ...relPosix.split('/'));
-    const source = fs.readFileSync(absPath, 'utf8');
-    visited.add(relPosix);
-
-    const { staticSpecifiers, dynamicSpecifiers, hasNonLiteralDynamicImport } = scanEcmaModule(source, relPosix);
-    if (hasNonLiteralDynamicImport) {
-      throw new Error(`Non-literal dynamic import() is prohibited in MCP runtime closure: ${relPosix}`);
-    }
-
-    for (const spec of [...staticSpecifiers, ...dynamicSpecifiers]) {
-      if (FORBIDDEN_MODULES.has(spec)) {
-        throw new Error(`Forbidden runtime module "${spec}" imported by ${relPosix}`);
-      }
-      if (spec.startsWith('node:')) continue;
-      if (spec.startsWith('.')) {
-        const target = path.posix.normalize(path.posix.join(path.posix.dirname(relPosix), spec));
-        if (target.startsWith('..')) {
-          throw new Error(`Relative import escapes repository root: ${relPosix} -> ${spec}`);
-        }
-        queue.push(target);
-        continue;
-      }
-      throw new Error(`Unexpected bare runtime dependency "${spec}" imported by ${relPosix}`);
-    }
-  }
-
-  return [...visited].sort();
+  return traceZeroDepRuntimeClosure({
+    baseRoot,
+    entry,
+    allowedRuntimeFiles,
+    label: 'MCP',
+  });
 }
 
 export function buildMcpPackage({
@@ -224,7 +119,10 @@ export function buildMcpPackage({
     if (pack && resolvedPackDir === resolvedOut) {
       throw new Error('Pack directory must be separate from package output directory');
     }
-    assertCleanableOutDir(resolvedOut, baseRoot);
+    assertCleanablePackageOutDir(resolvedOut, baseRoot, {
+      marker: MCP_BUILD_MARKER,
+      managedDirName: MANAGED_BUILD_DIR,
+    });
   }
 
   assertContainedRegularFile(baseRoot, 'extensions/mcp/package-meta.json', 'Unsafe file in MCP package');
@@ -254,62 +152,28 @@ export function buildMcpPackage({
   checkFiles([...runtimeFiles, ...MCP_DOC_FILES.map((d) => d.source)], baseRoot);
 
   if (clean) {
-    if (existingOutStat) {
-      fs.rmSync(resolvedOut, { recursive: true, force: true });
-    }
-    let cleanPackDir = null;
-    if (packDir) cleanPackDir = resolvedPackDir;
-    else {
-      try { cleanPackDir = assertSafeMcpOutDir(defaultPackDir, baseRoot); } catch { cleanPackDir = null; }
-    }
-    if (cleanPackDir) {
-      const packStat = fs.lstatSync(cleanPackDir, { throwIfNoEntry: false });
-      if (packStat && packStat.isDirectory() && !packStat.isSymbolicLink()) {
-        const tarballPrefix = `${meta.name.replace(/^@/, '').replace(/\//g, '-')}-`;
-        const canClean =
-          isInsideManagedBuildRoot(cleanPackDir, baseRoot) ||
-          fs.readdirSync(cleanPackDir).every(
-            (name) =>
-              name === path.basename(resolvedOut) ||
-              (name.startsWith(tarballPrefix) && name.endsWith('.tgz')),
-          );
-        if (canClean) {
-          for (const entry of fs.readdirSync(cleanPackDir)) {
-            if (!entry.startsWith(tarballPrefix) || !entry.endsWith('.tgz')) continue;
-            const entryPath = path.join(cleanPackDir, entry);
-            const st = fs.lstatSync(entryPath);
-            if (st.isFile() && !st.isSymbolicLink()) fs.rmSync(entryPath);
-          }
-        }
-      }
-    }
+    cleanStagedBuildOutputs({
+      resolvedOut,
+      existingOutStat,
+      packDir,
+      resolvedPackDir,
+      defaultPackDir,
+      assertSafeOutDir: assertSafeMcpOutDir,
+      baseRoot,
+      managedDirName: MANAGED_BUILD_DIR,
+      packageName: meta.name,
+    });
   }
 
-  fs.mkdirSync(resolvedOut, { recursive: true });
-  fs.writeFileSync(
-    path.join(resolvedOut, MCP_BUILD_MARKER),
-    JSON.stringify({ generatedBy: 'scripts/build-mcp-package.mjs', package: meta.name }) + '\n',
-    { mode: 0o644 },
-  );
-
-  let runtimeBytes = 0;
-  for (const relPosix of runtimeFiles) {
-    const srcFile = path.join(baseRoot, ...relPosix.split('/'));
-    const dstFile = path.join(resolvedOut, ...relPosix.split('/'));
-    fs.mkdirSync(path.dirname(dstFile), { recursive: true });
-    fs.copyFileSync(srcFile, dstFile);
-    fs.chmodSync(dstFile, relPosix === MCP_ENTRY_FILE ? 0o755 : 0o644);
-    runtimeBytes += fs.statSync(dstFile).size;
-  }
-
-  for (const doc of MCP_DOC_FILES) {
-    const srcFile = path.join(baseRoot, ...doc.source.split('/'));
-    const dstFile = path.join(resolvedOut, doc.target);
-    fs.copyFileSync(srcFile, dstFile);
-    fs.chmodSync(dstFile, 0o644);
-  }
-
-  const publishedFiles = [...new Set([...MCP_DOC_FILES.map((d) => d.target), ...runtimeFiles])].sort();
+  const { runtimeBytes, publishedFiles } = stagePackageFiles({
+    baseRoot,
+    resolvedOut,
+    markerFile: MCP_BUILD_MARKER,
+    markerContent: JSON.stringify({ generatedBy: 'scripts/build-mcp-package.mjs', package: meta.name }) + '\n',
+    runtimeFiles,
+    docFiles: MCP_DOC_FILES,
+    executableFiles: [MCP_ENTRY_FILE],
+  });
   const manifest = {
     name: meta.name,
     version: meta.version,
@@ -338,19 +202,7 @@ export function buildMcpPackage({
     { flag: 'wx', mode: 0o644 },
   );
 
-  let tarball = null;
-  if (pack) {
-    fs.mkdirSync(resolvedPackDir, { recursive: true });
-    const rawPackOut = execFileSync(
-      'npm',
-      ['pack', '--json', '--pack-destination', resolvedPackDir],
-      { cwd: resolvedOut, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME } },
-    );
-    const parsed = JSON.parse(rawPackOut);
-    const filename = Array.isArray(parsed) && parsed[0]?.filename ? parsed[0].filename : null;
-    if (!filename) throw new Error('npm pack did not return a tarball filename');
-    tarball = path.join(resolvedPackDir, filename);
-  }
+  const tarball = pack ? packStagedPackage({ resolvedOut, resolvedPackDir }) : null;
 
   return {
     built: true,
@@ -364,21 +216,8 @@ export function buildMcpPackage({
   };
 }
 
-function parseCliArgs(argv) {
-  const args = { clean: false, pack: false, outDir: undefined, packDir: undefined };
-  for (let i = 0; i < argv.length; i++) {
-    const token = argv[i];
-    if (token === '--clean') args.clean = true;
-    else if (token === '--pack') args.pack = true;
-    else if (token === '--out') { args.outDir = argv[++i]; }
-    else if (token === '--pack-dir') { args.packDir = argv[++i]; }
-    else throw new Error(`Unknown argument: ${token}`);
-  }
-  return args;
-}
-
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const opts = parseCliArgs(process.argv.slice(2));
+  const opts = parsePackageBuilderArgs(process.argv.slice(2));
   const result = buildMcpPackage(opts);
   console.log(JSON.stringify(result));
 }

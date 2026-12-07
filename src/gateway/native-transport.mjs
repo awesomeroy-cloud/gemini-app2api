@@ -9,6 +9,8 @@ import { buildConsumerToolInitial } from "../../native-wire/consumer-tool-codec.
 import {
   lengthDelimited as m,
   varintField as v,
+  varint,
+  MAX_MESSAGE_BYTES,
 } from "../../native-wire/protobuf.mjs";
 import {
   GrpcMessageReader,
@@ -42,6 +44,41 @@ export const NATIVE_RPC =
 // ProcessQuery compatibility snapshot shared with native-wire/robin-current.mjs.
 // A protocol constant, not a runtime App dependency or copied device identity.
 export const NATIVE_COMPATIBILITY_VERSION = NATIVE_VERSION;
+const FRAME2_LEAD = Buffer.concat([v(1, 1), varint(1007n * 8n + 2n)]);
+const FRAME2_INNER_TAG = varint(1n * 8n + 2n);
+const FRAME3_WIRE = frameGrpcMessage(
+  Buffer.concat([v(1, 1), m(1007, m(2, Buffer.alloc(0)))]),
+);
+function buildTurnWire(initial, textBytes) {
+  if (!Buffer.isBuffer(initial) || initial.length > MAX_MESSAGE_BYTES) {
+    throw new RangeError("Message exceeds budget");
+  }
+  const textLenVarint = varint(textBytes.length);
+  const innerLen = FRAME2_INNER_TAG.length + textLenVarint.length + textBytes.length;
+  const outerLenVarint = varint(innerLen);
+  const frame2Len = FRAME2_LEAD.length + outerLenVarint.length + innerLen;
+  if (frame2Len > MAX_MESSAGE_BYTES) {
+    throw new RangeError("Message exceeds budget");
+  }
+  const totalBytes = 5 + initial.length + 5 + frame2Len + FRAME3_WIRE.length;
+  if (totalBytes > 16 * 1024 * 1024) throw fault("PROMPT_TOO_LARGE", 413);
+  const wire = Buffer.allocUnsafe(totalBytes);
+  let offset = 0;
+  wire[offset] = 0;
+  wire.writeUInt32BE(initial.length, offset + 1);
+  offset += 5;
+  offset += initial.copy(wire, offset);
+  wire[offset] = 0;
+  wire.writeUInt32BE(frame2Len, offset + 1);
+  offset += 5;
+  offset += FRAME2_LEAD.copy(wire, offset);
+  offset += outerLenVarint.copy(wire, offset);
+  offset += FRAME2_INNER_TAG.copy(wire, offset);
+  offset += textLenVarint.copy(wire, offset);
+  offset += textBytes.copy(wire, offset);
+  FRAME3_WIRE.copy(wire, offset);
+  return wire;
+}
 export function openDirectTurn(
   token,
   {
@@ -82,7 +119,8 @@ export function openDirectTurn(
     throw fault("INVALID_TIMEOUT");
   if (signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
   const text = messages[0].content;
-  if (Buffer.byteLength(text) > PROMPT_MAX_BYTES) throw fault("PROMPT_TOO_LARGE", 413);
+  if (Buffer.byteLength(text, "utf8") > PROMPT_MAX_BYTES) throw fault("PROMPT_TOO_LARGE", 413);
+  const textBytes = Buffer.from(text, "utf8");
   const initial = buildConsumerToolInitial({
     userText: text,
     images,
@@ -102,16 +140,10 @@ export function openDirectTurn(
       uiSource: 1,
     },
   }, { maxInputBytes: PROMPT_MAX_BYTES });
-  const wire = Buffer.concat(
-    [
-      initial,
-      Buffer.concat([v(1, 1), m(1007, m(1, Buffer.from(text)))]),
-      Buffer.concat([v(1, 1), m(1007, m(2, Buffer.alloc(0)))]),
-    ].map(frameGrpcMessage),
-  );
-  if (wire.length > 16 * 1024 * 1024) throw fault("PROMPT_TOO_LARGE", 413);
+  let wire = buildTurnWire(initial, textBytes);
+  const requestBytes = wire.length;
   const note = (name, values) => observeNative(diagnostic, 'event', name, values);
-  note('transport_open', { mode: modeCategory, thinking: thinkingLevel, timeoutMs, bytes: wire.length });
+  note('transport_open', { mode: modeCategory, thinking: thinkingLevel, timeoutMs, bytes: requestBytes });
   let client,
     socket,
     connectionEnd = null,
@@ -134,6 +166,7 @@ export function openDirectTurn(
     queued = 0;
   const items = [],
     reader = new GrpcMessageReader({ maxBytes: RESPONSE_LIMITS.frameBytes });
+  let itemHead = 0;
   const detachSocketListeners = () => {
     const current = socket;
     socket = null;
@@ -211,8 +244,17 @@ export function openDirectTurn(
       return this;
     },
     next() {
-      if (items.length) {
-        const value = items.shift();
+      if (itemHead < items.length) {
+        const value = items[itemHead];
+        items[itemHead] = undefined;
+        itemHead++;
+        if (itemHead === items.length) {
+          items.length = 0;
+          itemHead = 0;
+        } else if (itemHead >= 64 && itemHead * 2 >= items.length) {
+          items.splice(0, itemHead);
+          itemHead = 0;
+        }
         queued -= value.bytes?.length ?? 0;
         return Promise.resolve({ value, done: false });
       }
@@ -233,6 +275,7 @@ export function openDirectTurn(
     note('local_cancel');
     closed = true;
     items.length = 0;
+    itemHead = 0;
     queued = 0;
     if (waiting) {
       waiting.resolve({ done: true });
@@ -412,9 +455,12 @@ export function openDirectTurn(
         fail("NATIVE_FRAME_REJECTED");
       }
     });
-    note('local_half_close', { bytes: wire.length });
-    request.end(wire);
+    note('local_half_close', { bytes: requestBytes });
+    const payloadToSend = wire;
+    wire = null;
+    request.end(payloadToSend);
   } catch {
+    wire = null;
     fail("NATIVE_CONNECTION_FAILED");
   }
   return {
@@ -429,7 +475,7 @@ export function openDirectTurn(
       ...(streamCloseCode !== null ? { streamCloseCode } : {}),
       ended,
       receivedBytes: received,
-      requestBytes: wire.length,
+      requestBytes,
     }),
   };
 }

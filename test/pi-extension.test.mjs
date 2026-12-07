@@ -2235,3 +2235,95 @@ test('F5: hard NATIVE_TURN_TIMEOUT after >2KB prose preserves partial text and r
   assert.equal(stallResult.stopReason, 'stop');
   assert.equal(stallResult.content.filter((b) => b.type === 'text').map((b) => b.text).join(''), prose);
 });
+
+test('verified EMPTY_NATIVE_RESPONSE retries once through real classifier, stops after back-to-back empties, and does not retry unverified empty failures (#20)', async () => {
+  const model = { id: 'gemini-neon', provider: 'gemini-app', api: 'gemini-app-api' };
+  const context = { messages: [{ role: 'user', content: 'Summarize status', timestamp: 1 }] };
+
+  // 1) 1x verified empty (no_text) -> attempt 2 normal text: exactly 2 openTurn calls, single done/stop.
+  let recoverCalls = 0;
+  const recoverHandler = createGeminiStreamHandler({
+    createAssistantMessageEventStream: () => new MockEventStream(),
+    ...systemHelpers,
+    openTurn: () => {
+      recoverCalls++;
+      const attempt = recoverCalls;
+      return {
+        cancel() {},
+        events: (async function* () {
+          if (attempt === 1) {
+            yield { type: 'frame', bytes: buildNativeFrame('', { complete: true, responseId: 'resp_empty_1' }) };
+            yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+            return;
+          }
+          yield { type: 'frame', bytes: buildNativeFrame('Recovered on attempt 2.', { complete: true, responseId: 'resp_ok_2' }) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+      };
+    },
+  });
+  const recoverEvents = [];
+  const recoverStream = recoverHandler.streamSimple(model, context, { apiKey: 'fixture-token' });
+  for await (const ev of recoverStream) recoverEvents.push(ev);
+  const recoverResult = await recoverStream.result();
+  assert.equal(recoverCalls, 2);
+  assert.equal(recoverResult.stopReason, 'stop');
+  assert.equal(recoverEvents.filter((e) => e.type === 'done').length, 1);
+  assert.equal(recoverEvents.filter((e) => e.type === 'error').length, 0);
+  assert.equal(recoverResult.content.filter((b) => b.type === 'text').map((b) => b.text).join(''), 'Recovered on attempt 2.');
+
+  // 2) Back-to-back verified empty -> stops after 1 retry (2 total attempts) with EMPTY_NATIVE_RESPONSE error.
+  let doubleEmptyCalls = 0;
+  const doubleEmptyHandler = createGeminiStreamHandler({
+    createAssistantMessageEventStream: () => new MockEventStream(),
+    ...systemHelpers,
+    openTurn: () => {
+      doubleEmptyCalls++;
+      return {
+        cancel() {},
+        events: (async function* () {
+          yield { type: 'frame', bytes: buildNativeFrame('', { complete: true, responseId: `resp_empty_${doubleEmptyCalls}` }) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+      };
+    },
+  });
+  const doubleEvents = [];
+  const doubleStream = doubleEmptyHandler.streamSimple(model, context, { apiKey: 'fixture-token' });
+  for await (const ev of doubleStream) doubleEvents.push(ev);
+  const doubleResult = await doubleStream.result();
+  assert.equal(doubleEmptyCalls, 2);
+  assert.equal(doubleResult.stopReason, 'error');
+  assert.match(doubleResult.errorMessage, /EMPTY_NATIVE_RESPONSE/);
+  assert.equal(doubleEvents.filter((e) => e.type === 'done').length, 0);
+  assert.equal(doubleEvents.filter((e) => e.type === 'error').length, 1);
+
+  // 3) Unverified EMPTY_NATIVE_RESPONSE (e.g. post_parse_empty / missing evidence) -> zero retries (1 call).
+  let unverifiedCalls = 0;
+  class UnverifiedEmptyProvider {
+    async runTurn() {
+      unverifiedCalls++;
+      throw Object.assign(new Error('Native response failed verification'), {
+        code: 'EMPTY_NATIVE_RESPONSE',
+        status: 502,
+        nativeEvidence: {
+          phase: 'validate',
+          upstreamHttpStatus: 200,
+          grpcStatus: 0,
+          wireEnded: true,
+          modelCompleted: true,
+          emptyResponseReason: 'post_parse_empty',
+        },
+      });
+    }
+  }
+  const unverifiedHandler = createGeminiStreamHandler({
+    createAssistantMessageEventStream: () => new MockEventStream(),
+    ...systemHelpers,
+    NativeDirectProvider: UnverifiedEmptyProvider,
+  });
+  const unverifiedResult = await unverifiedHandler.streamSimple(model, context, { apiKey: 'fixture-token' }).result();
+  assert.equal(unverifiedCalls, 1);
+  assert.equal(unverifiedResult.stopReason, 'error');
+  assert.match(unverifiedResult.errorMessage, /EMPTY_NATIVE_RESPONSE/);
+});

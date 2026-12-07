@@ -21,7 +21,7 @@ const cat = (...parts) => Buffer.concat(parts);
 const s = (n, value) => m(n, Buffer.from(value));
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 function string(value, max = TOOL_LIMITS.bytes, empty = true) {
-  if (typeof value !== 'string' || (!empty && !value.length) || Buffer.byteLength(value) > max || utf8.decode(Buffer.from(value)) !== value) rejectTool('INVALID_TOOL_STRING');
+  if (typeof value !== 'string' || (!empty && !value.length) || Buffer.byteLength(value) > max || !value.isWellFormed() || value.charCodeAt(0) === 0xfeff) rejectTool('INVALID_TOOL_STRING');
   return value;
 }
 function keys(value, allowed) { if (!object(value) || Object.keys(value).some(key => !allowed.includes(key))) rejectTool('UNSUPPORTED_TOOL_SCHEMA'); }

@@ -1,7 +1,16 @@
 #!/usr/bin/env node
 /** Product entry. Does not import the legacy server, IPC bridge or account store. */
 import fs from "node:fs";
-import { StateStore, validateSettings, fault } from "./gateway/state.mjs";
+import {
+  StateStore,
+  validateSettings,
+  parseNativeYoutubeEnv,
+  parsePrefixCacheEnv,
+  parseQueueWaitMsEnv,
+  parseQueueMaxPendingEnv,
+  parseDowngradeBackoffRetriesEnv,
+  fault,
+} from "./gateway/state.mjs";
 import { createGateway, parseProbeHosts } from "./gateway/app.mjs";
 import { loadLocalEnvironment } from "./gateway/environment.mjs";
 import { parseRoutingAccountIds } from './gateway/routing-policy.mjs';
@@ -33,7 +42,21 @@ async function closeBounded(instance, timeoutMs = 7000) {
 let store, app;
 try {
   loadLocalEnvironment();
-  store = new StateStore();
+  const nativeYoutubeDefault = parseNativeYoutubeEnv(process.env.GATEWAY_NATIVE_YOUTUBE);
+  const prefixCacheDefault = parsePrefixCacheEnv(process.env.GATEWAY_PREFIX_CACHE);
+  const queueWaitMsDefault = parseQueueWaitMsEnv(process.env.GATEWAY_QUEUE_WAIT_MS);
+  const queueMaxPendingDefault = parseQueueMaxPendingEnv(process.env.GATEWAY_QUEUE_MAX_PENDING);
+  const downgradeBackoffRetriesDefault = parseDowngradeBackoffRetriesEnv(process.env.GATEWAY_DOWNGRADE_BACKOFF_RETRIES);
+  store = new StateStore({
+    nativeYoutubeDefault,
+    prefixCacheDefault,
+    queueWaitMsDefault,
+    queueMaxPendingDefault,
+    downgradeBackoffRetriesDefault,
+    createIfMissing: false,
+  });
+  store.lock();
+  store.reload();
   const settings = store.settings();
   if (process.env.GATEWAY_HOST !== undefined)
     settings.host = process.env.GATEWAY_HOST;
@@ -95,7 +118,7 @@ try {
   if (emptyFailover !== undefined && !["0", "1"].includes(emptyFailover)) throw fault("INVALID_EMPTY_RESPONSE_FAILOVER");
   const automaticRecovery = process.env.GATEWAY_AUTOMATIC_RECOVERY;
   if (automaticRecovery !== undefined && !['0', '1'].includes(automaticRecovery)) throw fault('INVALID_AUTOMATIC_RECOVERY');
-  store.lock();
+  store.ensureInitialized();
   app = createGateway({
     store,
     publicOrigin,
@@ -117,6 +140,7 @@ try {
       origin,
       ready: app.overview().ready,
       toolProtocol: "prompt",
+      nativeYoutubeEnabled: store.settings().nativeYoutubeEnabled,
     }),
   );
   let stopping = false;

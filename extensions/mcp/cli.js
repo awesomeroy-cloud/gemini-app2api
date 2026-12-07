@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createMcpAuthManager } from './auth.js';
-import { createMcpToolHandlers } from './tools.js';
+import { createMcpToolHandlers, parseMcpNativeYoutubeEnv } from './tools.js';
 import { createMcpServer, MCP_SERVER_VERSION } from './server.js';
 import { SUBSCRIPTION_LABELS } from '../pi/provider.js';
 
@@ -10,7 +10,7 @@ const HELP_TEXT = `mcp-gemini-app v${MCP_SERVER_VERSION}
 Zero-dependency native Google Gemini HTTP/2 MCP server (stdio)
 
 Usage:
-  mcp-gemini-app [serve]         Start the MCP server over stdio (default)
+  mcp-gemini-app [serve] [--enable-youtube]  Start the MCP server over stdio (default)
   mcp-gemini-app login           Sign in to Google Gemini via localhost OAuth
   mcp-gemini-app login --remote  Headless/VPS sign-in (paste localhost redirect URL)
   mcp-gemini-app login --accept-terms  Explicitly submit Gemini main-service terms acceptance during login
@@ -21,8 +21,9 @@ Usage:
   mcp-gemini-app --help          Show this help
 
 Optional environment variables:
-  GEMINI_MCP_HOME         Custom credential directory (default: ~/.gemini-app2api-mcp)
-  GEMINI_MCP_AUTH_PATH    Explicit path to auth.json
+  GEMINI_MCP_HOME            Custom credential directory (default: ~/.gemini-app2api-mcp)
+  GEMINI_MCP_AUTH_PATH       Explicit path to auth.json
+  GEMINI_MCP_NATIVE_YOUTUBE  Opt-in (1) to expose gemini_youtube (default: 0 / off)
   HTTPS_PROXY / HTTP_PROXY / NO_PROXY
 `;
 
@@ -85,7 +86,21 @@ export async function runMcpCli(
   }
 
   if (command === 'serve') {
-    const handlers = toolHandlers ?? createMcpToolHandlers({ authManager: auth });
+    const enableYoutubeFlag = args.includes('--enable-youtube');
+    const unknownFlags = args.filter((a) => a !== '--enable-youtube');
+    if (unknownFlags.length) {
+      stderr.write(`Unknown option for serve: ${unknownFlags[0]}\nRun \`mcp-gemini-app --help\` for usage.\n`);
+      return 2;
+    }
+    let enableYoutubeEnv = false;
+    try {
+      enableYoutubeEnv = parseMcpNativeYoutubeEnv(env.GEMINI_MCP_NATIVE_YOUTUBE);
+    } catch (err) {
+      stderr.write(`${err.message}\n`);
+      return 2;
+    }
+    const enableYoutube = enableYoutubeFlag || enableYoutubeEnv;
+    const handlers = toolHandlers ?? createMcpToolHandlers({ authManager: auth, enableYoutube });
     const server = createMcpServer({ toolHandlers: handlers });
     const runner = server.startStdio({ input: stdin, output: stdout });
     const onSignal = () => runner.stop();

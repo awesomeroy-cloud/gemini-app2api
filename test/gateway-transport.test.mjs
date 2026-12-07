@@ -27,6 +27,7 @@ import {
   lengthDelimited as m,
   varintField as v,
 } from "../native-wire/protobuf.mjs";
+import { buildConsumerToolInitial } from "../native-wire/consumer-tool-codec.mjs";
 const field = (bytes, n) => parse(bytes).find((f) => f.number === n)?.payload;
 const number = (b) => b?.reduce((n, x, i) => n + (x & 127) * 2 ** (7 * i), 0);
 async function serverFor(t, handler) {
@@ -664,4 +665,104 @@ test("HTTP CONNECT tunnel forwards HTTP/2 traffic with Proxy-Authorization and f
       return true;
     },
   );
+});
+
+test("openDirectTurn flat wire framing matches reference 3-frame gRPC layout, tracks requestBytes, and preserves FIFO queue order across compaction", async () => {
+  const promptText = "Hello native wire 🚀 你好世界 " + "x".repeat(4096);
+  let capturedWire = null;
+  let capturedReq = null;
+  let capturedSession = null;
+  const { EventEmitter } = await import("node:events");
+  const fakeConnect = () => {
+    const session = new EventEmitter();
+    session.socket = new EventEmitter();
+    session.close = () => session.emit("close");
+    session.destroy = () => {};
+    session.ping = () => {};
+    session.request = () => {
+      const req = new EventEmitter();
+      const chunks = [];
+      req.write = (c) => chunks.push(Buffer.from(c));
+      req.end = (c) => {
+        if (c) chunks.push(Buffer.from(c));
+        capturedWire = Buffer.concat(chunks);
+      };
+      req.close = () => {};
+      capturedReq = req;
+      return req;
+    };
+    capturedSession = session;
+    return session;
+  };
+
+  const turn = openDirectTurn(
+    "synthetic-token",
+    { messages: [{ role: "user", content: promptText }], modeCategory: 3, thinkingLevel: 2, timeoutMs: 5000 },
+    { connect: fakeConnect },
+  );
+  assert.ok(Buffer.isBuffer(capturedWire));
+  assert.equal(turn.getSafeStatus().requestBytes, capturedWire.length);
+
+  // Decode the 3 gRPC frames and verify exact byte-for-byte match against reference encoding
+  const reader = new GrpcMessageReader();
+  const frames = reader.push(capturedWire);
+  reader.finish();
+  assert.equal(frames.length, 3);
+  const expectedWire = Buffer.concat(
+    [
+      frames[0],
+      Buffer.concat([v(1, 1), m(1007, m(1, Buffer.from(promptText, "utf8")))]),
+      Buffer.concat([v(1, 1), m(1007, m(2, Buffer.alloc(0)))]),
+    ].map(frameGrpcMessage),
+  );
+  assert.equal(Buffer.compare(capturedWire, expectedWire), 0);
+
+  // Enqueue 80 frames before consuming to exercise O(1) cursor compaction (threshold >= 64)
+  capturedReq.emit("response", { ":status": 200 });
+  for (let i = 0; i < 80; i++) {
+    const payload = Buffer.from(`frame-${i}`);
+    capturedReq.emit("data", frameGrpcMessage(payload));
+  }
+  capturedReq.emit("trailers", { "grpc-status": "0" });
+  capturedReq.emit("end");
+
+  const receivedFrames = [];
+  for await (const ev of turn.events) {
+    if (ev.type === "frame") receivedFrames.push(ev.bytes.toString("utf8"));
+  }
+  assert.equal(receivedFrames.length, 80);
+  for (let i = 0; i < 80; i++) assert.equal(receivedFrames[i], `frame-${i}`);
+  assert.ok(capturedSession);
+  turn.cancel();
+
+  // Cancelling while unconsumed frames are queued clears the queue cleanly
+  const turn2 = openDirectTurn(
+    "synthetic-token",
+    { messages: [{ role: "user", content: "cancel-queued" }], modeCategory: 3, thinkingLevel: 2, timeoutMs: 5000 },
+    { connect: fakeConnect },
+  );
+  capturedReq.emit("response", { ":status": 200 });
+  for (let i = 0; i < 10; i++) {
+    capturedReq.emit("data", frameGrpcMessage(Buffer.from(`queued-${i}`)));
+  }
+  const iter2 = turn2.events[Symbol.asyncIterator]();
+  const first = await iter2.next();
+  assert.equal(first.done, false);
+  assert.equal(first.value.bytes.toString("utf8"), "queued-0");
+  turn2.cancel();
+  const afterCancel = await iter2.next();
+  assert.equal(afterCancel.done, true);
+});
+
+test("buildConsumerToolInitial rejects leading UTF-8 BOM and lone surrogates identically to TextDecoder while accepting interior U+FEFF", () => {
+  assert.throws(
+    () => buildConsumerToolInitial({ userText: "\uFEFFleading-bom" }),
+    (err) => err?.code === "INVALID_TOOL_STRING",
+  );
+  assert.throws(
+    () => buildConsumerToolInitial({ userText: "bad-\ud800-surrogate" }),
+    (err) => err?.code === "INVALID_TOOL_STRING",
+  );
+  const interior = buildConsumerToolInitial({ userText: "ok\uFEFFinterior 🚀" });
+  assert.ok(Buffer.isBuffer(interior) && interior.length > 0);
 });

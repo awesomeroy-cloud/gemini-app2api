@@ -98,7 +98,7 @@ See [Operations Guide](docs/OPERATIONS.md#docker--linux-loopback-publishing--lin
 | **Base URL** | `http://127.0.0.1:18989/v1` *(or `http://gateway:18989/v1` inside Compose / your HTTPS proxy URL)* |
 | **MCP Endpoint** | `http://127.0.0.1:18989/mcp` *(Streamable HTTP; toggleable in Admin **Settings**; stdio bridge via `bin/gemini-gateway mcp`)* |
 | **API Key** | Client key from **API keys** *(authenticates both `/v1/*` and `/mcp`)* |
-| **Models** | `gemini-neon` *(flagship Pro; `gemini-argon` aliases here)*, `gemini-carbon` *(Gemini 4 Carbon; Google AI Ultra accounts only)*, `gemini-hydrogen` *(fast)*, `gemini-flash-lite` |
+| **Models** | `gemini-neon` *(flagship Pro; `gemini-argon` aliases here)*, `gemini-carbon` *(Gemini 4 Carbon; Google AI Ultra accounts only)*, `gemini-hydrogen` *(fast)*, `gemini-flash-lite` ([reference mapping](docs/API_SUPPORT.md#reference-model-mapping-and-downstream-catalog-boundary)) |
 | **Endpoints** | `GET /v1/models` · `POST /v1/chat/completions` · `POST /v1/responses` · `POST /mcp` ([full contract](docs/API_SUPPORT.md)) |
 
 ```sh

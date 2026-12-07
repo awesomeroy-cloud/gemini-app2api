@@ -3,6 +3,7 @@ import { parse } from "../../native-wire/protobuf.mjs";
 import { NativeDirectProvider } from "../native-provider.mjs";
 import { MODEL_MODES, isNativeSearchModeAllowed } from "../openai-contract.mjs";
 import { decodeNativeSearchMetadata } from "./native-search-metadata.mjs";
+import { deleteNativeConversation, isValidConversationId } from "./native-conversation-cleanup.mjs";
 
 const MAX_FRAMES = 4096;
 const MAX_WIRE_BYTES = 8 * 1024 * 1024;
@@ -60,6 +61,8 @@ export async function runNativeSearchDiagnostic({
   query,
   model = "gemini-neon",
   thinkingLevel = 2,
+  toolMode = "google",
+  deleteConversation = deleteNativeConversation,
   signal,
   timeoutMs = 180000,
   allowNativeTools = false,
@@ -68,6 +71,8 @@ export async function runNativeSearchDiagnostic({
   if (
     typeof getAccessToken !== "function" ||
     typeof openTurn !== "function" ||
+    typeof deleteConversation !== "function" ||
+    (toolMode !== "google" && toolMode !== "youtube_tool") ||
     typeof query !== "string" ||
     !query.trim() ||
     !validUtf8Query(query) ||
@@ -81,8 +86,10 @@ export async function runNativeSearchDiagnostic({
     return fail("INVALID_DIAGNOSTIC_INPUT");
   if (signal?.aborted) return fail("NATIVE_TURN_ABORTED");
 
+  const isYoutubeMode = toolMode === "youtube_tool";
+  const expectedToolId = isYoutubeMode ? "youtube_tool" : "google";
   const metadataFrames = [];
-  const googleEvents = [];
+  const matchedToolEvents = [];
   let toolStatusCount = 0,
     otherToolStatusCount = 0;
   let frameCount = 0;
@@ -91,11 +98,16 @@ export async function runNativeSearchDiagnostic({
   let citationCount = 0;
   let sourceCount = 0;
   let wrapperFailure = null;
+  let capturedToken = null;
+  let observedConversationId = null;
+  let conversationIdAmbiguous = false;
   const authManager = { getValidAccessToken: () => getAccessToken() };
   const diagnosticTransport = (token, options) => {
+    capturedToken = token;
     const turn = openTurn(token, {
       ...options,
       messages: [{ role: "user", content: query }],
+      temporaryChat: !isYoutubeMode,
       allowNativeTools,
     });
     const events = (async function* () {
@@ -119,6 +131,35 @@ export async function runNativeSearchDiagnostic({
               const client = one(parse(wrapper.payload), 1);
               if (client) {
                 const fields = parse(client.payload);
+                if (isYoutubeMode) {
+                  try {
+                    const idsField = one(fields, 2);
+                    if (idsField) {
+                      if (idsField.payload.length > 1024) {
+                        throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
+                      }
+                      const convField = one(parse(idsField.payload), 1);
+                      if (convField && convField.payload.length > 0) {
+                        if (convField.payload.length > 256) {
+                          throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
+                        }
+                        const decodedId = strictUtf8.decode(convField.payload);
+                        const exactRoundTrip = Buffer.from(decodedId, "utf8").equals(convField.payload);
+                        if (!exactRoundTrip || !isValidConversationId(decodedId)) {
+                          throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
+                        }
+                        if (observedConversationId === null) {
+                          observedConversationId = decodedId;
+                        } else if (observedConversationId !== decodedId) {
+                          throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
+                        }
+                      }
+                    }
+                  } catch {
+                    conversationIdAmbiguous = true;
+                    throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
+                  }
+                }
                 one(fields, 6);
                 for (const status of fields.filter(
                   (f) => f.number === 6 || f.number === 8,
@@ -128,7 +169,10 @@ export async function runNativeSearchDiagnostic({
                       code: "NATIVE_TOOL_STATUS_LIMIT",
                     });
                   const processing = one(parse(status.payload), 2);
-                  if (!processing) continue;
+                  if (!processing) {
+                    if (status.number === 8) otherToolStatusCount++;
+                    continue;
+                  }
                   const toolFields = parse(processing.payload),
                     idField = one(toolFields, 1),
                     stateField = one(toolFields, 3, 0);
@@ -153,8 +197,8 @@ export async function runNativeSearchDiagnostic({
                       });
                     stateEnum = Number(value);
                   }
-                  if (toolId === "google")
-                    googleEvents.push({
+                  if (toolId === expectedToolId)
+                    matchedToolEvents.push({
                       frameIndex: frameCount,
                       channel:
                         status.number === 8
@@ -162,7 +206,7 @@ export async function runNativeSearchDiagnostic({
                           : "statusUpdate",
                       stateEnum,
                     });
-                  else if (toolId !== null) otherToolStatusCount++;
+                  else otherToolStatusCount++;
                 }
                 const model = one(fields, 1);
                 if (model) {
@@ -178,28 +222,30 @@ export async function runNativeSearchDiagnostic({
                       lastTextFrameIndex = frameCount;
                     }
                   }
-                  const metadata = decodeNativeSearchMetadata(model.payload);
-                  const excludedUrls = Array.isArray(metadata.excludedUrls) ? metadata.excludedUrls : [];
-                  if (metadata.citations.length || metadata.webSources.length || excludedUrls.length) {
-                    if (metadataFrames.length >= MAX_METADATA_FRAMES)
-                      throw Object.assign(new Error(), {
-                        code: "NATIVE_METADATA_LIMIT",
+                  if (!isYoutubeMode) {
+                    const metadata = decodeNativeSearchMetadata(model.payload);
+                    const excludedUrls = Array.isArray(metadata.excludedUrls) ? metadata.excludedUrls : [];
+                    if (metadata.citations.length || metadata.webSources.length || excludedUrls.length) {
+                      if (metadataFrames.length >= MAX_METADATA_FRAMES)
+                        throw Object.assign(new Error(), {
+                          code: "NATIVE_METADATA_LIMIT",
+                        });
+                      citationCount += metadata.citations.length;
+                      sourceCount += metadata.webSources.length + excludedUrls.length;
+                      if (
+                        citationCount > MAX_METADATA_ITEMS ||
+                        sourceCount > MAX_METADATA_ITEMS
+                      )
+                        throw Object.assign(new Error(), {
+                          code: "NATIVE_METADATA_LIMIT",
+                        });
+                      metadataFrames.push({
+                        frameIndex: frameCount,
+                        citations: metadata.citations,
+                        webSources: metadata.webSources,
+                        excludedUrls,
                       });
-                    citationCount += metadata.citations.length;
-                    sourceCount += metadata.webSources.length + excludedUrls.length;
-                    if (
-                      citationCount > MAX_METADATA_ITEMS ||
-                      sourceCount > MAX_METADATA_ITEMS
-                    )
-                      throw Object.assign(new Error(), {
-                        code: "NATIVE_METADATA_LIMIT",
-                      });
-                    metadataFrames.push({
-                      frameIndex: frameCount,
-                      citations: metadata.citations,
-                      webSources: metadata.webSources,
-                      excludedUrls,
-                    });
+                    }
                   }
                 }
               }
@@ -223,6 +269,7 @@ export async function runNativeSearchDiagnostic({
     timeoutMs,
     allowTextSnapshotReplacement: true,
   });
+  let report;
   try {
     const result = await provider.runTurn(
       "diagnostic",
@@ -235,72 +282,119 @@ export async function runNativeSearchDiagnostic({
       { signal, ...(timing ? { timing } : {}) },
     );
     const expectedMode = Object.hasOwn(MODEL_MODES, model) ? MODEL_MODES[model] : null;
-    // Upstream may promote Hydrogen native_search thinking_level 0 to 1.
+    // Upstream may promote Hydrogen native tool thinking_level 0 to 1.
     const thinkingOk =
       allowNativeTools && model === "gemini-hydrogen" && thinkingLevel === 0
         ? (result.thinkingLevel === 0 || result.thinkingLevel === 1)
         : result.thinkingLevel === thinkingLevel;
-    if (result.resolvedModeCategory !== expectedMode || !thinkingOk)
-      return fail("NATIVE_THINKING_MISMATCH");
-    return {
-      ok: true,
-      answer: result.content,
-      query,
-      requestedModel: model,
-      revisionCount: result.revisionCount,
-      resolvedModeCategory: result.resolvedModeCategory,
-      ...(result.attribution !== undefined ? { [INTERNAL_ATTRIBUTION]: result.attribution } : {}),
-      requestedThinkingLevel: thinkingLevel,
-      thinkingLevel: result.thinkingLevel,
-      nativeToolsRequested: allowNativeTools,
-      searchExecuted: null,
-      googleToolReported: googleEvents.some(
+    if (result.resolvedModeCategory !== expectedMode || !thinkingOk) {
+      report = fail("NATIVE_THINKING_MISMATCH");
+    } else {
+      const finalCount = matchedToolEvents.filter(
         (event) => event.channel === "finalToolInvocations",
-      ),
-      googleToolStatusCount: googleEvents.length,
-      googleFinalInvocationCount: googleEvents.filter(
-        (event) => event.channel === "finalToolInvocations",
-      ).length,
-      googleToolEvents: googleEvents,
-      otherToolStatusCount,
-      toolEvidenceKind:
-        "validated-upstream-tool-report; state-enum-semantics-unmapped",
-      lastTextFrameIndex,
-      framesWithMetadata: metadataFrames.map(({ frameIndex }) => frameIndex),
-      citations: metadataFrames.flatMap(({ frameIndex, citations }) =>
-        citations.map((item) => ({ ...item, frameIndex })),
-      ),
-      webSources: metadataFrames.flatMap(({ frameIndex, webSources }) =>
-        webSources.map((item) => ({ ...item, frameIndex })),
-      ),
-      excludedUrls: metadataFrames.flatMap(({ excludedUrls = [] }) => excludedUrls),
-      citationCount: metadataFrames.reduce(
-        (n, item) => n + item.citations.length,
-        0,
-      ),
-      webSourceCount: metadataFrames.reduce(
-        (n, item) => n + item.webSources.length,
-        0,
-      ),
-      quotaObservation: result.quotaObservation,
-    };
+      ).length;
+      const reported = finalCount > 0;
+      report = {
+        ok: true,
+        answer: result.content,
+        query,
+        requestedModel: model,
+        revisionCount: result.revisionCount,
+        resolvedModeCategory: result.resolvedModeCategory,
+        ...(result.attribution !== undefined ? { [INTERNAL_ATTRIBUTION]: result.attribution } : {}),
+        requestedThinkingLevel: thinkingLevel,
+        thinkingLevel: result.thinkingLevel,
+        nativeToolsRequested: allowNativeTools,
+        toolMode,
+        searchExecuted: null,
+        googleToolReported: !isYoutubeMode && reported,
+        googleToolStatusCount: !isYoutubeMode ? matchedToolEvents.length : 0,
+        googleFinalInvocationCount: !isYoutubeMode ? finalCount : 0,
+        googleToolEvents: !isYoutubeMode ? matchedToolEvents : [],
+        ...(isYoutubeMode
+          ? {
+              youtubeToolReported: reported,
+              youtubeToolStatusCount: matchedToolEvents.length,
+              youtubeFinalInvocationCount: finalCount,
+            }
+          : {}),
+        otherToolStatusCount,
+        toolEvidenceKind:
+          "validated-upstream-tool-report; state-enum-semantics-unmapped",
+        lastTextFrameIndex,
+        framesWithMetadata: metadataFrames.map(({ frameIndex }) => frameIndex),
+        citations: metadataFrames.flatMap(({ frameIndex, citations }) =>
+          citations.map((item) => ({ ...item, frameIndex })),
+        ),
+        webSources: metadataFrames.flatMap(({ frameIndex, webSources }) =>
+          webSources.map((item) => ({ ...item, frameIndex })),
+        ),
+        excludedUrls: metadataFrames.flatMap(({ excludedUrls = [] }) => excludedUrls),
+        citationCount: metadataFrames.reduce(
+          (n, item) => n + item.citations.length,
+          0,
+        ),
+        webSourceCount: metadataFrames.reduce(
+          (n, item) => n + item.webSources.length,
+          0,
+        ),
+        quotaObservation: result.quotaObservation,
+      };
+    }
   } catch (error) {
-    const code =
-      wrapperFailure ??
-      (typeof error?.code === "string" && /^[A-Z0-9_]{1,80}$/.test(error.code)
-        ? error.code
-        : "NATIVE_TURN_FAILED");
+    const foreignToolSticky = otherToolStatusCount > 0;
+    const code = foreignToolSticky
+      ? "UNSUPPORTED_NATIVE_TOOL_REPORT"
+      : (wrapperFailure ??
+        (typeof error?.code === "string" && /^[A-Z0-9_]{1,80}$/.test(error.code)
+          ? error.code
+          : "NATIVE_TURN_FAILED"));
     const errorStatus =
+      !foreignToolSticky &&
       !wrapperFailure &&
       Number.isInteger(error?.status) &&
       error.status >= 400 &&
       error.status <= 599
         ? error.status
         : null;
-    const evidence = error?.nativeEvidence;
-    return fail(code, {
+    const evidence = foreignToolSticky ? null : error?.nativeEvidence;
+    report = fail(code, {
       ...(errorStatus !== null ? { errorStatus } : {}),
       ...(evidence ? { nativeEvidence: evidence } : {}),
     });
+  } finally {
+    if (isYoutubeMode) {
+      let conversationCleanedUp = null;
+      if (capturedToken && observedConversationId && !conversationIdAmbiguous) {
+        let cleanupTimer = null;
+        try {
+          const cleanup = await Promise.race([
+            Promise.resolve()
+              .then(() =>
+                deleteConversation(capturedToken, observedConversationId, {
+                  timeoutMs: 5000,
+                }),
+              )
+              .catch(() => ({ ok: false, code: "CLEANUP_FAILED" })),
+            new Promise((resolve) => {
+              cleanupTimer = setTimeout(
+                () => resolve({ ok: false, code: "CLEANUP_TIMEOUT" }),
+                5000,
+              );
+              cleanupTimer.unref?.();
+            }),
+          ]);
+          conversationCleanedUp = cleanup?.ok === true;
+        } catch {
+          conversationCleanedUp = false;
+        } finally {
+          if (cleanupTimer !== null) clearTimeout(cleanupTimer);
+        }
+      }
+      if (report && typeof report === "object") {
+        report.conversationCleanedUp = conversationCleanedUp;
+      }
+    }
   }
+  return report;
 }

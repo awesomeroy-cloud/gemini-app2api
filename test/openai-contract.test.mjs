@@ -654,3 +654,148 @@ test('Responses replay accepts unified SDK metadata, assistant message.phase, st
     invalid(() => normalizeResponsesRequest({ input: [user, unsupportedItem] }), 'UNSUPPORTED_INPUT_TYPE', 'input.type');
   }
 });
+
+test('Chat Completions validates and strips replayed assistant tool_calls[].extra_content.google.thought_signature (Issue #16)', () => {
+  const readTool = [{ type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }];
+  const makeReq = (extraContent) => ({
+    model: 'gemini-neon',
+    tools: readTool,
+    messages: [
+      { role: 'user', content: 'Inspect README.md' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: 'call_1',
+            type: 'function',
+            function: { name: 'Read', arguments: '{"path":"README.md"}' },
+            ...(extraContent !== undefined ? { extra_content: extraContent } : {}),
+          },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'call_1', content: 'README contents' },
+      { role: 'user', content: 'Summarize' },
+    ],
+  });
+
+  const bare = normalizeChatRequest(makeReq(undefined));
+  for (const validExtra of [
+    null,
+    {},
+    { google: null },
+    { google: {} },
+    { google: { thought_signature: null } },
+    { google: { thought_signature: 'skip_thought_signature_validator' } },
+    { google: { thought_signature: 'CgQIBhAB' + 'A'.repeat(2048) } },
+  ]) {
+    const norm = normalizeChatRequest(makeReq(validExtra));
+    assert.equal(Object.hasOwn(norm.messages[1].tool_calls[0], 'extra_content'), false);
+    assert.equal(norm[CANONICAL_PROMPT_CHARS], bare[CANONICAL_PROMPT_CHARS]);
+    assert.deepEqual(
+      estimateUsage({ promptChars: norm[CANONICAL_PROMPT_CHARS] }),
+      estimateUsage({ promptChars: bare[CANONICAL_PROMPT_CHARS] }),
+    );
+    const rendered = buildCanonicalPrompt(norm).messages[0].content;
+    assert.equal(rendered.includes('skip_thought_signature_validator'), false);
+    assert.equal(rendered.includes('CgQIBhAB'), false);
+  }
+
+  // Stripped thought_signature uses dedicated 16 MiB strippedSlots budget separate from 4 MiB plaintext budget
+  const makeMultiTurnSigReq = (turns, sigBytes) => ({
+    model: 'gemini-neon',
+    tools: readTool,
+    messages: [
+      { role: 'user', content: 'Start' },
+      ...Array.from({ length: turns }, (_, i) => [
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{
+            id: `call_sig_${i}`,
+            type: 'function',
+            function: { name: 'Read', arguments: '{"path":"README.md"}' },
+            extra_content: { google: { thought_signature: 'S'.repeat(sigBytes) } },
+          }],
+        },
+        { role: 'tool', tool_call_id: `call_sig_${i}`, content: 'ok' },
+      ]).flat(),
+      { role: 'user', content: 'Done' },
+    ],
+  });
+  const fiveMiB = normalizeChatRequest(makeMultiTurnSigReq(5, 1024 * 1024));
+  assert.ok(fiveMiB[CANONICAL_PROMPT_CHARS] < 4000);
+  invalid(() => normalizeChatRequest(makeMultiTurnSigReq(17, 1024 * 1024)), 'REQUEST_TOO_LARGE');
+  invalid(() => normalizeChatRequest(makeMultiTurnSigReq(1, 4 * 1024 * 1024 + 1)), 'REQUEST_TOO_LARGE', 'messages.tool_calls.extra_content.google.thought_signature');
+
+  // Fail-closed rejections
+  for (const [badExtra, expectedCode, expectedParam] of [
+    ['not-an-object', 'UNSUPPORTED_PARAMETER', 'messages.tool_calls.extra_content'],
+    [['arr'], 'UNSUPPORTED_PARAMETER', 'messages.tool_calls.extra_content'],
+    [123, 'UNSUPPORTED_PARAMETER', 'messages.tool_calls.extra_content'],
+    [{ openai: { x: 1 } }, 'UNSUPPORTED_PARAMETER', 'messages.tool_calls.extra_content.openai'],
+    [{ google: 'bad' }, 'UNSUPPORTED_PARAMETER', 'messages.tool_calls.extra_content.google'],
+    [{ google: { other: 'x' } }, 'UNSUPPORTED_PARAMETER', 'messages.tool_calls.extra_content.google.other'],
+    [{ google: { thought_signature: 123 } }, 'UNSUPPORTED_PARAMETER', 'messages.tool_calls.extra_content.google.thought_signature'],
+    [{ google: { thought_signature: '\ud800' } }, 'INVALID_TEXT', 'messages.tool_calls.extra_content.google.thought_signature'],
+  ]) {
+    invalid(() => normalizeChatRequest(makeReq(badExtra)), expectedCode, expectedParam);
+  }
+
+  // native_search and native_youtube continue rejecting tool_calls history even with extra_content
+  invalid(
+    () => normalizeChatRequest({
+      model: 'gemini-hydrogen',
+      thinking_level: 1,
+      native_search: true,
+      messages: makeReq({ google: { thought_signature: 'skip_thought_signature_validator' } }).messages,
+    }),
+    'NATIVE_SEARCH_TOOL_HISTORY_UNSUPPORTED',
+  );
+  invalid(
+    () => normalizeChatRequest({
+      model: 'gemini-hydrogen',
+      thinking_level: 1,
+      native_youtube: true,
+      messages: makeReq({ google: { thought_signature: 'skip_thought_signature_validator' } }).messages,
+    }),
+    'NATIVE_YOUTUBE_TOOL_HISTORY_UNSUPPORTED',
+  );
+});
+
+test('normalizeResponsesRequest includePrompts=false matches full body parity and normalizeChatRequest isolates cloned tools', () => {
+  const callerTools = [{
+    type: 'function',
+    function: {
+      name: 'lookup',
+      description: 'Find record',
+      parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'], additionalProperties: false },
+    },
+  }];
+  const responsesPayload = {
+    model: 'gemini-neon',
+    instructions: 'Be concise.',
+    input: [
+      { role: 'user', content: [{ type: 'input_text', text: 'First turn' }] },
+      { role: 'assistant', content: [{ type: 'output_text', text: 'Acknowledged.' }] },
+      { role: 'user', content: 'Second turn' },
+    ],
+    tools: [{ type: 'function', name: 'lookup', description: 'Find record', parameters: callerTools[0].function.parameters }],
+  };
+  const full = normalizeResponsesRequest(responsesPayload);
+  const bodyOnly = normalizeResponsesRequest(responsesPayload, { includePrompts: false });
+  assert.equal(full.systemPrompt, 'Be concise.');
+  assert.equal(full.userPrompt, 'First turn\nSecond turn');
+  assert.equal(Object.hasOwn(bodyOnly, 'systemPrompt'), false);
+  assert.equal(Object.hasOwn(bodyOnly, 'userPrompt'), false);
+  assert.deepEqual(bodyOnly.body, full.body);
+  assert.equal(bodyOnly.body[CANONICAL_PROMPT_CHARS], full.body[CANONICAL_PROMPT_CHARS]);
+  assert.equal(bodyOnly.body[CANONICAL_IMAGE_COUNT], full.body[CANONICAL_IMAGE_COUNT]);
+
+  // Defensive clone isolation on normalizeChatRequest tools
+  const chatBody = normalizeChatRequest({ model: 'gemini-neon', messages: [user], tools: callerTools });
+  callerTools[0].function.parameters.properties.q.type = 'number';
+  assert.equal(chatBody.tools[0].function.parameters.properties.q.type, 'string');
+  const noToolsBody = normalizeChatRequest({ model: 'gemini-neon', messages: [user] });
+  assert.deepEqual(noToolsBody.tools, []);
+});

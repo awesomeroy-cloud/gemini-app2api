@@ -455,3 +455,57 @@ test('failover and context-overflow classifiers map native Gemini errors accurat
   assert.equal(matchesOpenClawContextOverflow({ status: 413, errorMessage: '413 request_too_large' }), true);
   assert.equal(matchesOpenClawContextOverflow({ status: 500, errorMessage: 'unrelated' }), false);
 });
+
+test('createStreamFn recovers from verified EMPTY_NATIVE_RESPONSE and re-resolves requestAuth v1 on retry (#20)', async () => {
+  let resolveCount = 0;
+  const seenTokens = [];
+  let attempts = 0;
+  const provider = buildGeminiAppOpenClawProvider({
+    openTurn: (token) => {
+      seenTokens.push(token);
+      attempts++;
+      const n = attempts;
+      return {
+        cancel() {},
+        events: (async function* () {
+          if (n === 1) {
+            yield { type: 'frame', bytes: makeNeonFrame('', { complete: true }) };
+            yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+            return;
+          }
+          yield { type: 'frame', bytes: makeNeonFrame('OpenClaw recovered cleanly.', { complete: true }) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+      };
+    },
+  });
+
+  const streamFn = provider.createStreamFn({
+    provider: 'gemini-app',
+    modelId: 'gemini-neon',
+    requestAuth: {
+      version: 1,
+      resolve: async () => {
+        resolveCount++;
+        return {
+          apiKey: `fresh_token_${resolveCount}`,
+          assertCurrent: () => {},
+        };
+      },
+    },
+  });
+
+  const stream = streamFn(
+    { id: 'gemini-neon', provider: 'gemini-app', api: 'openai-completions' },
+    { messages: [{ role: 'user', content: 'Hello' }] },
+    { reasoning: 'medium' },
+  );
+  const events = [];
+  for await (const ev of stream) events.push(ev);
+  const finalMsg = await stream.result();
+  assert.equal(attempts, 2);
+  assert.equal(resolveCount, 2);
+  assert.deepEqual(seenTokens, ['fresh_token_1', 'fresh_token_2']);
+  assert.equal(finalMsg.stopReason, 'stop');
+  assert.equal(finalMsg.content.filter((b) => b.type === 'text').map((b) => b.text).join(''), 'OpenClaw recovered cleanly.');
+});

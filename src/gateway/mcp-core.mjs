@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { MODEL_SPECS, canonicalModel } from '../openai-contract.mjs';
+import { MODEL_SPECS, canonicalModel, isNativeSearchModeAllowed, extractPublicYouTubeVideoId } from '../openai-contract.mjs';
 import { decodeImageDataUrl } from '../image-input.mjs';
 
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = Object.freeze([
@@ -20,7 +20,7 @@ export const MCP_THINKING_LEVEL_MAP = Object.freeze({
   xhigh: 2,
 });
 
-export function buildMcpToolDefinitions({ allowLocalImagePaths = false, models = Object.keys(MODEL_SPECS) } = {}) {
+export function buildMcpToolDefinitions({ allowLocalImagePaths = false, models = Object.keys(MODEL_SPECS), includeYoutube = false } = {}) {
   const imageItemProperties = {
     url: {
       type: 'string',
@@ -103,6 +103,46 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, models =
         },
       },
     },
+    ...(includeYoutube
+      ? [
+          {
+            name: 'gemini_youtube',
+            description:
+              'Watch and analyze a public YouTube video (visuals, audio, transcript, and timestamps) via Gemini native youtube_tool with automatic conversation cleanup.',
+            inputSchema: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['url'],
+              properties: {
+                url: {
+                  type: 'string',
+                  description: 'Public YouTube video URL (youtube.com/watch?v=..., youtu.be/..., youtube.com/shorts/..., or youtube.com/live/...).',
+                },
+                prompt: {
+                  type: 'string',
+                  description: 'Question or analysis request for the video (default: summarize key takeaways with timestamps).',
+                },
+                system: {
+                  type: 'string',
+                  description: 'Optional formatting or conciseness instructions.',
+                },
+                model: {
+                  type: 'string',
+                  enum: ['gemini-hydrogen', 'gemini-neon'],
+                  description: 'Model ID: gemini-hydrogen (default, fast) or gemini-neon (thinking level 2).',
+                },
+                thinking_level: {
+                  oneOf: [
+                    { type: 'integer', minimum: 0, maximum: 2 },
+                    { type: 'string', enum: ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'] },
+                  ],
+                  description: 'Thinking depth: 0..2 on gemini-hydrogen (default: 1), or 2 on gemini-neon.',
+                },
+              },
+            },
+          },
+        ]
+      : []),
     {
       name: 'gemini_quota',
       description:
@@ -200,6 +240,55 @@ export function normalizeGeminiSearchArgs(args) {
     model: 'gemini-neon',
     thinking_level: 2,
     native_search: true,
+    messages,
+  };
+}
+
+export function normalizeGeminiYoutubeArgs(args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
+  }
+  const videoId = extractPublicYouTubeVideoId(args.url);
+  if (!videoId) {
+    throw Object.assign(
+      new Error('Invalid `url` (INVALID_YOUTUBE_URL): expected a public YouTube video URL (youtube.com/watch?v=..., youtu.be/..., youtube.com/shorts/..., or youtube.com/live/...).'),
+      { code: 'INVALID_YOUTUBE_URL', status: 400 },
+    );
+  }
+  const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const rawPrompt = args.prompt === undefined ? '' : typeof args.prompt === 'string' ? args.prompt.trim() : null;
+  if (rawPrompt === null) {
+    throw Object.assign(new Error('`prompt` must be a string'), { code: 'INVALID_ARGUMENTS' });
+  }
+  const system = args.system === undefined ? '' : typeof args.system === 'string' ? args.system : null;
+  if (system === null) {
+    throw Object.assign(new Error('`system` must be a string'), { code: 'INVALID_ARGUMENTS' });
+  }
+  const rawModel = args.model === undefined ? 'gemini-hydrogen' : args.model;
+  if (typeof rawModel !== 'string') {
+    throw Object.assign(new Error('`model` must be a string'), { code: 'UNSUPPORTED_MODEL' });
+  }
+  const model = canonicalModel(rawModel.trim());
+  const defaultThinking = model === 'gemini-hydrogen' ? 1 : 2;
+  const thinkingLevel = args.thinking_level === undefined || args.thinking_level === null
+    ? defaultThinking
+    : normalizeMcpThinkingLevel(args.thinking_level);
+  if (!isNativeSearchModeAllowed(model, thinkingLevel)) {
+    throw Object.assign(
+      new Error(`Unsupported model/thinking_level for gemini_youtube (${model}, level ${thinkingLevel}). Supported: gemini-hydrogen (0..2) or gemini-neon (2).`),
+      { code: 'UNSUPPORTED_NATIVE_YOUTUBE_MODE' },
+    );
+  }
+  const userText = rawPrompt
+    ? `Analyze this YouTube video (${canonicalUrl}): ${rawPrompt}`
+    : `Watch and summarize this YouTube video (${canonicalUrl}) with key takeaways and timestamps.`;
+  const messages = [];
+  if (system.trim()) messages.push({ role: 'system', content: system });
+  messages.push({ role: 'user', content: userText });
+  return {
+    model,
+    thinking_level: thinkingLevel,
+    native_youtube: true,
     messages,
   };
 }

@@ -88,6 +88,7 @@ const fixed = [
   "scripts/check-release.mjs",
   "scripts/export-release.mjs",
   "scripts/js-module-scanner.mjs",
+  "scripts/lib/package-builder.mjs",
   "scripts/build-pi-package.mjs",
   "scripts/check-pi-package.mjs",
   "scripts/build-openclaw-package.mjs",

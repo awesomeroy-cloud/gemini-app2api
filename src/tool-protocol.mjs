@@ -175,6 +175,10 @@ export function isCompiledToolPolicy(value) {
   return Boolean(value && typeof value === 'object' && compiledPolicyMeta.has(value));
 }
 
+export function getCompiledSerializedTools(policy) {
+  return compiledPolicyMeta.get(policy)?.serializedTools ?? null;
+}
+
 export function validateToolCall(name, args, policy, { status = 502, historical = false } = {}) {
   if (historical) {
     // Replayed calls are caller-supplied history, not fresh execution requests.
@@ -217,6 +221,18 @@ export function buildToolInstruction(tools = [], choice = 'auto', { policy: prec
   ].join('\n');
 }
 
+/** Single source of truth for serializing caller tool results with `tool_call_id`
+ * first so `classifyCallerResultWire` detects echoed/hallucinated blocks identically
+ * across both Full Replay and delta continuation turns. */
+export function formatCallerToolResult({ toolCallId, content, callIndex = undefined, name = undefined }) {
+  return '[Caller tool result]\n' + JSON.stringify({
+    tool_call_id: toolCallId,
+    ...(Number.isInteger(callIndex) ? { call_index: callIndex } : {}),
+    ...(typeof name === 'string' && name.length > 0 ? { name } : {}),
+    content,
+  });
+}
+
 /** Full replay only. Never truncate history (especially call/result links). */
 export function flattenMessages(messages = [], { maxChars = 3_500_000 } = {}) {
   if (!Array.isArray(messages) || !messages.length) fail('MESSAGES_REQUIRED');
@@ -232,7 +248,7 @@ export function flattenMessages(messages = [], { maxChars = 3_500_000 } = {}) {
     } else if (message.role === 'tool') {
       // JSON quoting prevents caller text from escaping delimiters; the caller is
       // still the source, not an assertion that the provider executed anything.
-      transcript.push('[Caller tool result]\n' + JSON.stringify({ tool_call_id: message.tool_call_id, content }));
+      transcript.push(formatCallerToolResult({ toolCallId: message.tool_call_id, content }));
     } else fail('UNSUPPORTED_ROLE');
   }
   if (!transcript.length) fail('NON_SYSTEM_MESSAGE_REQUIRED');

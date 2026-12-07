@@ -7,14 +7,9 @@ import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../..
 import { decodeSubscription as defaultDecodeSubscription, isCarbonExcludedTier } from '../../src/gateway/subscription.mjs';
 import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src/gateway/oauth-identity.mjs';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.mjs';
-import { createGeminiOAuthAuth, resolveOAuthConfig } from '../pi/auth.js';
+import { createGeminiOAuthAuth, resolveOAuthConfig, computeExpiresAtMs } from '../pi/auth.js';
 import { SUBSCRIPTION_LABELS } from '../pi/provider.js';
 import { PROVIDER_ID, buildOpenClawProviderConfig } from './models.js';
-
-function computeExpiresAtMs(expiresInSeconds) {
-  const ttlSeconds = Number.isFinite(expiresInSeconds) && expiresInSeconds > 0 ? expiresInSeconds : 3600;
-  return Date.now() + Math.max(60, ttlSeconds - 300) * 1000;
-}
 
 export function buildProfileId(email) {
   if (typeof email === 'string' && email.trim() && !/\s/.test(email.trim())) {

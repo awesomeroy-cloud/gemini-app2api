@@ -76,6 +76,13 @@ export async function fixture({
   routingAccountIds = null,
   keepaliveHeadersDelayMs = 45000,
   maxInFlightBodyBytes = null,
+  queueWaitMs = 0,
+  queueMaxPending = undefined,
+  maxQueuedRawBytes = undefined,
+  maxTotalSockets = undefined,
+  downgradeBackoffRetries = 0,
+  downgradeBackoffScheduleMs = undefined,
+  downgradeBackoffJitter = undefined,
 } = {}) {
   const directory = fs.mkdtempSync(
     path.join(
@@ -128,6 +135,13 @@ export async function fixture({
     routingAccountIds,
     keepaliveHeadersDelayMs,
     maxInFlightBodyBytes,
+    queueWaitMs,
+    ...(queueMaxPending !== undefined ? { queueMaxPending } : {}),
+    ...(maxQueuedRawBytes !== undefined ? { maxQueuedRawBytes } : {}),
+    ...(maxTotalSockets !== undefined ? { maxTotalSockets } : {}),
+    downgradeBackoffRetries,
+    ...(downgradeBackoffScheduleMs !== undefined ? { downgradeBackoffScheduleMs } : {}),
+    ...(downgradeBackoffJitter !== undefined ? { downgradeBackoffJitter } : {}),
     downloadImages,
     // Explicitly synthetic uploads; fixture requests never contact Google.
     uploadImages: async (_token, images) => images.map((image, index) => ({ mimeType: image.mimeType, blobId: `synthetic_blob_${index}` })),

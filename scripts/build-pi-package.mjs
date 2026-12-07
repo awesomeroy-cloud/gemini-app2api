@@ -1,15 +1,20 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   root,
   checkFiles,
   assertContainedRegularFile,
-  resolveCanonicalTarget,
 } from './release-files.mjs';
 import { scanEcmaModule } from './js-module-scanner.mjs';
+import {
+  assertSafePackageOutDir,
+  assertCleanablePackageOutDir,
+  cleanStagedBuildOutputs,
+  stagePackageFiles,
+  packStagedPackage,
+  parsePackageBuilderArgs,
+} from './lib/package-builder.mjs';
 
 export const PI_ENTRY_FILE = 'extensions/pi/index.js';
 export const BUILD_OWNERSHIP_MARKER = '.pi-package-build-marker';
@@ -41,6 +46,7 @@ export const ALLOWED_PI_RUNTIME_FILES = Object.freeze([
   'src/gateway/native-response-limits.mjs',
   'src/gateway/native-search-citations.mjs',
   'src/gateway/native-search-diagnostic.mjs',
+  'src/gateway/native-conversation-cleanup.mjs',
   'src/gateway/native-search-metadata.mjs',
   'src/gateway/native-transport.mjs',
   'src/gateway/outbound-proxy.mjs',
@@ -61,18 +67,7 @@ export const PI_DOC_FILES = Object.freeze([
   { source: 'DISCLAIMER.md', target: 'DISCLAIMER.md' },
 ]);
 
-const PROTECTED_SUBDIRS = [
-  'src',
-  'extensions',
-  'native-wire',
-  'scripts',
-  'test',
-  'docs',
-  'examples',
-  'bin',
-  '.github',
-  '.git',
-];
+const MANAGED_BUILD_DIR = '.pi-package-build';
 
 export function extractModuleSpecifiers(sourceText, label = '<module>') {
   const { staticSpecifiers, dynamicSpecifiers } = scanEcmaModule(sourceText, label);
@@ -80,65 +75,20 @@ export function extractModuleSpecifiers(sourceText, label = '<module>') {
 }
 
 export function assertSafeOutDir(outDir, baseRoot = root) {
-  const resolvedBase = path.resolve(baseRoot);
-  const resolvedTmp = path.resolve(os.tmpdir());
-  const realBase = fs.existsSync(resolvedBase) ? fs.realpathSync(resolvedBase) : resolvedBase;
-  const realTmp = fs.existsSync(resolvedTmp) ? fs.realpathSync(resolvedTmp) : resolvedTmp;
-  const { resolved: resolvedOut, canonical: canonicalOut } = resolveCanonicalTarget(outDir);
-
-  for (const [candidate, base, tmp] of [
-    [resolvedOut, resolvedBase, resolvedTmp],
-    [canonicalOut, realBase, realTmp],
-  ]) {
-    if (
-      candidate === base ||
-      candidate === tmp ||
-      candidate === path.parse(candidate).root ||
-      base.startsWith(candidate + path.sep)
-    ) {
-      throw new Error(`Unsafe Pi package output directory: ${resolvedOut}`);
-    }
-    for (const sub of PROTECTED_SUBDIRS) {
-      const protectedPath = path.join(base, sub);
-      if (candidate === protectedPath || candidate.startsWith(protectedPath + path.sep)) {
-        throw new Error(`Refusing to target protected repository path: ${resolvedOut}`);
-      }
-    }
-  }
-  return resolvedOut;
-}
-
-function isInsideManagedBuildRoot(dirPath, baseRoot = root) {
-  const resolvedBase = path.resolve(baseRoot);
-  const realBase = fs.existsSync(resolvedBase) ? fs.realpathSync(resolvedBase) : resolvedBase;
-  const managedBuildRoot = path.join(realBase, '.pi-package-build');
-  const { canonical } = resolveCanonicalTarget(dirPath);
-  return canonical.startsWith(managedBuildRoot + path.sep);
-}
-
-function hasBuildOwnershipMarker(dirPath) {
-  const markerStat = fs.lstatSync(path.join(dirPath, BUILD_OWNERSHIP_MARKER), {
-    throwIfNoEntry: false,
+  return assertSafePackageOutDir(outDir, baseRoot, {
+    unsafeMessage: (resolved) => `Unsafe Pi package output directory: ${resolved}`,
+    repoMessage: (resolved) => `Unsafe Pi package output directory: ${resolved}`,
+    protectedMessage: (resolved) => `Refusing to target protected repository path: ${resolved}`,
   });
-  return Boolean(markerStat && markerStat.isFile() && !markerStat.isSymbolicLink());
 }
 
 export function assertCleanableOutDir(resolvedOut, baseRoot = root) {
-  const stat = fs.lstatSync(resolvedOut, { throwIfNoEntry: false });
-  if (!stat) return;
-  if (!stat.isDirectory() || stat.isSymbolicLink()) {
-    throw new Error(`Refusing to --clean non-directory path: ${resolvedOut}`);
-  }
-  if (
-    isInsideManagedBuildRoot(resolvedOut, baseRoot) ||
-    hasBuildOwnershipMarker(resolvedOut) ||
-    fs.readdirSync(resolvedOut).length === 0
-  ) {
-    return;
-  }
-  throw new Error(
-    `Refusing to --clean unmanaged existing directory (missing ${BUILD_OWNERSHIP_MARKER}): ${resolvedOut}`,
-  );
+  return assertCleanablePackageOutDir(resolvedOut, baseRoot, {
+    marker: BUILD_OWNERSHIP_MARKER,
+    managedDirName: MANAGED_BUILD_DIR,
+    unmanagedMessage: (out, marker) =>
+      `Refusing to --clean unmanaged existing directory (missing ${marker}): ${out}`,
+  });
 }
 
 function formatImportChain(parentMap, leaf) {
@@ -308,73 +258,28 @@ export function buildPiPackage({
 
   // Validation passed — now safe to perform --clean cleanup.
   if (clean) {
-    if (existingOutStat) {
-      fs.rmSync(resolvedOut, { recursive: true, force: true });
-    }
-    let cleanPackDir = null;
-    if (packDir) {
-      cleanPackDir = resolvedPackDir;
-    } else {
-      try {
-        cleanPackDir = assertSafeOutDir(defaultPackDir, baseRoot);
-      } catch {
-        cleanPackDir = null;
-      }
-    }
-    if (cleanPackDir) {
-      const packStat = fs.lstatSync(cleanPackDir, { throwIfNoEntry: false });
-      if (packStat && packStat.isDirectory() && !packStat.isSymbolicLink()) {
-        const tarballPrefix = `${meta.name.replace(/^@/, '').replace(/\//g, '-')}-`;
-        const canCleanPackDir =
-          isInsideManagedBuildRoot(cleanPackDir, baseRoot) ||
-          fs.readdirSync(cleanPackDir).every(
-            (name) =>
-              name === path.basename(resolvedOut) ||
-              (name.startsWith(tarballPrefix) && name.endsWith('.tgz')),
-          );
-        if (canCleanPackDir) {
-          for (const entry of fs.readdirSync(cleanPackDir)) {
-            if (!entry.startsWith(tarballPrefix) || !entry.endsWith('.tgz')) continue;
-            const entryPath = path.join(cleanPackDir, entry);
-            const stat = fs.lstatSync(entryPath);
-            if (stat.isFile() && !stat.isSymbolicLink()) {
-              fs.rmSync(entryPath);
-            }
-          }
-        }
-      }
-    }
+    cleanStagedBuildOutputs({
+      resolvedOut,
+      existingOutStat,
+      packDir,
+      resolvedPackDir,
+      defaultPackDir,
+      assertSafeOutDir,
+      baseRoot,
+      managedDirName: MANAGED_BUILD_DIR,
+      packageName: meta.name,
+    });
   }
 
-  fs.mkdirSync(resolvedOut, { recursive: true, mode: 0o755 });
-  fs.writeFileSync(
-    path.join(resolvedOut, BUILD_OWNERSHIP_MARKER),
-    'managed-by-build-pi-package\n',
-    { mode: 0o644 },
-  );
-
-  let runtimeBytes = 0;
-  const copiedFiles = [];
-
-  for (const relPosix of runtimeFiles) {
-    const srcFile = path.join(baseRoot, ...relPosix.split('/'));
-    const dstFile = path.join(resolvedOut, ...relPosix.split('/'));
-    fs.mkdirSync(path.dirname(dstFile), { recursive: true, mode: 0o755 });
-    fs.copyFileSync(srcFile, dstFile, fs.constants.COPYFILE_EXCL);
-    fs.chmodSync(dstFile, 0o644);
-    runtimeBytes += fs.statSync(dstFile).size;
-    copiedFiles.push(relPosix);
-  }
-
-  for (const doc of PI_DOC_FILES) {
-    const srcFile = path.join(baseRoot, ...doc.source.split('/'));
-    const dstFile = path.join(resolvedOut, ...doc.target.split('/'));
-    fs.copyFileSync(srcFile, dstFile, fs.constants.COPYFILE_EXCL);
-    fs.chmodSync(dstFile, 0o644);
-    copiedFiles.push(doc.target);
-  }
-
-  const stagedFilesList = [...copiedFiles].sort();
+  const { runtimeBytes, publishedFiles: stagedFilesList } = stagePackageFiles({
+    baseRoot,
+    resolvedOut,
+    markerFile: BUILD_OWNERSHIP_MARKER,
+    markerContent: 'managed-by-build-pi-package\n',
+    runtimeFiles,
+    docFiles: PI_DOC_FILES,
+    exclusiveCopy: true,
+  });
 
   const manifest = {
     name: meta.name,
@@ -404,19 +309,15 @@ export function buildPiPackage({
 
   checkFiles(stagedFilesList, resolvedOut);
 
-  let tarball = null;
-  if (pack) {
-    fs.mkdirSync(resolvedPackDir, { recursive: true, mode: 0o755 });
-    const rawPack = execFileSync(
-      'npm',
-      ['pack', '--ignore-scripts', '--json', '--pack-destination', resolvedPackDir],
-      { cwd: resolvedOut, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
-    );
-    const parsedPack = JSON.parse(rawPack);
-    if (Array.isArray(parsedPack) && parsedPack[0]?.filename) {
-      tarball = path.join(resolvedPackDir, parsedPack[0].filename);
-    }
-  }
+  const tarball = pack
+    ? packStagedPackage({
+        resolvedOut,
+        resolvedPackDir,
+        extraArgs: ['--ignore-scripts'],
+        env: null,
+        maxBuffer: 4 * 1024 * 1024,
+      })
+    : null;
 
   return {
     built: true,
@@ -430,42 +331,12 @@ export function buildPiPackage({
   };
 }
 
-function parseCliArgs(argv) {
-  let outDir = path.join(root, '.pi-package-build', 'package');
-  let packDir = null;
-  let clean = false;
-  let pack = false;
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--clean') {
-      clean = true;
-    } else if (arg === '--pack') {
-      pack = true;
-    } else if (arg === '--out') {
-      const next = argv[++i];
-      if (!next) throw new Error('--out requires a directory path');
-      outDir = path.resolve(process.cwd(), next);
-    } else if (arg.startsWith('--out=')) {
-      const value = arg.slice('--out='.length);
-      if (!value) throw new Error('--out requires a directory path');
-      outDir = path.resolve(process.cwd(), value);
-    } else if (arg === '--pack-dir') {
-      const next = argv[++i];
-      if (!next) throw new Error('--pack-dir requires a directory path');
-      packDir = path.resolve(process.cwd(), next);
-    } else if (arg.startsWith('--pack-dir=')) {
-      const value = arg.slice('--pack-dir='.length);
-      if (!value) throw new Error('--pack-dir requires a directory path');
-      packDir = path.resolve(process.cwd(), value);
-    } else {
-      throw new Error(`Unknown argument: ${arg}`);
-    }
-  }
-  return { outDir, packDir, clean, pack };
-}
-
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const args = parseCliArgs(process.argv.slice(2));
+  const args = parsePackageBuilderArgs(process.argv.slice(2), {
+    outDir: path.join(root, '.pi-package-build', 'package'),
+    packDir: null,
+    resolveRelative: true,
+  });
   const result = buildPiPackage(args);
   console.log(JSON.stringify(result));
 }

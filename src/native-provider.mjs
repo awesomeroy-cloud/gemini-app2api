@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { parse } from '../native-wire/protobuf.mjs';
-import { decodeClientGenerateResponseFields } from '../native-wire/robin-current.mjs';
+import { decodeClientGenerateResponseFields, decodeContinuationResponse } from '../native-wire/robin-current.mjs';
 import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, createToolCallSplitter, validateToolCompletion } from './tool-protocol.mjs';
 import { MODEL_ALIASES, MODEL_MODES, MODEL_SPECS, NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse } from './openai-contract.mjs';
 import { RESPONSE_TOOL_IDENTITIES } from './responses-tool-namespaces.mjs';
@@ -23,7 +23,7 @@ import { softErrorReason } from './gateway/soft-error.mjs';
 import { observeNative } from './gateway/native-diagnostic.mjs';
 export { MODEL_ALIASES, MODEL_SPECS, NATIVE_MODELS, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, writeChatResponse, writeResponsesResponse };
 
-import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS } from './gateway/native-response-limits.mjs';
+import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS, MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from './gateway/native-response-limits.mjs';
 const fail = (code, status = 502) => { throw protocolError(code, status); };
 // Diagnosis only: identifies which guard produced a non-monotonic failure. Byte counts
 // and booleans travel with the error; no text and no identifiers.
@@ -101,6 +101,20 @@ function one(fields, number) {
   if (found.length > 1) fail('INVALID_NATIVE_RESPONSE');
   return found[0];
 }
+function extractContinuationHandle(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) return null;
+  let outer;
+  try { outer = parse(bytes); } catch { return null; }
+  const ext = outer.find(field => field.number === 1014 && field.wire === 2);
+  if (!ext) return null;
+  let decoded;
+  try { decoded = decodeContinuationResponse(ext.payload); } catch { return null; }
+  if (!decoded || !decoded.conversationId || !Buffer.isBuffer(decoded.bytes)) return null;
+  if (decoded.conversationId.length > MAX_CONVERSATION_ID_LENGTH || decoded.bytes.length === 0 || decoded.bytes.length > MAX_CONTINUATION_BYTES) {
+    return null;
+  }
+  return { conversationId: decoded.conversationId, bytes: decoded.bytes };
+}
 function frameInfo(bytes) {
   if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) fail('INVALID_NATIVE_RESPONSE');
   const wrapper = one(parse(bytes), 1003);
@@ -173,11 +187,12 @@ const validateIdleMs = (value, name) => {
 const IDLE_TIMEOUT_SENTINEL = Symbol('IDLE_TIMEOUT_SENTINEL');
 
 export class NativeDirectProvider {
-  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
+  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
     if (!authManager || typeof authManager.getValidAccessToken !== 'function') throw new TypeError('authManager.getValidAccessToken required');
     if (typeof openTurn !== 'function') throw new TypeError('openTurn required');
     if (typeof uploadImages !== 'function') throw new TypeError('uploadImages required');
     if (typeof downloadImages !== 'function') throw new TypeError('downloadImages required');
+    if (deleteConversation !== undefined && typeof deleteConversation !== 'function') throw new TypeError('deleteConversation must be a function');
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) throw new TypeError('invalid timeout');
     const resolvedPostCompleteGraceMs = validateIdleMs(postCompleteGraceMs, 'postCompleteGraceMs');
     const resolvedPostToolIdleMs = validateIdleMs(postToolIdleMs, 'postToolIdleMs');
@@ -200,6 +215,7 @@ export class NativeDirectProvider {
     this.postOutputToolIdleMs = resolvedPostOutputToolIdleMs;
     this.maxPostOutputThoughtHoldMs = resolvedMaxPostOutputThoughtHoldMs;
     this.downloadImages = downloadImages;
+    this.deleteConversation = deleteConversation ?? null;
     this.blobCache = blobCache ?? null;
     if (typeof allowTextSnapshotReplacement !== 'boolean') throw new TypeError('invalid snapshot policy');
     this.allowTextSnapshotReplacement = allowTextSnapshotReplacement;
@@ -289,15 +305,22 @@ export class NativeDirectProvider {
   buildTurn(body) { return buildCanonicalPrompt(normalizeChatRequest(body, { allowAutoModel: this.allowAutoModel })); }
 
   async runNativeSearch(accountId, body, onDelta, context) {
+    return this.runNativeTool(accountId, body, onDelta, context);
+  }
+
+  async runNativeTool(accountId, body, onDelta, context) {
     const timeoutMs = context.timeoutMs ?? this.timeoutMs;
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) fail('INVALID_TIMEOUT', 400);
-    // Dynamic import avoids initialization recursion; diagnostic's inner turn has no native_search flag.
+    const isYoutube = body.native_youtube === true;
+    // Dynamic import avoids initialization recursion; diagnostic's inner turn has no native_search/native_youtube flag.
     const { runNativeSearchDiagnostic, INTERNAL_ATTRIBUTION } = await import('./gateway/native-search-diagnostic.mjs');
     const { messages } = buildCanonicalPrompt(body);
     const report = await runNativeSearchDiagnostic({
       getAccessToken: () => this.authManager.getValidAccessToken(accountId),
       openTurn: this.openTurn, query: messages[0].content,
       model: body.model, thinkingLevel: body.thinking_level,
+      toolMode: isYoutube ? 'youtube_tool' : 'google',
+      ...(this.deleteConversation ? { deleteConversation: this.deleteConversation } : {}),
       allowNativeTools: true, timeoutMs: Math.min(timeoutMs, 180000), signal: context.signal,
       ...(context.timing ? { timing: context.timing } : {}),
     });
@@ -316,9 +339,13 @@ export class NativeDirectProvider {
       throw error;
     }
     if (report.otherToolStatusCount) fail('UNSUPPORTED_NATIVE_TOOL_REPORT');
-    if (!report.googleToolReported) fail('NATIVE_SEARCH_NOT_OBSERVED');
-    const annotations = mapNativeSearchAnnotations(report.answer, report);
-    const sources = extractNativeSearchSources(report);
+    if (isYoutube) {
+      if (!report.youtubeToolReported) fail('NATIVE_YOUTUBE_NOT_OBSERVED');
+    } else if (!report.googleToolReported) {
+      fail('NATIVE_SEARCH_NOT_OBSERVED');
+    }
+    const annotations = isYoutube ? [] : mapNativeSearchAnnotations(report.answer, report);
+    const sources = isYoutube ? [] : extractNativeSearchSources(report);
     const result = {
       id: 'chatcmpl-' + crypto.randomBytes(16).toString('hex'), created: Math.floor(Date.now()/1000),
       model: body.model, resolvedModeCategory: report.resolvedModeCategory,
@@ -328,16 +355,30 @@ export class NativeDirectProvider {
       thinkingLevel: report.thinkingLevel,
       requestedThinkingLevel: body.thinking_level, continued: false,
       renderedPrompt: messages[0]?.content ?? '',
-      nativeSearch: {
-        provider: 'gemini', evidence: 'upstream_final_tool_invocation', googleToolReported: true,
-        googleToolStatusCount: report.googleToolStatusCount,
-        googleFinalInvocationCount: report.googleFinalInvocationCount,
-        revisionCount: report.revisionCount, structuredCitationCount: report.citationCount,
-        structuredSourceCount: report.webSourceCount,
-        mappedAnnotationCount: annotations.length,
-        sources,
-        sourceFormat: annotations.length ? 'url_citation_annotations' : 'answer_text; no_public_web_annotations',
-      },
+      ...(isYoutube
+        ? {
+            nativeYoutube: {
+              provider: 'gemini',
+              evidence: 'upstream_final_tool_invocation',
+              youtubeToolReported: true,
+              youtubeToolStatusCount: report.youtubeToolStatusCount,
+              youtubeFinalInvocationCount: report.youtubeFinalInvocationCount,
+              revisionCount: report.revisionCount,
+              conversationCleanedUp: report.conversationCleanedUp ?? null,
+            },
+          }
+        : {
+            nativeSearch: {
+              provider: 'gemini', evidence: 'upstream_final_tool_invocation', googleToolReported: true,
+              googleToolStatusCount: report.googleToolStatusCount,
+              googleFinalInvocationCount: report.googleFinalInvocationCount,
+              revisionCount: report.revisionCount, structuredCitationCount: report.citationCount,
+              structuredSourceCount: report.webSourceCount,
+              mappedAnnotationCount: annotations.length,
+              sources,
+              sourceFormat: annotations.length ? 'url_citation_annotations' : 'answer_text; no_public_web_annotations',
+            },
+          }),
     };
     const effort = body.reasoning_effort ?? body.reasoning?.effort;
     if (effort !== undefined) result.requestedReasoningEffort = effort;
@@ -380,6 +421,7 @@ export class NativeDirectProvider {
             ...(context.imageCache ? { _imageCache: context.imageCache } : {}),
           });
     if (body.native_search) return this.runNativeSearch(accountId, body, onDelta, { ...context, timeoutMs });
+    if (body.native_youtube) return this.runNativeTool(accountId, body, onDelta, { ...context, timeoutMs });
     const recoveryInstruction = toolRecoveryInstruction(context.recoveryCode, context.recoveryReason);
     const appendRecovery = promptMessages => {
       if (!recoveryInstruction || !promptMessages?.length) return promptMessages;
@@ -395,7 +437,23 @@ export class NativeDirectProvider {
     const built = body[CANONICAL_BUILT];
     const policy = isCompiledToolPolicy(built?.policy) ? built.policy : compileToolPolicy(body.tools, body.tool_choice);
     let { messages, images } = built ?? buildCanonicalPrompt(body, undefined, undefined, policy);
-    messages = appendRecovery(messages);
+    const continuationRequest = context.continuation && Buffer.isBuffer(context.continuation.bytes) && typeof context.continuation.expectedConvId === 'string' && context.continuation.expectedConvId.length > 0
+      ? context.continuation
+      : null;
+    // Never seed/capture continuation when a retry appended toolRecoveryInstruction,
+    // because the upstream prompt diverges from the client's canonical history.
+    const captureContinuation = Boolean((context.captureContinuation === true && !recoveryInstruction) || continuationRequest);
+    if (
+      continuationRequest &&
+      Array.isArray(context.wireMessages) &&
+      context.wireMessages.length === 1 &&
+      !recoveryInstruction &&
+      images.length === 0
+    ) {
+      messages = context.wireMessages;
+    } else {
+      messages = appendRecovery(messages);
+    }
     const isAutoModel = this.allowAutoModel && body.model === 'gemini-auto';
     const modeCategory = isAutoModel ? null : MODEL_MODES[body.model];
     const modeMatches = mode => isAutoModel
@@ -427,6 +485,8 @@ export class NativeDirectProvider {
     const attributionMatches = value => (!requiresHydrogen || HYDROGEN_ATTRIBUTION.test(value ?? '')) && (!requiresNeon || NEON_ATTRIBUTION.test(value ?? '')) && (!requiresCarbon || CARBON_ATTRIBUTION.test(value ?? ''));
     const attributionVerified = () => attributionMatches(observedAttribution);
     let snapshotId = null, revisionCount = 0, quotaObservation = null, quotaFrames = 0;
+    let capturedContinuation = null, observed1003ConvId = null, convIdConflict = false;
+    let continuationVerified = !continuationRequest;
     let emptyResponseReason = null, outputObserved = false, responseLimitReason = null, outputFailureReason = null;
     let firstVerifiedTextMarked = false;
     const outputShape = { nativeShareableTextBytes: 0, nativeThoughtsPresent: false, nativeThoughtBytes: 0, nativeStructuredOutputPresent: false, nativeRefusalPresent: false };
@@ -606,6 +666,7 @@ export class NativeDirectProvider {
         let markOpenHeaders = null;
         try { markOpenHeaders = context.timing?.openStart?.() ?? null; } catch {}
         turn = this.openTurn(token, { messages, images: attachments, temporaryChat: true,
+          ...(continuationRequest ? { continuation: continuationRequest.bytes } : {}),
           modeCategory: isAutoModel ? null : modeCategory,
           thinkingLevel: isAutoModel ? null : body.thinking_level,
           ...(isAutoModel ? { smartModelSelection: true } : {}),
@@ -766,7 +827,40 @@ export class NativeDirectProvider {
             fail('NATIVE_RESPONSE_LIMIT');
           }
           phase = 'decode';
+          if (captureContinuation) {
+            const ext1014 = extractContinuationHandle(event.bytes);
+            if (ext1014) {
+              if (continuationRequest) {
+                if (ext1014.conversationId !== continuationRequest.expectedConvId) {
+                  try { turn?.cancel(); } catch {}
+                  fail('CONTINUATION_STALE_HANDLE', 502);
+                }
+                continuationVerified = true;
+              }
+              if (capturedContinuation && capturedContinuation.conversationId !== ext1014.conversationId) {
+                convIdConflict = true;
+              }
+              capturedContinuation = ext1014;
+            }
+          }
           const info = frameInfo(event.bytes);
+          if (captureContinuation && info?.conversationId) {
+            if (continuationRequest) {
+              if (info.conversationId !== continuationRequest.expectedConvId) {
+                try { turn?.cancel(); } catch {}
+                fail('CONTINUATION_STALE_HANDLE', 502);
+              }
+              continuationVerified = true;
+            }
+            if (observed1003ConvId && observed1003ConvId !== info.conversationId) {
+              convIdConflict = true;
+            }
+            observed1003ConvId = info.conversationId;
+          }
+          if (continuationRequest && !continuationVerified && info && ((info.text !== null && info.text.length > 0) || info.completed === true)) {
+            try { turn?.cancel(); } catch {}
+            fail('CONTINUATION_STALE_HANDLE', 502);
+          }
           if (info?.outputShape) {
             outputObserved = true;
             outputShape.nativeShareableTextBytes = Math.max(outputShape.nativeShareableTextBytes, info.outputShape.nativeShareableTextBytes);
@@ -960,6 +1054,7 @@ export class NativeDirectProvider {
           if (event.httpStatus === 200 && grpc === 9) fail('NATIVE_PRECONDITION_REQUIRED');
           if (event.httpStatus === 503 || grpc === 14) fail('NATIVE_UPSTREAM_UNAVAILABLE', 503);
           if (event.httpStatus !== 200 || (grpc !== null && grpc !== undefined && grpc !== 0)) fail('NATIVE_TURN_FAILED');
+          if (continuationRequest && !continuationVerified) fail('CONTINUATION_STALE_HANDLE', 502);
           break;
         } else fail('INVALID_NATIVE_EVENT');
       }
@@ -1009,6 +1104,7 @@ export class NativeDirectProvider {
         fail('EMPTY_NATIVE_RESPONSE');
       }
       let items;
+      let outputSuppressed = false;
       if (incremental) {
         if (liveToolError) throw liveToolError;
         if (liveSyncedLength < rawText.length) {
@@ -1017,9 +1113,14 @@ export class NativeDirectProvider {
           await publish(liveSplitter.push(delta));
         }
         await publish(liveSplitter.flush(), { final: true });
+        outputSuppressed = Boolean(liveSplitter.suppressed);
         items = liveItems;
       }
-      else { const splitter = createToolCallSplitter({ policy }); items = [...splitter.push(rawText), ...splitter.flush()]; }
+      else {
+        const splitter = createToolCallSplitter({ policy });
+        items = [...splitter.push(rawText), ...splitter.flush()];
+        outputSuppressed = Boolean(splitter.suppressed);
+      }
       const calls = items.filter(item => item.type === 'call').map(item => item.call);
       let content = items.filter(item => item.type === 'content').map(item => item.text).join('');
       if (!outputShape.nativeStructuredOutputPresent) {
@@ -1032,7 +1133,30 @@ export class NativeDirectProvider {
       if (body.response_format && !calls.length) {
         content = validateStructuredOutputText(content, body.response_format);
       }
-      const result = { ...identity, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), content, calls, frames, thinkingLevel: observedThinking, continued: false, renderedPrompt: messages[0]?.content ?? '' };
+      const cleanWireComplete =
+        captureContinuation &&
+        readExit === 'wire_end' &&
+        !outputSuppressed &&
+        ended === true &&
+        modelComplete === true &&
+        httpStatus === 200 &&
+        (grpc === 0 || grpc === null || grpc === undefined) &&
+        !convIdConflict &&
+        capturedContinuation !== null &&
+        (!observed1003ConvId || observed1003ConvId === capturedContinuation.conversationId) &&
+        (!continuationRequest || (continuationVerified && continuationRequest.expectedConvId === capturedContinuation.conversationId));
+      const result = {
+        ...identity,
+        resolvedModeCategory: observedMode,
+        ...(observedAttribution !== null ? { attribution: observedAttribution } : {}),
+        content,
+        calls,
+        frames,
+        thinkingLevel: observedThinking,
+        continued: Boolean(continuationRequest),
+        renderedPrompt: messages[0]?.content ?? '',
+        ...(cleanWireComplete ? { continuationHandle: { conversationId: capturedContinuation.conversationId, bytes: Buffer.from(capturedContinuation.bytes) } } : {}),
+      };
       const effort = body.reasoning_effort ?? body.reasoning?.effort;
       if (effort !== undefined) result.requestedReasoningEffort = effort;
       result.ignoredTokenParameters = ['max_tokens', 'max_completion_tokens'].filter(key => body[key] !== undefined);

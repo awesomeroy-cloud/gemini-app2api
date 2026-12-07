@@ -12,7 +12,10 @@ Give **Claude Code**, **Cursor**, **Codex**, **OpenCode**, **Antigravity**, or a
 |---|---|
 | `ask_gemini` | Ask Gemini (`gemini-neon`, `gemini-carbon` (Google AI Ultra only), `gemini-hydrogen`, `gemini-flash-lite`, or `gemini-auto`) with optional `system` instructions, `thinking_level` (`0`–`2` or `off`–`high`), and up to 16 static PNG/JPEG/WebP images (`path` or `data:` URL). |
 | `gemini_search` | Run a Google Search-grounded query via Gemini Neon (`native_search`) and return the answer with a verified Markdown `Sources` list. |
+| `gemini_youtube` *(opt-in)* | Watch and analyze a public YouTube video via Google native `youtube_tool` with automatic post-turn `DeleteConversation` cleanup. **Off by default** — enable with `GEMINI_MCP_NATIVE_YOUTUBE=1` or `--enable-youtube`. |
 | `gemini_quota` | Check your Google Gemini subscription tier (`Free`, `AI Plus`, `AI Pro`, `AI Ultra`) and remaining quota windows. |
+
+> **Opt-in risk note for `gemini_youtube`**: Google's upstream protocol has no YouTube-only scope; each `gemini_youtube` turn temporarily disables `temporaryChat` with global native tools enabled. `mcp-gemini-app` rejects and withholds any response reporting non-YouTube tools and runs best-effort `DeleteConversation` cleanup afterward, but it cannot prevent Google server-side from attempting connected personal Workspace extensions (e.g. Gmail/Drive) under prompt injection, and a cleanup network failure can leave that conversation in Gemini history (`conversationCleanedUp: false`). Only opt in for trusted clients, or disable personal Workspace extensions / use a dedicated Google account.
 
 ## Quick Start (100% Local `stdio`)
 
@@ -61,6 +64,7 @@ npx -y mcp-gemini-app logout   # Remove locally stored credentials
 
 - `GEMINI_MCP_HOME`: Override credential directory (default: `~/.gemini-app2api-mcp`).
 - `GEMINI_MCP_AUTH_PATH`: Explicit path to `auth.json` (also supports pointing at an existing Pi or CLI `auth.json` read-only).
+- `GEMINI_MCP_NATIVE_YOUTUBE`: Set to `1` to opt in and expose `gemini_youtube` (default: `0` / disabled).
 - `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`: Standard outbound HTTP(S) proxy tunneling.
 
 ## Requirements

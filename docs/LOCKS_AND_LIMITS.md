@@ -12,7 +12,7 @@
 
 | 規則 / 錯誤碼 | HTTP 狀態 | 觸發條件與影響範圍 | 解除條件 | 實作模組 |
 |---|---:|---|---|---|
-| `GATEWAY_BUSY` | `429` | 同時執行中的公開生成請求達到全局上限（預設 `8`，可設 `1–64`）。 | 任一執行中請求完成或逾時釋放名額。 | [`pool.mjs`](../src/gateway/pool.mjs) |
+| `GATEWAY_BUSY` | `429` | 同時執行中的公開生成請求達到全局上限（預設 `8`，可設 `1–64`）；若啟用可選排隊（`GATEWAY_QUEUE_WAIT_MS > 0`），則於隊列已滿（`GATEWAY_QUEUE_MAX_PENDING`、累計排隊原始 body 超 `16 MiB` 或 `active + queued >= 96`）或等候逾時才回 `429`。 | 任一執行中請求完成或逾時釋放名額。 | [`app.mjs`](../src/gateway/app.mjs)、[`admission-queue.mjs`](../src/gateway/admission-queue.mjs) |
 | `ACCOUNT_BUSY` | `409` / 路由略過 | 單一帳戶同時執行的生成請求達到每帳戶上限（固定 `2`）。指定單一帳戶的 **Test** 操作超額時回 `409`；一般路由則自動改選其他合資格帳戶。 | 該帳戶上的生成回合結束。 | [`pool.mjs`](../src/gateway/pool.mjs) |
 | 帳戶路由資格排除 | `401` / `503` | 停用、未完成登入、`auth_error` 或缺少有效 refresh token 的帳戶不會進入生成路由；無任何合資格帳戶時回 `503 NO_AVAILABLE_ACCOUNTS`。 | 重新完成 Google OAuth 登入或啟用合資格帳戶。 | [`accounts.mjs`](../src/gateway/accounts.mjs)、[`pool.mjs`](../src/gateway/pool.mjs) |
 | `GATEWAY_ROUTING_ACCOUNT_IDS` | `503` | 當啟動環境明確設定帳戶路由白名單時，名單外帳戶不參與生成路由（空陣列 `[]` 代表禁止所有生成路由；預設未設定時允許全部合資格帳戶）。 | 修改私密部署設定並重啟服務。 | [`routing-policy.mjs`](../src/gateway/routing-policy.mjs) |
@@ -31,7 +31,7 @@
 - **無單一連線續接獨佔：** 具相同 owner、session、端點與請求內容的進行中生成可由多個 HTTP/SSE 訂閱者共用同一份驗證輸出，不會重複發起上游生成。
 - **無失敗指紋重播封鎖：** 閘道不保留失敗請求指紋作負向快取（negative cache），前一次失敗不會阻擋客戶端其後重送相同請求。
 - **無生成忙碌管理鎖：** 帳戶正在執行生成時，管理台的名稱修改、啟用切換、刪除、用量／訂閱查詢及條款接受操作均可正常執行；進行中且已取得憑證的生成回合可按原期限完成。
-- **無本地帳戶冷卻（Cooldown）或模型永久封鎖：** 閘道不自行外加 `15s`/`60s` 冷卻鎖；歷史 `rejected` / `blocked` 模型紀錄僅供管理台診斷顯示，不會作為路由否決條件，亦無需人手按「解鎖」。
+- **無本地帳戶冷卻（Cooldown）或模型永久封鎖：** 閘道預設不自行外加 `15s`/`60s` 冷卻鎖；歷史 `rejected` / `blocked` 模型紀錄僅供管理台診斷顯示，不會作為路由否決條件，亦無需人手按「解鎖」。（僅當操作者顯式啟用 `GATEWAY_DOWNGRADE_BACKOFF_RETRIES=1|2` 時，對單號觸發 `downgradeReason=8` `NATIVE_QUOTA_INSUFFICIENT` 的 `(accountId, model)` 會在退避視窗內套用純記憶體、不落磁碟的短暫節流 pacing，避免排隊請求於退避途中重複衝擊同一帳戶。）
 - **無設定儲存忙碌鎖：** 生成進行期間仍可即時儲存 `PATCH /admin/api/settings`，相關快取會在下一個閒置點安全清理；每個已接受請求在進入非同步流程前各自捕捉本地 timeout 設定。
 - **無閘道端對話歷史自動摘要：** 閘道不會在背景發起額外 Flash 摘要請求或暗中截短歷史，完整已驗證對話直接送往指定模型。
 
@@ -41,7 +41,10 @@
 
 | 項目 | 預設值 / 範圍 | 超限回應 / 行為 |
 |---|---|---|
-| 全局生成並行 (`maxConcurrent`) | 預設 `8`；設定可調範圍 `1–64` | `429 GATEWAY_BUSY` |
+| 全局生成並行 (`maxConcurrent`) | 預設 `8`；設定可調範圍 `1–64` | `429 GATEWAY_BUSY`（或於啟用 `GATEWAY_QUEUE_WAIT_MS` 時進入有界排隊） |
+| 可選無狀態前綴快取 (`prefixCacheEnabled`，亦可以 `GATEWAY_PREFIX_CACHE=1\|0` 設預設值，並於管理台 Settings 即時切換) | 預設 `false`（關閉）；RAM-only 有界 LRU 上限 `128` 筆（每 API key 上限 `8` 筆）、閒置 TTL `25` 分鐘、最長壽命 `60` 分鐘、單對話上限 `64` 輪 | 全程維持 `temporaryChat: true`（不寫入 Gemini 歷史紀錄）；僅於嚴格逐字前綴吻合時重用 Robin `1014` 續接控制碼並於 `usage` 回報完整估算 `prompt_tokens` 與 `cached_tokens`；失效控制碼於首字輸出前自動無縫回退完整重播；`store: false`、圖片、結構化輸出、原生搜尋／YouTube 與 `gemini-auto` 自動略過 |
+| 可選入場排隊 (`queueWaitMs` / `queueMaxPending`，亦可以 `GATEWAY_QUEUE_WAIT_MS` / `GATEWAY_QUEUE_MAX_PENDING` 設預設值，並於管理台 Settings 即時調整) | 預設 `0`（關閉）；啟用範圍 `100–90,000 ms`、最多 `1–32` 筆（預設 `16`），另設固定排隊原始 body `16 MiB` 上限與 `active + queued <= 96` socket 預留 | 統一協調全局與每帳戶上限，按模型可派發性喚醒避免跨模型隊首阻塞；客戶端斷線立即撤票；隊滿／逾時或即時停用排隊回 `429 GATEWAY_BUSY`，關機回 `503 SERVER_SHUTDOWN` |
+| 可選降級 429 單號短退避 (`downgradeBackoffRetries`，亦可以 `GATEWAY_DOWNGRADE_BACKOFF_RETRIES` 設預設值，並於管理台 Settings 即時調整) | 預設 `0`（關閉）；可設 `1–2`，固定帶 ±15% jitter 時間表 `[4,000, 9,000] ms` | 僅於無替代帳戶可用且遇瞬時 `429 NATIVE_QUOTA_INSUFFICIENT`（`downgradeReason=8`）且剩餘 deadline 充足時重試；`NATIVE_QUOTA_EXHAUSTED`（`2/3/6`）絕不退避重試 |
 | 每帳戶生成並行 | 固定 `2` | 路由改選其他合資格帳戶，或單帳戶測試回 `409 ACCOUNT_BUSY` |
 | Session 路由表容量 (`maxSessions`) | 預設 `256`；範圍 `1–4096`（閒置項目按 LRU 淘汰） | 全部活躍無法淘汰時回 `503 SESSION_CAPACITY` |
 | Session 路由偏好 TTL (`sessionTtlMs`) | 預設 `3,600,000 ms`（1 小時）；範圍 `1,000–86,400,000 ms` | 閒置到期後自動清除路由偏好 |

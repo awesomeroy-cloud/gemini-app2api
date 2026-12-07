@@ -175,7 +175,8 @@ function accountCoolingDown(a) {
   const until = typeof a.cooldownUntil === 'number' ? a.cooldownUntil : a.cooldownUntil ? Date.parse(a.cooldownUntil) : NaN;
   return Number.isFinite(until) && until > Date.now();
 }
-const accountNeedsSignIn = a => Boolean(a?.enabled) && (['login_required', 'auth_error'].includes(a.authenticationStatus) || ['login_required', 'auth_error'].includes(a.status));
+const accountAuthBroken = a => ['login_required', 'auth_error'].includes(a?.authenticationStatus) || ['login_required', 'auth_error'].includes(a?.status);
+const accountNeedsSignIn = a => Boolean(a?.enabled) && accountAuthBroken(a);
 const accountAtCapacity = a => Boolean(a?.enabled) && a.routingAllowed !== false && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && finite(a.inFlight) && a.inFlight >= 2;
 const accountRoutingEligible = a => a?.routingEligible === true ? !accountCoolingDown(a) : (a?.routingEligible === undefined && a.routingAllowed !== false && Boolean(a?.enabled) && a.status === 'ready' && !accountCoolingDown(a) && !accountNeedsSignIn(a) && (!finite(a.inFlight) || a.inFlight < 2));
 function accountRoutingLabel(a) {
@@ -266,6 +267,15 @@ function safeError(error) {
     KEY_SECRET_UNAVAILABLE: L('This key was created in an earlier version that stored only a hash. Create a new key to enable copying.', '此金鑰由只儲存雜湊值的舊版建立。請建立新金鑰以支援隨時複製。'),
     KEY_NOT_FOUND: L('This API key is no longer active.', '此 API 金鑰已失效或已被撤銷。'),
     MCP_DISABLED: L('The MCP endpoint (POST /mcp) is disabled in Settings.', 'MCP 端點（POST /mcp）已在設定中停用。'),
+    NATIVE_YOUTUBE_DISABLED: L('Native YouTube analysis (native_youtube) is disabled in Settings.', '原生 YouTube 影片分析（native_youtube）已在設定中停用。'),
+    OAUTH_ACCOUNT_MISMATCH: L('Signed into a different Google account than the one selected. No account was modified; try again with the matching Google account.', '登入咗同所選目標唔同嘅 Google 帳戶，系統未作任何改動；請用對應嘅 Google 帳戶再試。', '登录了与所选目标不同的 Google 账号，系统未作任何改动；请使用对应的 Google 账号重试。'),
+    INVALID_CALLBACK_URL: L('Paste the full http://localhost/... redirect URL (or query string) from the browser address bar after Google sign-in.', '請貼上 Google 登入後瀏覽器網址列的完整 http://localhost/... 重新導向網址（或查詢參數）。', '请粘贴 Google 登录后浏览器地址栏的完整 http://localhost/... 重定向网址（或查询参数）。'),
+    INVALID_LOGIN_STATE: L('This callback URL does not match the current sign-in flow. Copy the redirect URL from the latest Google sign-in tab and try again.', '此回呼網址與目前的登入流程不符，請複製最新 Google 登入分頁的重新導向網址再試。', '此回调网址与当前的登录流程不符，请复制最新 Google 登录标签页的重定向网址再试。'),
+    LOGIN_ALREADY_USED: L('This sign-in flow has already received a callback. Checking completion status now.', '此登入流程已收到回呼，正在確認完成狀態。', '此登录流程已收到回调，正在确认完成状态。'),
+    LOGIN_DECLINED: L('Google sign-in was declined or cancelled in the authorization tab.', 'Google 登入已在授權分頁中被拒絕或取消。', 'Google 登录已在授权标签页中被拒绝或取消。'),
+    OAUTH_FLOW_EXPIRED: L('This sign-in flow has expired. Start Google sign-in again.', '此登入流程已到期，請重新開始 Google 登入。', '此登录流程已过期，请重新开始 Google 登录。'),
+    OAUTH_FLOW_NOT_PENDING: L('This sign-in flow is no longer waiting for a callback. Checking latest status.', '此登入流程已不再等候回呼，正在確認最新狀態。', '此登录流程已不再等待回调，正在确认最新状态。'),
+    ACCOUNT_LIMIT: L('Maximum of 64 accounts reached. Remove an unused account before adding a new one.', '已達 64 個帳戶上限，請先移除未使用的帳戶再新增。', '已达 64 个账号上限，请先移除未使用的账号再添加。'),
     SUBSCRIPTION_REFRESH_THROTTLED: L('Checked within the last 30s — please wait briefly before checking again.', '剛於 30 秒內查詢過，請稍候再試。', '刚于 30 秒内查询过，请稍后再试。'),
     QUOTA_REFRESH_THROTTLED: L('Refreshed within the last 30s — please wait briefly before refreshing again.', '剛於 30 秒內更新過，請稍候再試。', '刚于 30 秒内更新过，请稍后再试。'),
     SUBSCRIPTION_RATE_LIMITED: L('Google temporarily rate-limited subscription lookups. Wait briefly and retry.', 'Google 暫時限制訂閱查詢頻率，請稍後重試。', 'Google 暂时限制订阅查询频率，请稍后重试。'),
@@ -401,8 +411,13 @@ function restoreFocus(saved) {
 function restoreDisplacedAccountFocus(saved) {
   if (!saved?.inAccountsResults || saved.inDrawer || S.route !== 'accounts' || S.selectedAccountId || $('action-dialog')?.open) return;
   if (document.activeElement && document.activeElement !== document.body && document.activeElement.isConnected) return;
-  if (saved.accountId && document.querySelector(`[data-account-card="${CSS.escape(saved.accountId)}"]`)) return;
   const visible = node => Boolean(node && !node.disabled && node.getClientRects().length);
+  const card = saved.accountId ? document.querySelector(`[data-account-card="${CSS.escape(saved.accountId)}"]`) : null;
+  if (card) {
+    const cardTarget = card.querySelector('[data-action="open-drawer"]:not([disabled])') || card.querySelector('[data-action="open-drawer-title"]:not([disabled])');
+    if (visible(cardTarget)) cardTarget.focus({ preventScroll: true });
+    return;
+  }
   const candidates = [
     saved.action && document.querySelector(`#accounts-results [data-action="${CSS.escape(saved.action)}"]:not([disabled])`),
     document.querySelector('#accounts-results [data-action="open-drawer"]:not([disabled])'),
@@ -1461,7 +1476,9 @@ function renderAccountDrawer() {
       btn(`✕ ${t('close')}`, () => closeAccountDrawer(true), { id: 'drawer-close', class: 'compact' })),
     drawerBody,
     el('div', { class: 'drawer-foot' },
-      btn(t('rename'), () => renameAccount(a), { id: 'drawer-rename', class: 'compact', 'data-action': 'rename-account', 'data-id': a.id }),
+      el('div', { class: 'row' },
+        btn(L('Sign in again', '重新登入', '重新登录'), addAccount, { id: 'drawer-reconnect', class: `compact${accountAuthBroken(a) ? ' reconnect-btn' : ''}`, 'data-action': 'reconnect-account', 'data-id': a.id, disabled: Boolean(OAuth.attempt) }),
+        btn(t('rename'), () => renameAccount(a), { id: 'drawer-rename', class: 'compact', 'data-action': 'rename-account', 'data-id': a.id })),
       btn(L('Remove local secrets', '移除本機秘密'), () => removeAccount(a), { id: 'drawer-remove', class: 'compact danger', 'data-action': 'remove-account', 'data-id': a.id })));
   if (prevScrollTop > 0) drawerBody.scrollTop = prevScrollTop;
 }
@@ -1517,6 +1534,7 @@ function accountResults() {
           el('div', { class: 'daily-test' },
             btn(result?.status === 'busy' ? L('Testing…', '測試中…') : 'Test', () => testAccountModel(a, model), { class: 'compact', 'data-action': 'test-model', 'data-id': a.id, 'data-model': model, disabled: blocked || !model || result?.status === 'busy', title: blocked ? L('Sign in to test. Routing exclusions still apply.', '請登入以測試，路由排除仍然適用。') : L('Sends one model request; may use quota.', '發送一次模型請求，可能消耗配額。') }),
             el('small', { role: 'status', 'data-model-test-result': '', title: result?.error || '' }, result?.status === 'ok' ? 'OK' : result?.status === 'fail' ? L('Failed', '失敗') : L('Uses quota', '消耗配額')))),
+        accountReconnectView(a),
         accountTermsView(a),
         btn([el('span', {}, L('More / details', '更多／詳細資料')), el('span', { class: 'drawer-trigger-arrow', 'aria-hidden': 'true' }, '›')], () => openAccountDrawer(a.id), {
           class: 'account-drawer-trigger',
@@ -1559,7 +1577,7 @@ function filteredRequests() {
   return (S.overview?.requests || []).map(requestMetadata).filter(r => (!f.query || `${r.id} ${r.path} ${r.model} ${r.accountId} ${r.errorCode || ''}`.toLowerCase().includes(f.query.toLowerCase())) && (!f.status || (f.status === 'errors' ? Number(r.status) >= 400 : Number(r.status) >= 200 && Number(r.status) < 400)) && (!f.model || r.model === f.model) && (!f.account || r.accountId === f.account));
 }
 function requestsTable(requests) {
-  return table([L('Request / time', '請求／時間'), t('model'), t('account'), t('status'), t('latency'), L('Details', '詳細資料')], requests.map(raw => { const r = requestMetadata(raw); return [el('div', {}, mono(r.id), el('span', { class: 'subline' }, date(r.at, true))), el('div', {}, mono(r.model), el('span', { class: 'subline mono' }, r.path)), accountName(r.accountId), el('div', {}, badge(r.status ?? '—', Number(r.status) >= 400 ? 'rose' : Number(r.status) >= 200 && Number(r.status) < 400 ? 'teal' : ''), r.errorCode && el('span', { class: 'subline mono request-error-code' }, r.errorCode)), mono(duration(r.durationMs)), btn(L('Inspect', '檢視'), () => inspectRequest(r), { class: 'compact quiet', 'data-request-id': r.id })]; }), L('Request metadata', '請求中繼資料'));
+  return table([L('Request / time', '請求／時間'), t('model'), t('account'), t('status'), t('latency'), L('Details', '詳細資料')], requests.map(raw => { const r = requestMetadata(raw); return [el('div', {}, mono(r.id), el('span', { class: 'subline' }, date(r.at, true))), el('div', {}, mono(r.model), el('span', { class: 'subline mono' }, r.path)), accountName(r.accountId), el('div', {}, badge(r.status ?? '—', Number(r.status) >= 400 ? 'rose' : Number(r.status) >= 200 && Number(r.status) < 400 ? 'teal' : ''), r.continued === true && el('span', { class: 'subline' }, badge(L('Prefix hit', '前綴命中', '前缀命中'), 'teal')), r.errorCode && el('span', { class: 'subline mono request-error-code' }, r.errorCode)), mono(duration(r.durationMs)), btn(L('Inspect', '檢視'), () => inspectRequest(r), { class: 'compact quiet', 'data-request-id': r.id })]; }), L('Request metadata', '請求中繼資料'));
 }
 function requestsPage() {
   const f = S.filters, o = S.overview;
@@ -2354,18 +2372,33 @@ function keysPage() {
       return [k.label || '—', secretCell, date(k.createdAt), date(k.lastUsedAt), actionCell];
     }), t('keys')) : empty(L('No active API keys', '沒有有效 API 金鑰'), L('Create a separate key for each client so you can copy or revoke it independently.', '為每個客戶端建立獨立金鑰，方便隨時複製或撤銷。')))];
 }
-const editableSettings = ['timeoutMs', 'maxConcurrent', 'maxRequestImages', 'continuation', 'allowRemoteImages', 'mcpEnabled', 'sessionTtlMs', 'maxSessions'];
+const editableSettings = ['timeoutMs', 'maxConcurrent', 'maxRequestImages', 'queueWaitMs', 'queueMaxPending', 'downgradeBackoffRetries', 'prefixCacheEnabled', 'continuation', 'allowRemoteImages', 'mcpEnabled', 'nativeYoutubeEnabled', 'sessionTtlMs', 'maxSessions'];
 function readableMilliseconds(value) { return finite(value) && Number.isInteger(value) && value >= 0 ? `${value} ms = ${value / 1000} s = ${value / 60000} min` : L('Enter whole milliseconds.', '請輸入整數毫秒。'); }
 function settingsPage() {
-  const settings = S.settings || {}, draft = S.draft || Object.fromEntries(editableSettings.map(k => [k, settings[k]]));
-  const names = { timeoutMs: L('Request timeout (ms)', '請求逾時（毫秒）'), maxConcurrent: L('Max concurrent requests', '最大同時請求數'), maxRequestImages: L('Max images per request (0 = 256)', '單次請求圖片上限（0 = 256）'), sessionTtlMs: L('Sticky routing TTL (ms)', '固定路由有效期（毫秒）'), maxSessions: L('Max routing sessions', '路由工作階段上限') };
-  const changed = (key, value) => { if (!S.draft) S.draft = { ...draft }; S.draft[key] = value; S.settingsSaved = false; $('save-settings').disabled = S.settingsBusy || !settingsDirty(); $('discard-settings').disabled = S.settingsBusy || !S.draft; $('settings-feedback').hidden = true; if ($(`conversion-${key}`)) $(`conversion-${key}`).textContent = readableMilliseconds(value); $('draft-state').textContent = settingsDirty() ? L('Unsaved draft retained when changing pages.', '未儲存草稿會在切換頁面時保留。') : L('No unsaved changes.', '沒有未儲存變更。'); };
-  const field = (key, { min = '1', max = '2147483647', help = null } = {}) => el('label', {}, names[key], el('input', { id: `setting-${key}`, name: key, type: 'number', min, max, step: '1', required: true, value: draft[key] ?? '', disabled: S.settingsBusy, onInput: event => changed(key, event.target.value === '' ? '' : Number(event.target.value)) }), key.endsWith('Ms') && el('span', { class: 'help setting-conversion', id: `conversion-${key}` }, readableMilliseconds(draft[key])), help && el('span', { class: 'help' }, help));
+  const settings = S.settings || {}, draft = { ...Object.fromEntries(editableSettings.map(k => [k, settings[k]])), ...(S.draft || {}) };
+  const names = {
+    timeoutMs: L('Request timeout (ms)', '請求逾時（毫秒）'),
+    maxConcurrent: L('Max concurrent requests', '最大同時請求數'),
+    maxRequestImages: L('Max images per request (0 = 256)', '單次請求圖片上限（0 = 256）'),
+    queueWaitMs: L('Burst queue wait timeout (ms, 0 = off)', '突發排隊等候逾時（毫秒，0 = 關閉）', '突发排队等待超时（毫秒，0 = 关闭）'),
+    queueMaxPending: L('Max queued requests (1–32)', '排隊佇列上限（1–32）', '排队队列上限（1–32）'),
+    downgradeBackoffRetries: L('Downgrade 429 same-account backoff retries (0–2)', '降級 429 同帳號退避重試次數（0–2）', '降级 429 同账号退避重试次数（0–2）'),
+    sessionTtlMs: L('Sticky routing TTL (ms)', '固定路由有效期（毫秒）'),
+    maxSessions: L('Max routing sessions', '路由工作階段上限'),
+  };
+  const changed = (key, value) => { const next = { ...(S.draft || {}) }; if (value === S.settings?.[key]) delete next[key]; else next[key] = value; S.draft = Object.keys(next).length ? next : null; S.settingsSaved = false; $('save-settings').disabled = S.settingsBusy || !settingsDirty(); $('discard-settings').disabled = S.settingsBusy || !S.draft; $('settings-feedback').hidden = true; if ($(`conversion-${key}`)) $(`conversion-${key}`).textContent = readableMilliseconds(value); $('draft-state').textContent = settingsDirty() ? L('Unsaved draft retained when changing pages.', '未儲存草稿會在切換頁面時保留。') : L('No unsaved changes.', '沒有未儲存變更。'); };
+  const field = (key, { min = '1', max = '2147483647', help = null, validate = null } = {}) => el('label', {}, names[key], el('input', { id: `setting-${key}`, name: key, type: 'number', min, max, step: '1', required: true, value: draft[key] ?? '', disabled: S.settingsBusy, onInput: event => { const parsed = event.target.value === '' ? '' : Number(event.target.value); if (validate) event.target.setCustomValidity(validate(parsed) || ''); changed(key, parsed); } }), key.endsWith('Ms') && el('span', { class: 'help setting-conversion', id: `conversion-${key}` }, readableMilliseconds(draft[key])), help && el('span', { class: 'help' }, help));
   const form = el('form', { id: 'settings-form', class: 'form-stack', onSubmit: event => { event.preventDefault(); saveSettings(); } },
     el('fieldset', {}, el('legend', {}, L('Request limits', '請求限制')), el('div', { class: 'form-grid' }, field('timeoutMs'), field('maxConcurrent'), field('maxRequestImages', { min: '0', max: '256', help: L('Default 24 returns HTTP 413 context-overflow before upstream multimodal stalls so clients auto-compact; pure-text 512K sessions are unaffected. Set 0 for the 256 protocol ceiling.', '預設 24；超出上限即刻回傳 HTTP 413 上下文超限，觸發客戶端自動壓縮並避開上游多圖卡死，純文字 512K 不受影響。設 0 使用 256 協議硬上限。', '默认 24；超出上限立刻返回 HTTP 413 上下文超限，触发客户端自动压缩并避开上游多图卡死，纯文本 512K 不受影响。设 0 使用 256 协议硬上限。') }))),
+    el('fieldset', {}, el('legend', {}, L('Traffic shaping & burst queueing', '流量整形與突發排隊', '流量整形与突发排队')), el('div', { class: 'form-grid' },
+      field('queueWaitMs', { min: '0', max: '90000', validate: v => (v !== '' && Number.isInteger(v) && v !== 0 && (v < 100 || v > 90000)) ? L('Use 0 (disabled) or 100–90000 ms.', '請填寫 0（關閉）或 100–90000 毫秒。', '请填写 0（关闭）或 100–90000 毫秒。') : '', help: L('Default 0 keeps fail-fast HTTP 429. Set 100–90000 ms (e.g. 15000) to hold burst traffic in a bounded FIFO queue until an account or global slot frees up. Applies immediately on save.', '預設 0 維持即時回傳 HTTP 429。設為 100–90000 毫秒（例如 15000）可將突發請求放入有界 FIFO 佇列等候空位，儲存後即時生效。', '默认 0 保持即时返回 HTTP 429。设为 100–90000 毫秒（例如 15000）可将突发请求放入有界 FIFO 队列等待空位，保存后立即生效。') }),
+      field('queueMaxPending', { min: '1', max: '32', help: L('Maximum queued requests when burst queueing is enabled (1–32, default 16; also capped at 16 MiB queued payload and 96 active+queued sockets).', '啟用排隊時最多等候請求數（1–32，預設 16；同時受 16 MiB 排隊總量與 96 並行連線預留上限保護）。', '启用排队时最多等待请求数（1–32，默认 16；同时受 16 MiB 排队总量与 96 并行连接预留上限保护）。') }),
+      field('downgradeBackoffRetries', { min: '0', max: '2', help: L('Default 0 (off). Set 1–2 to retry transient quota-downgrade 429 (downgradeReason=8) on the same account with 4–9s jittered pacing when no alternative account is available. Hard exhaustion (429) never retries.', '預設 0（關閉）。設為 1–2 時，若無其他可用帳號且遇到瞬時降級 429（downgradeReason=8），會在同帳號持位退避 4–9 秒重試；真正的配額耗盡絕不重試。', '默认 0（关闭）。设为 1–2 时，若无其他可用账号且遇到瞬时降级 429（downgradeReason=8），会在同账号持位退避 4–9 秒重试；真正的配额耗尽绝不重试。') }))),
     el('fieldset', {}, el('legend', {}, L('Sticky routing sessions', '固定路由工作階段')), el('div', { class: 'form-grid' }, field('sessionTtlMs'), field('maxSessions'))),
     el('fieldset', {}, el('legend', {}, L('Remote image URLs', '遠端圖片網址')), el('label', { class: 'check-label' }, el('input', { id: 'setting-allowRemoteImages', name: 'allowRemoteImages', type: 'checkbox', role: 'switch', checked: draft.allowRemoteImages === true, disabled: S.settingsBusy, 'aria-describedby': 'remote-images-help', onChange: event => changed('allowRemoteImages', event.target.checked) }), L('Allow remote image URLs', '允許遠端圖片 URL')), el('p', { class: 'help', id: 'remote-images-help' }, L('Off by default. When enabled, the gateway downloads public images and uploads them to Google. The image host sees the gateway IP. Public-address, redirect, size and timeout protections always apply. Base64 images are unaffected. Save to apply to new requests; requests already running may finish.', '預設關閉。開啟後，閘道會下載公網圖片並上傳 Google；圖片網站會見到閘道 IP。公網位址、重新導向、大小及逾時保護一直有效。Base64 圖片不受影響。儲存後套用至新請求；已執行的請求可能繼續完成。'))),
     el('fieldset', {}, el('legend', {}, L('MCP endpoint (POST /mcp)', 'MCP 端點（POST /mcp）')), el('label', { class: 'check-label' }, el('input', { id: 'setting-mcpEnabled', name: 'mcpEnabled', type: 'checkbox', role: 'switch', checked: draft.mcpEnabled !== false, disabled: S.settingsBusy, 'aria-describedby': 'mcp-enabled-help', onChange: event => changed('mcpEnabled', event.target.checked) }), L('Enable MCP Streamable HTTP endpoint', '啟用 MCP Streamable HTTP 端點')), el('p', { class: 'help', id: 'mcp-enabled-help' }, L('On by default. Exposes ask_gemini, gemini_search, and gemini_quota at POST /mcp using the same Bearer API keys, Origin allowlist, and multi-account pool. Local image file paths are blocked on HTTP /mcp. Save to apply to new requests; requests already running may finish.', '預設開啟。於 POST /mcp 提供 ask_gemini、gemini_search 與 gemini_quota 工具，共用 Bearer API 金鑰、Origin 白名單及多帳戶路由池；HTTP /mcp 會封鎖本機圖片檔案路徑。儲存後套用至新請求；已執行的請求可能繼續完成。'))),
+    el('fieldset', {}, el('legend', {}, L('Native YouTube analysis (native_youtube)', '原生 YouTube 影片分析（native_youtube）', '原生 YouTube 视频分析（native_youtube）')), el('label', { class: 'check-label' }, el('input', { id: 'setting-nativeYoutubeEnabled', name: 'nativeYoutubeEnabled', type: 'checkbox', role: 'switch', checked: draft.nativeYoutubeEnabled === true, disabled: S.settingsBusy, 'aria-describedby': 'native-youtube-help native-youtube-risk', onChange: event => changed('nativeYoutubeEnabled', event.target.checked) }), L('Enable Native YouTube video analysis', '啟用原生 YouTube 影片分析', '启用原生 YouTube 视频分析')), el('p', { class: 'help', id: 'native-youtube-help' }, L('Off by default (can also be defaulted via GATEWAY_NATIVE_YOUTUBE=1|0 or set via gemini-gateway native-youtube). Enables native_youtube on /v1/* and gemini_youtube on POST /mcp using Google native youtube_tool. Ordinary turns and native_search stay temporaryChat: true. Save to apply to new requests.', '預設關閉（亦可透過 GATEWAY_NATIVE_YOUTUBE=1|0 設預設值，或用 gemini-gateway native-youtube 指令控制）。開啟後於 /v1/* 提供 native_youtube 及於 POST /mcp 提供 gemini_youtube；一般對話及 native_search 仍維持臨時對話（temporaryChat: true）。儲存後套用至新請求。', '默认关闭（也可通过 GATEWAY_NATIVE_YOUTUBE=1|0 设置默认值，或用 gemini-gateway native-youtube 命令控制）。开启后在 /v1/* 提供 native_youtube 并在 POST /mcp 提供 gemini_youtube；普通对话及 native_search 仍维持临时对话（temporaryChat: true）。保存后应用于新请求。')), notice(L('Risk & boundary: Google upstream has no YouTube-only scope — each native_youtube turn temporarily disables temporaryChat with global native tools enabled. The gateway rejects and withholds any response reporting other native tools (502) and runs best-effort DeleteConversation cleanup afterward, but cannot prevent Google server-side from attempting connected personal extensions (e.g. Gmail/Drive) under prompt injection, and a network error during cleanup may leave that conversation in Gemini history (conversationCleanedUp: false). Enable only for trusted callers, or disable personal Workspace extensions / use a dedicated Google account when sharing access.', '風險與邊界：Google 上游協議沒有「僅限 YouTube」權限鎖，每次 native_youtube 回合均須暫時停用 temporaryChat 並開啟全域原生工具。閘道會攔截並扣留任何回報非 YouTube 工具的回應（502），並於結束後盡力以 DeleteConversation 刪除該對話，但無法阻止 Google 伺服器端在遭遇提示詞注入時嘗試存取已連結的個人擴充功能（如 Gmail／Drive）；若刪除時斷網，該回合亦可能殘留於 Gemini 歷史紀錄（conversationCleanedUp: false）。建議只對受信任呼叫端啟用；如需共用存取，請關閉個人 Workspace 擴充功能或改用不含私人資料的獨立帳號。', '风险与边界：Google 上游协议没有“仅限 YouTube”权限锁，每次 native_youtube 回合均须暂时停用 temporaryChat 并开启全局原生工具。网关会拦截并扣留任何回报非 YouTube 工具的响应（502），并在结束后尽力通过 DeleteConversation 删除该对话，但无法阻止 Google 服务器端在遭遇提示词注入时尝试访问已关联的个人扩展（如 Gmail/Drive）；若删除时断网，该回合也可能残留在 Gemini 历史记录中（conversationCleanedUp: false）。建议仅对受信任调用方启用；如需共享访问，请关闭个人 Workspace 扩展或改用不含私人数据的独立账号。'), 'amber', { id: 'native-youtube-risk' })),
+    el('fieldset', {}, el('legend', {}, L('Prefix cache (Robin continuation)', '前綴重用（Robin 對話續接）', '前缀复用（Robin 对话续接）')), el('label', { class: 'check-label' }, el('input', { id: 'setting-prefixCacheEnabled', name: 'prefixCacheEnabled', type: 'checkbox', role: 'switch', checked: draft.prefixCacheEnabled === true, disabled: S.settingsBusy, 'aria-describedby': 'prefix-cache-help', onChange: event => changed('prefixCacheEnabled', event.target.checked) }), L('Enable stateless prefix-cache continuation', '啟用無狀態前綴重用續接', '启用无状态前缀复用续接')), S.overview?.prefixCache && el('p', { class: 'help mono', id: 'prefix-cache-stats' }, (() => { const pc = S.overview.prefixCache; const kb = (Number(pc.savedWireBytes || 0) / 1024).toFixed(1); return L(`Live stats: ${pc.hits ?? 0} hits · ${pc.misses ?? 0} misses · ${pc.seeds ?? 0} seeds · ${pc.fallbacks ?? 0} fallbacks · ${kb} KB saved · ${pc.entries ?? 0}/${pc.maxEntries ?? 128} cursors`, `即時統計：${pc.hits ?? 0} 次命中 · ${pc.misses ?? 0} 次未命中 · ${pc.seeds ?? 0} 次播種 · ${pc.fallbacks ?? 0} 次回退 · 省下 ${kb} KB · 游標 ${pc.entries ?? 0}/${pc.maxEntries ?? 128}`, `实时统计：${pc.hits ?? 0} 次命中 · ${pc.misses ?? 0} 次未命中 · ${pc.seeds ?? 0} 次播种 · ${pc.fallbacks ?? 0} 次回退 · 节省 ${kb} KB · 游标 ${pc.entries ?? 0}/${pc.maxEntries ?? 128}`); })()), el('p', { class: 'help', id: 'prefix-cache-help' }, L('Off by default (can also be defaulted via GATEWAY_PREFIX_CACHE=1|0). Reuses ephemeral temporaryChat: true Robin continuation handles for exact-matching conversation prefixes so multi-turn text and prompt-tool sessions send only the new delta (~78–85% lower weekly quota use) with zero Gemini history saved. Clients remain 100% stateless; store: false, images, structured output, native search/YouTube, and gemini-auto bypass automatically, and stale handles fall back seamlessly to full replay. Turning off immediately clears in-memory cursors.', '預設關閉（亦可透過 GATEWAY_PREFIX_CACHE=1|0 設預設值）。對完全吻合的對話前綴重用臨時對話（temporaryChat: true）Robin 續接控制碼，讓多輪文字與工具迴圈只傳送新 Delta（每週配額實測慳約 78–85%），且不會寫入 Gemini 歷史紀錄。客戶端維持 100% 無狀態；store: false、圖片、結構化輸出、原生搜尋／YouTube 與 gemini-auto 會自動略過，失效控制碼則於首字輸出前無縫回退完整重播。關閉時會立即清空記憶體游標。', '默认关闭（也可通过 GATEWAY_PREFIX_CACHE=1|0 设置默认值）。对完全匹配的对话前缀复用临时对话（temporaryChat: true）Robin 续接句柄，让多轮文本与工具循环只发送新 Delta（每周配额实测节省约 78–85%），且不写入 Gemini 历史记录。客户端保持 100% 无状态；store: false、图片、结构化输出、原生搜索／YouTube 与 gemini-auto 会自动跳过，失效句柄在首字输出前无缝回退完整重播。关闭时会立即清空内存游标。'))),
     el('div', { class: 'capability-fact', id: 'setting-continuation' }, el('strong', {}, L('Opaque continuation: unsupported', '不透明對話續接：不支援')), el('p', { class: 'help' }, L('Read-only capability. Clients replay full history; the gateway does not summarize it. Session limits control local routing, not stored conversations.', '唯讀能力說明。客戶端重播完整歷史，閘道唔會另做摘要。工作階段限制只控制本機路由，並非對話儲存。'))),
     el('p', { class: 'help', id: 'draft-state', role: 'status' }, settingsDirty() ? L('Unsaved draft retained when changing pages.', '未儲存草稿會在切換頁面時保留。') : L('No unsaved changes.', '沒有未儲存變更。')),
     el('div', { class: 'actions' }, el('button', { type: 'submit', id: 'save-settings', class: 'primary', disabled: S.settingsBusy || !settingsDirty() }, S.settingsBusy ? L('Saving…', '儲存中…') : L('Save changes', '儲存變更')), btn(L('Discard draft', '捨棄草稿'), () => { S.draft = null; S.settingsError = ''; S.settingsSaved = false; updateContent(); }, { id: 'discard-settings', disabled: S.settingsBusy || !S.draft })),
@@ -2374,14 +2407,14 @@ function settingsPage() {
     el('p', { class: 'help', id: 'diagnostics-snapshot' }, S.diagnosticsAt ? L('Read at: ', '讀取時間：') + date(S.diagnosticsAt) : L('Not loaded. No background diagnostic request.', '尚未讀取，不會在背景請求診斷。')),
     el('div', { class: 'actions' }, btn(S.diagnostics ? L('Refresh diagnostics', '重新讀取診斷') : L('Load diagnostics', '讀取診斷資料'), loadDiagnostics, { id: 'load-diagnostics', disabled: Boolean(S.diagnosticsBusy) }), btn([icon('download'), L('Export diagnostics', '匯出診斷資料')], () => download('diagnostics', { demo: DEMO, snapshotAt: S.diagnosticsAt, diagnostics: S.diagnostics }), { id: 'export-diagnostics', disabled: !S.diagnostics })),
     S.diagnostics && fold('diagnostics-details', L('Sanitized diagnostic JSON', '已清理的診斷 JSON'), el('pre', { id: 'diagnostics-output', tabindex: '0' }, JSON.stringify(S.diagnostics, null, 2)), S.diagnosticsOpen), S.diagnosticsError && notice(S.diagnosticsError, 'rose', { role: 'alert' }))));
-  return [panel(L('Resource limits', '資源限制'), L('Changes apply only when saved.', '儲存後才會套用變更。'), body(form)), fold('advanced', L('Advanced', '進階'), el('div', { class: 'stack' }, el('div', { class: 'advanced-links' }, ['models', 'requests', 'sessions', 'playground', 'overview'].map(navLink)), btn(L('Reload saved admin data', '重新載入已儲存管理資料'), () => refresh(), { id: 'refresh' }), el('p', { class: 'help' }, L('Reloads local records only; use Refresh all on Accounts to read Google usage.', '只重新載入本機紀錄；請在帳戶頁按「全部更新」查詢 Google 用量。')), panel(L('Runtime facts', '執行環境資料'), null, body(definition([[L('Version', '版本'), S.overview.version], [L('Transport', '傳輸'), mono(S.overview.mode)], [L('Tool protocol', '工具協議'), mono(S.overview.toolProtocol)], [L('MCP endpoint', 'MCP 端點'), settings.mcpEnabled === false ? L('Disabled', '已停用') : mono(gatewayMcpUrl())], [L('Bind host', '綁定位址'), mono(settings.host)], [L('Port', '連接埠'), mono(settings.port)], [L('Maximum body size', '請求內容大小上限'), finite(settings.maxBodyBytes) ? `${num(settings.maxBodyBytes)} bytes` : L('Not supplied', '未提供')]]))), diagnostics), false, { class: 'panel advanced-area' })];
+  return [panel(L('Resource limits', '資源限制'), L('Changes apply only when saved.', '儲存後才會套用變更。'), body(form)), fold('advanced', L('Advanced', '進階'), el('div', { class: 'stack' }, el('div', { class: 'advanced-links' }, ['models', 'requests', 'sessions', 'playground', 'overview'].map(navLink)), btn(L('Reload saved admin data', '重新載入已儲存管理資料'), () => refresh(), { id: 'refresh' }), el('p', { class: 'help' }, L('Reloads local records only; use Refresh all on Accounts to read Google usage.', '只重新載入本機紀錄；請在帳戶頁按「全部更新」查詢 Google 用量。')), panel(L('Runtime facts', '執行環境資料'), null, body(definition([[L('Version', '版本'), S.overview.version], [L('Transport', '傳輸'), mono(S.overview.mode)], [L('Tool protocol', '工具協議'), mono(S.overview.toolProtocol)], [L('MCP endpoint', 'MCP 端點'), settings.mcpEnabled === false ? L('Disabled', '已停用') : mono(gatewayMcpUrl())], [L('Native YouTube', '原生 YouTube'), settings.nativeYoutubeEnabled === true ? L('Enabled', '已啟用') : L('Disabled', '已停用')], [L('Prefix cache', '前綴重用', '前缀复用'), settings.prefixCacheEnabled === true ? L('Enabled', '已啟用', '已启用') : L('Disabled', '已停用', '已停用')], [L('Burst queueing', '突發排隊', '突发排队'), settings.queueWaitMs > 0 ? mono(`${settings.queueWaitMs} ms · max ${settings.queueMaxPending ?? 16}`) : L('Disabled', '已停用', '已停用')], [L('Downgrade backoff', '降級退避重試', '降级退避重试'), settings.downgradeBackoffRetries > 0 ? mono(`${settings.downgradeBackoffRetries}x`) : L('Disabled', '已停用', '已停用')], [L('Bind host', '綁定位址'), mono(settings.host)], [L('Port', '連接埠'), mono(settings.port)], [L('Maximum body size', '請求內容大小上限'), finite(settings.maxBodyBytes) ? `${num(settings.maxBodyBytes)} bytes` : L('Not supplied', '未提供')]]))), diagnostics), false, { class: 'panel advanced-area' })];
 }
-function settingsDirty() { return S.draft && editableSettings.some(key => S.draft[key] !== S.settings?.[key]); }
+function settingsDirty() { return Boolean(S.draft && Object.keys(S.draft).some(key => editableSettings.includes(key) && S.draft[key] !== S.settings?.[key])); }
 async function saveSettings() {
   if (S.settingsBusy || !settingsDirty() || !$('settings-form').reportValidity()) return;
   S.settingsBusy = true; S.settingsError = ''; S.settingsSaved = false; const epoch = S.epoch;
-  const payload = Object.fromEntries(editableSettings.map(key => [key, S.draft[key]])); updateContent();
-  try { await api('/settings', { method: 'PATCH', data: payload }); if (epoch !== S.epoch) return; S.settings = { ...S.settings, ...payload }; S.overview.settings = S.settings; S.draft = null; S.settingsSaved = true; toast(t('saved')); }
+  const payload = Object.fromEntries(Object.keys(S.draft).filter(key => editableSettings.includes(key) && S.draft[key] !== S.settings?.[key]).map(key => [key, S.draft[key]])); updateContent();
+  try { const updated = await api('/settings', { method: 'PATCH', data: payload }); if (epoch !== S.epoch) return; S.settings = updated && typeof updated === 'object' ? { ...S.settings, ...updated } : { ...S.settings, ...payload }; S.overview.settings = S.settings; S.draft = null; S.settingsSaved = true; toast(t('saved')); }
   catch (error) { if (epoch === S.epoch) S.settingsError = safeError(error); }
   finally { S.settingsBusy = false; if (epoch === S.epoch && S.authenticated) updateContent(); }
 }
@@ -2404,7 +2437,7 @@ function closeDialog() {
   const dialog = $('action-dialog'); const focus = D.returnFocus;
   D.generation++; D.busy = false; D.cleanup?.(); D.cleanup = null;
   if (dialog.open) dialog.close(); dialog.replaceChildren();
-  if (focus?.isConnected) focus.focus({ preventScroll: true }); else if (D.returnSelector && [...document.querySelectorAll(D.returnSelector.selector)].some(node => node.getClientRects().length)) restoreFocus(D.returnSelector); else (S.selectedAccountId && !$('account-drawer')?.hidden ? $('account-drawer') : $('main'))?.focus({ preventScroll: true });
+  if (focus && focus !== document.body && focus.isConnected && !focus.disabled && focus.getClientRects?.().length) focus.focus({ preventScroll: true }); else if (D.returnSelector && [...document.querySelectorAll(D.returnSelector.selector)].some(node => node.getClientRects().length)) restoreFocus(D.returnSelector); else (S.selectedAccountId && !$('account-drawer')?.hidden ? $('account-drawer') : $('main'))?.focus({ preventScroll: true });
 }
 $('action-dialog').addEventListener('cancel', event => { event.preventDefault(); if (!D.busy) closeDialog(); });
 function openDialog(title, description, content, onSubmit, submitText = t('confirm'), danger = false) {
@@ -2453,6 +2486,14 @@ function signInControls() {
     el('span', { class: 'terms-tooltip', onMouseleave: event => delete event.currentTarget.dataset.dismissed }, btn('?', event => { delete event.currentTarget.parentElement.dataset.dismissed; event.currentTarget.focus({ preventScroll: true }); }, { class: 'terms-help', 'aria-label': L('About Gemini terms consent', '關於 Gemini 條款同意'), 'aria-describedby': 'login-terms-tooltip', onFocus: event => delete event.currentTarget.parentElement.dataset.dismissed, onKeydown: event => { if (event.key === 'Escape') { event.stopPropagation(); event.currentTarget.parentElement.dataset.dismissed = 'true'; event.currentTarget.blur(); } } }), el('span', { id: 'login-terms-tooltip', role: 'tooltip' }, L('Gemini requires accepted terms before use. Off: sign in only; this gateway will not accept for you. You can accept in the official Gemini App instead.', '未接受 Gemini 條款就無法使用。關閉：只登入，閘道不會代你接受。你亦可自行開啟官方 Gemini App 接受。'))),
     btn([icon('plus'), L('Google sign-in', 'Google 登入')], addAccount, { id: 'add-account', disabled: pending }));
 }
+function accountReconnectView(a) {
+  if (!accountNeedsSignIn(a)) return null;
+  return el('div', { class: 'account-reconnect', 'data-account-reconnect': a.id },
+    el('span', { class: 'account-reconnect-copy' },
+      badge(L('Sign-in needed', '需要重新登入', '需要重新登录'), 'amber'),
+      el('span', {}, L('Google authorization expired or was revoked. Reconnect this account to resume routing.', 'Google 授權已失效或被撤銷，請重新登入此帳戶以恢復路由。', 'Google 授权已失效或被撤销，请重新登录此账号以恢复路由。'))),
+    btn(L('Sign in again', '重新登入', '重新登录'), addAccount, { class: 'compact reconnect-btn', 'data-action': 'reconnect-account', 'data-id': a.id, disabled: Boolean(OAuth.attempt), 'aria-label': `${L('Sign in again', '重新登入', '重新登录')} ${accountDisplayName(a)}` }));
+}
 function accountTermsView(a) {
   const status = a.terms?.status, accepted = status === 'accepted';
   const explanation = accepted ? L('Acceptance recorded here; later changes in the official App are not checked.', '此處已記錄接受；未檢查官方 App 之後嘅變更。') : L('No acceptance confirmed here. You can accept below or open the official Gemini App, then return and Test. App acceptance is not automatically reflected here.', '此處未確認已接受。你可按下方接受，或開啟官方 Gemini App 接受後返回按 Test；App 內嘅接受不會自動反映喺此。');
@@ -2480,13 +2521,19 @@ async function deleteOAuthFlow(attempt) {
   catch (error) { if (S.authenticated && attempt.epoch === S.epoch) toast(L('Could not confirm sign-in cancellation on the server. The flow will expire. ', '未能確認伺服器已取消登入，流程將會到期。 ') + safeError(error)); }
   finally { clearTimeout(timeout); }
 }
+function setOAuthControlsDisabled(disabled) {
+  const button = $('add-account'); if (button) button.disabled = disabled;
+  const consent = $('login-accept-terms'); if (consent) consent.disabled = disabled;
+  document.querySelectorAll('[data-action="reconnect-account"]').forEach(node => { node.disabled = disabled; });
+}
 function stopOAuth(attempt, cancelRemote = true, closeTab = true) {
   if (!attempt.stopped) {
     attempt.stopped = true; clearTimeout(attempt.pollTimer); clearTimeout(attempt.deadlineTimer);
     attempt.pollController?.abort(); if (closeTab) closeOAuthPopup(attempt); attempt.fallback?.removeAttribute('href');
+    attempt.callbackController?.abort(); disableOAuthCallbackControls(attempt, true);
     if (OAuth.attempt === attempt) OAuth.attempt = null;
-    S.loginAcceptTerms = false; const consent = $('login-accept-terms'); if (consent) { consent.checked = false; consent.disabled = false; }
-    const button = $('add-account'); if (button) button.disabled = false;
+    S.loginAcceptTerms = false; const consent = $('login-accept-terms'); if (consent) consent.checked = false;
+    setOAuthControlsDisabled(false);
   }
   if (cancelRemote) void deleteOAuthFlow(attempt);
 }
@@ -2499,16 +2546,113 @@ function oauthFailure(attempt, code, detail = '', evidence = null) {
   if (attempt.stopped || attempt.epoch !== S.epoch || !S.authenticated) return;
   const isTerms = typeof code === 'string' && code.startsWith('TOS_');
   stopOAuth(attempt, true, !isTerms);
-  const description = typeof code === 'string' && code.startsWith('TOS_') ? L('Google sign-in succeeded, but Gemini terms did not complete. The signed-in account is retained; the error below is not treated as acceptance.', 'Google 已登入，但 Gemini 條款處理未完成。已保留登入帳戶；以下錯誤不會當作已接受條款。') : code === 'OAUTH_EXPIRED' ? L('Google sign-in expired before completion. Start again when you are ready.', 'Google 登入尚未完成便已到期。準備好後請重新開始。') : code === 'OAUTH_CANCELLED' ? L('Google sign-in was cancelled.', 'Google 登入已取消。') : L('Google sign-in did not complete.', 'Google 登入未完成。');
-  openDialog(isTerms ? L('Google signed in · Gemini terms incomplete', 'Google 已登入 · Gemini 條款未完成') : L('Google sign-in unsuccessful', 'Google 登入未成功'), description, el('div', { class: 'form-stack' }, notice(isTerms ? L('Gemini terms step failed; Google sign-in is retained. ', 'Gemini 條款步驟失敗，已保留 Google 登入。 ') + `(${code})` : detail || safeError({ code }), 'rose', { id: 'oauth-error', role: 'alert' }), termsEvidenceView(evidence), isTerms ? btn(L('Return to accounts to accept terms or use the official App', '返回帳戶接受條款，或使用官方 App'), () => { closeDialog(); goto('accounts'); }, { id: 'oauth-terms-accounts' }) : btn(L('Try Google sign-in again', '重新嘗試 Google 登入'), addAccount, { id: 'oauth-retry', class: 'primary' })), null);
+  const description = typeof code === 'string' && code.startsWith('TOS_') ? L('Google sign-in succeeded, but Gemini terms did not complete. The signed-in account is retained; the error below is not treated as acceptance.', 'Google 已登入，但 Gemini 條款處理未完成。已保留登入帳戶；以下錯誤不會當作已接受條款。') : code === 'OAUTH_ACCOUNT_MISMATCH' ? L('The Google account you signed into did not match the selected account. No changes were saved.', '你登入嘅 Google 帳戶同所選目標唔相符，沒有儲存任何變更。', '你登录的 Google 账号与所选目标不符，未保存任何更改。') : code === 'OAUTH_EXPIRED' ? L('Google sign-in expired before completion. Start again when you are ready.', 'Google 登入尚未完成便已到期。準備好後請重新開始。') : code === 'OAUTH_CANCELLED' ? L('Google sign-in was cancelled.', 'Google 登入已取消。') : L('Google sign-in did not complete.', 'Google 登入未完成。');
+  openDialog(isTerms ? L('Google signed in · Gemini terms incomplete', 'Google 已登入 · Gemini 條款未完成') : L('Google sign-in unsuccessful', 'Google 登入未成功'), description, el('div', { class: 'form-stack' }, notice(isTerms ? L('Gemini terms step failed; Google sign-in is retained. ', 'Gemini 條款步驟失敗，已保留 Google 登入。 ') + `(${code})` : detail || safeError({ code }), 'rose', { id: 'oauth-error', role: 'alert' }), termsEvidenceView(evidence), isTerms ? btn(L('Return to accounts to accept terms or use the official App', '返回帳戶接受條款，或使用官方 App'), () => { closeDialog(); goto('accounts'); }, { id: 'oauth-terms-accounts' }) : btn(L('Try Google sign-in again', '重新嘗試 Google 登入'), addAccount, { id: 'oauth-retry', class: 'primary', ...(attempt.targetAccountId ? { 'data-target-account-id': attempt.targetAccountId } : {}) })), null);
+}
+function setOAuthCallbackFeedback(attempt, message = '', tone = 'rose') {
+  if (!attempt.callbackFeedback) return;
+  attempt.callbackFeedback.replaceChildren();
+  if (!message) { attempt.callbackFeedback.hidden = true; return; }
+  attempt.callbackFeedback.hidden = false;
+  attempt.callbackFeedback.append(notice(message, tone, { role: tone === 'rose' ? 'alert' : 'status' }));
+}
+function disableOAuthCallbackControls(attempt, clearInput = false) {
+  if (attempt.callbackInput) {
+    if (clearInput) attempt.callbackInput.value = '';
+    attempt.callbackInput.disabled = true;
+  }
+  if (attempt.callbackSubmit) attempt.callbackSubmit.disabled = true;
+}
+async function submitOAuthCallback(attempt) {
+  if (attempt.stopped || attempt.epoch !== S.epoch || !S.authenticated || !attempt.flowId || attempt.callbackBusy) return;
+  const raw = attempt.callbackInput?.value?.trim() || '';
+  if (!raw || raw.length > 4096) {
+    setOAuthCallbackFeedback(attempt, safeError({ code: 'INVALID_CALLBACK_URL' }), 'rose');
+    attempt.callbackInput?.focus();
+    return;
+  }
+  attempt.callbackBusy = true;
+  disableOAuthCallbackControls(attempt, false);
+  setOAuthCallbackFeedback(attempt, L('Submitting callback URL…', '正在提交回呼網址…', '正在提交回调网址…'), 'violet');
+  const controller = new AbortController();
+  attempt.callbackController = controller;
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    await api(`/accounts/login/${encodeURIComponent(attempt.flowId)}/callback`, { method: 'POST', data: { callbackUrl: raw }, signal: controller.signal });
+    if (attempt.stopped || attempt.epoch !== S.epoch) return;
+    disableOAuthCallbackControls(attempt, true);
+    setOAuthCallbackFeedback(attempt, L('Callback submitted. Verifying Google account…', '已提交回呼網址，正在驗證 Google 帳戶…', '已提交回调网址，正在验证 Google 账号…'), 'teal');
+    clearTimeout(attempt.pollTimer);
+    if (!attempt.pollController) void pollOAuth(attempt);
+  } catch (error) {
+    if (attempt.stopped || attempt.epoch !== S.epoch) return;
+    const code = error?.name === 'AbortError' ? 'OAUTH_CALLBACK_TIMEOUT' : (error?.code || 'REQUEST_FAILED');
+    if (code === 'INVALID_CALLBACK_URL' || code === 'INVALID_LOGIN_STATE' || code === 'REQUEST_TOO_LARGE') {
+      if (attempt.callbackInput) attempt.callbackInput.disabled = false;
+      if (attempt.callbackSubmit) attempt.callbackSubmit.disabled = false;
+      setOAuthCallbackFeedback(attempt, safeError(error), 'rose');
+      attempt.callbackInput?.focus();
+      return;
+    }
+    if (code === 'LOGIN_ALREADY_USED' || code === 'OAUTH_FLOW_NOT_PENDING' || code === 'OAUTH_CALLBACK_TIMEOUT' || code === 'NETWORK_ERROR') {
+      const keepEditable = code === 'OAUTH_CALLBACK_TIMEOUT' || code === 'NETWORK_ERROR';
+      if (keepEditable) {
+        if (attempt.callbackInput) attempt.callbackInput.disabled = false;
+        if (attempt.callbackSubmit) attempt.callbackSubmit.disabled = false;
+      } else {
+        disableOAuthCallbackControls(attempt, true);
+      }
+      const message = code === 'OAUTH_CALLBACK_TIMEOUT'
+        ? L('Callback submission timed out. Waiting for status check; you may retry if sign-in is still pending.', '回呼提交逾時，正在等候狀態檢查；如登入仍在進行可再重試。', '回调提交超时，正在等待状态检查；如登录仍在进行可再重试。')
+        : safeError({ code, status: error?.status });
+      setOAuthCallbackFeedback(attempt, message, 'amber');
+      if (!keepEditable) {
+        clearTimeout(attempt.pollTimer);
+        if (!attempt.pollController) void pollOAuth(attempt);
+      }
+      return;
+    }
+    disableOAuthCallbackControls(attempt, true);
+    setOAuthCallbackFeedback(attempt, safeError({ code, status: error?.status }), 'rose');
+    clearTimeout(attempt.pollTimer);
+    if (!attempt.pollController) void pollOAuth(attempt);
+  } finally {
+    clearTimeout(timeout);
+    if (attempt.callbackController === controller) attempt.callbackController = null;
+    attempt.callbackBusy = false;
+  }
 }
 function oauthWaiting(attempt) {
   const state = el('p', { id: 'oauth-state', role: 'status', 'aria-live': 'polite', class: 'help' }, L('Preparing Google sign-in…', '正在準備 Google 登入…'));
-  const details = el('div', { id: 'oauth-waiting', class: 'form-stack' }, state);
-  openDialog(L('Waiting for Google sign-in', '正在等候 Google 登入'), attempt.acceptTerms ? L('Complete Google sign-in and MFA in the new tab. You chose to accept Gemini main-service terms afterwards. No model request is sent.', '請在新分頁完成 Google 登入及多重驗證。你已選擇登入後接受 Gemini 主服務條款，不會發送模型請求。') : L('Complete Google sign-in and MFA in the new tab. Sign-in only: Gemini terms will not be accepted for you. Accept them from the account card or official Gemini App before use.', '請在新分頁完成 Google 登入及多重驗證。今次只登入，不會代你接受 Gemini 條款；使用前請於帳戶卡或官方 Gemini App 接受。'), details, null);
+  const callbackInput = el('input', {
+    id: 'oauth-callback-url',
+    type: 'text',
+    autocomplete: 'off',
+    spellcheck: 'false',
+    disabled: true,
+    placeholder: 'http://localhost:18765/?state=...&code=...',
+    'aria-label': L('OAuth callback URL', 'OAuth 回呼網址', 'OAuth 回调网址'),
+    onkeydown: event => { if (event.key === 'Enter') { event.preventDefault(); void submitOAuthCallback(attempt); } },
+  });
+  const callbackSubmit = btn(L('Submit callback', '提交回呼', '提交回调'), () => { void submitOAuthCallback(attempt); }, { id: 'oauth-callback-submit', type: 'button', disabled: true });
+  const callbackFeedback = el('div', { id: 'oauth-callback-feedback', hidden: true });
+  const manualCallback = el('details', { id: 'oauth-manual-callback', class: 'oauth-manual-callback' },
+    el('summary', {}, L('Remote browser? Paste callback URL manually', '遠端存取？手動貼上回呼網址', '远程访问？手动粘贴回调网址')),
+    el('div', { class: 'form-stack oauth-manual-body' },
+      el('p', { class: 'help' }, L('If you opened Admin UI from another device, finish Google sign-in until the browser cannot reach localhost, then copy the full address bar URL (or ?state=...&code=...) and paste it here.', '如從另一部裝置開啟管理介面，完成 Google 登入後瀏覽器會無法連線至 localhost；請複製網址列的完整網址（或 ?state=...&code=...）並貼上到此處。', '如从另一台设备打开管理界面，完成 Google 登录后浏览器会无法连接到 localhost；请复制地址栏的完整网址（或 ?state=...&code=...）并粘贴到此处。')),
+      el('div', { class: 'oauth-callback-row' }, callbackInput, callbackSubmit),
+      callbackFeedback));
+  const details = el('div', { id: 'oauth-waiting', class: 'form-stack' }, state, manualCallback);
+  const targetLabel = attempt.targetAccountId ? accountName(attempt.targetAccountId) : '';
+  const waitDesc = targetLabel
+    ? L(`Complete Google sign-in with ${targetLabel} in the new tab to reconnect this account. Signing in with a different Google account will be rejected without changing any account.`, `請在新分頁使用 ${targetLabel} 完成 Google 登入以重新連接此帳戶；若登入其他 Google 帳戶會被拒絕，不會改動任何帳戶。`, `请在新标签页使用 ${targetLabel} 完成 Google 登录以重新连接此账号；若登录其他 Google 账号会被拒绝，不会改动任何账号。`)
+    : attempt.acceptTerms
+      ? L('Complete Google sign-in and MFA in the new tab. You chose to accept Gemini main-service terms afterwards. No model request is sent.', '請在新分頁完成 Google 登入及多重驗證。你已選擇登入後接受 Gemini 主服務條款，不會發送模型請求。')
+      : L('Complete Google sign-in and MFA in the new tab. Sign-in only: Gemini terms will not be accepted for you. Accept them from the account card or official Gemini App before use.', '請在新分頁完成 Google 登入及多重驗證。今次只登入，不會代你接受 Gemini 條款；使用前請於帳戶卡或官方 Gemini App 接受。');
+  openDialog(targetLabel ? L('Waiting to reconnect account', '正在等候重新登入帳戶', '正在等待重新登录账号') : L('Waiting for Google sign-in', '正在等候 Google 登入'), waitDesc, details, null);
   $('dialog-cancel').textContent = L('Cancel sign-in', '取消登入');
   D.cleanup = () => stopOAuth(attempt);
-  attempt.state = state; attempt.details = details;
+  attempt.state = state; attempt.details = details; attempt.callbackInput = callbackInput; attempt.callbackSubmit = callbackSubmit; attempt.callbackFeedback = callbackFeedback;
 }
 async function pollOAuth(attempt) {
   if (attempt.stopped || attempt.epoch !== S.epoch) return;
@@ -2534,6 +2678,7 @@ async function pollOAuth(attempt) {
       attempt.deadline = Math.min(attempt.deadline, expires);
     }
     if (Date.now() >= attempt.deadline) { oauthFailure(attempt, 'OAUTH_EXPIRED'); return; }
+    if (result.phase === 'terms') disableOAuthCallbackControls(attempt, true);
     attempt.state.textContent = result.phase === 'terms' && attempt.acceptTerms ? L('Accepting Gemini terms with your consent…', '正在按你嘅同意接受 Gemini 條款…') : L('Waiting for Google sign-in…', '正在等候 Google 登入…');
     attempt.pollTimer = setTimeout(() => pollOAuth(attempt), OAUTH_POLL_MS);
   } catch (error) { if (!attempt.stopped && attempt.epoch === S.epoch) oauthFailure(attempt, error.name === 'AbortError' ? 'OAUTH_STATUS_TIMEOUT' : error.code, safeError(error)); }
@@ -2547,17 +2692,24 @@ async function addAccount(event) {
   // This synchronous call is intentionally before the first await, inside the trusted click handler.
   let popup = null;
   try { popup = window.open('about:blank', '_blank'); } catch { /* No popup/size features: use the browser's normal new-tab behavior. */ }
-  const attempt = { popup, acceptTerms: S.loginAcceptTerms === true, epoch: S.epoch, flowId: '', stopped: false, deleted: false, polls: 0, deadline: Date.now() + OAUTH_MAX_WAIT_MS };
-  OAuth.attempt = attempt; const button = $('add-account'); if (button) button.disabled = true; const consent = $('login-accept-terms'); if (consent) consent.disabled = true;
+  const trigger = event.currentTarget;
+  const targetAccountId = trigger?.dataset?.action === 'reconnect-account'
+    ? (trigger.dataset.id || '')
+    : (trigger?.id === 'oauth-retry' ? (trigger.dataset.targetAccountId || '') : '');
+  const attempt = { popup, targetAccountId, acceptTerms: !targetAccountId && S.loginAcceptTerms === true, epoch: S.epoch, flowId: '', stopped: false, deleted: false, polls: 0, deadline: Date.now() + OAUTH_MAX_WAIT_MS };
+  OAuth.attempt = attempt;
   oauthWaiting(attempt);
+  setOAuthControlsDisabled(true);
   attempt.deadlineTimer = setTimeout(() => oauthFailure(attempt, 'OAUTH_EXPIRED'), OAUTH_MAX_WAIT_MS);
   const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 15000);
   try {
-    const flow = await api('/accounts/login', { method: 'POST', data: { acceptTerms: attempt.acceptTerms }, signal: controller.signal });
+    const flow = await api('/accounts/login', { method: 'POST', data: { acceptTerms: attempt.acceptTerms, ...(attempt.targetAccountId ? { accountId: attempt.targetAccountId } : {}) }, signal: controller.signal });
     if (typeof flow.flowId !== 'string' || !flow.flowId) throw { code: 'INVALID_RESPONSE' };
     attempt.flowId = flow.flowId;
     // Cancel may have happened while POST was in flight: retire the eventual flow without opening Google.
     if (attempt.stopped || attempt.epoch !== S.epoch) { void deleteOAuthFlow(attempt); return; }
+    if (attempt.callbackInput) attempt.callbackInput.disabled = false;
+    if (attempt.callbackSubmit) attempt.callbackSubmit.disabled = false;
     let url; try { url = new URL(flow.authorizationUrl); } catch { throw { code: 'INVALID_RESPONSE' }; }
     const expires = new Date(flow.expiresAt).getTime();
     if (url.origin !== 'https://accounts.google.com' || url.username || url.password || !Number.isFinite(expires)) throw { code: 'INVALID_RESPONSE' };
@@ -2710,7 +2862,7 @@ function makeDemo() {
   ];
   const requests = Array.from({ length: 64 }, (_, i) => ({ id: `req_demo_${String(6400 - i).padStart(5, '0')}`, at: ago(i * 22 + 12), path: i % 4 ? '/v1/chat/completions' : '/v1/responses', model: ['gemini-hydrogen', 'gemini-neon', 'gemini-flash-lite'][i % 3], accountId: i % 5 === 0 ? 'acct_reserve' : i % 2 ? 'acct_primary' : 'acct_secondary', status: i % 17 === 5 ? 429 : i % 23 === 12 ? 502 : 200, durationMs: 360 + ((i * 237 + 103) % 1850) + (i % 9 === 0 ? 900 : 0), errorCode: i % 17 === 5 ? 'RATE_LIMITED' : i % 23 === 12 ? 'UPSTREAM_UNAVAILABLE' : null, toolCalls: i % 6 === 0 ? 1 : 0, continued: false }));
   const sessions = Array.from({ length: 8 }, (_, i) => ({ id: `sess_demo_${String(i + 1).padStart(3, '0')}`, accountId: i % 2 ? 'acct_secondary' : 'acct_primary', turns: [12, 6, 3, 8, 2, 17, 4, 1][i], lastUsedAt: ago(i * 58 + 12), inFlight: i < 3 ? 1 : 0 }));
-  const settings = { host: '127.0.0.1', port: 18989, timeoutMs: 120000, maxConcurrent: 6, maxRequestImages: 24, maxBodyBytes: 4194304, continuation: false, allowRemoteImages: false, mcpEnabled: true, sessionTtlMs: 1800000, maxSessions: 256 };
+  const settings = { host: '127.0.0.1', port: 18989, timeoutMs: 120000, maxConcurrent: 6, maxRequestImages: 24, queueWaitMs: 0, queueMaxPending: 16, downgradeBackoffRetries: 0, prefixCacheEnabled: false, maxBodyBytes: 4194304, continuation: false, allowRemoteImages: false, mcpEnabled: true, nativeYoutubeEnabled: false, sessionTtlMs: 1800000, maxSessions: 256 };
   return syncDemoState({
     version: 'demo', uptimeSeconds: 31384, mode: 'native-direct', toolProtocol: 'prompt', ready: true,
     metrics: { requests: 3132, errors: 20, active: 3, successRate: 99.36, p50Ms: 1248, p95Ms: 2840 },

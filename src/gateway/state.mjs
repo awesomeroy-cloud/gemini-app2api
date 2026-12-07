@@ -72,9 +72,51 @@ export const defaults = Object.freeze({
   continuation: false,
   allowRemoteImages: false,
   mcpEnabled: true,
+  nativeYoutubeEnabled: false,
+  prefixCacheEnabled: false,
+  queueWaitMs: 0,
+  queueMaxPending: 16,
+  downgradeBackoffRetries: 0,
   sessionTtlMs: 3600000,
   maxSessions: 256,
 });
+export function parseNativeYoutubeEnv(raw) {
+  if (raw === undefined || raw === "") return undefined;
+  if (raw === "1") return true;
+  if (raw === "0") return false;
+  throw fault("INVALID_NATIVE_YOUTUBE");
+}
+export function parsePrefixCacheEnv(raw) {
+  if (raw === undefined || raw === "") return undefined;
+  if (raw === "1") return true;
+  if (raw === "0") return false;
+  throw fault("INVALID_PREFIX_CACHE");
+}
+function parseStrictIntEnv(raw, code) {
+  if (raw === undefined || raw === "") return undefined;
+  if (!/^\d+$/.test(raw)) throw fault(code);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n)) throw fault(code);
+  return n;
+}
+export function parseQueueWaitMsEnv(raw) {
+  const n = parseStrictIntEnv(raw, "INVALID_QUEUE_WAIT_MS");
+  if (n === undefined) return undefined;
+  if (n !== 0 && (n < 100 || n > 90000)) throw fault("INVALID_QUEUE_WAIT_MS");
+  return n;
+}
+export function parseQueueMaxPendingEnv(raw) {
+  const n = parseStrictIntEnv(raw, "INVALID_QUEUE_MAX_PENDING");
+  if (n === undefined) return undefined;
+  if (n < 1 || n > 32) throw fault("INVALID_QUEUE_MAX_PENDING");
+  return n;
+}
+export function parseDowngradeBackoffRetriesEnv(raw) {
+  const n = parseStrictIntEnv(raw, "INVALID_DOWNGRADE_BACKOFF_RETRIES");
+  if (n === undefined) return undefined;
+  if (n < 0 || n > 2) throw fault("INVALID_DOWNGRADE_BACKOFF_RETRIES");
+  return n;
+}
 export function validateSettings(input, { partial = false } = {}) {
   if (!input || typeof input !== "object" || Array.isArray(input))
     throw fault("INVALID_SETTINGS");
@@ -85,6 +127,11 @@ export function validateSettings(input, { partial = false } = {}) {
         "continuation",
         "allowRemoteImages",
         "mcpEnabled",
+        "nativeYoutubeEnabled",
+        "prefixCacheEnabled",
+        "queueWaitMs",
+        "queueMaxPending",
+        "downgradeBackoffRetries",
         "sessionTtlMs",
         "maxSessions",
         "maxPromptBytes",
@@ -100,6 +147,8 @@ export function validateSettings(input, { partial = false } = {}) {
     maxBodyBytes: [1024, 256 * 1024 * 1024],
     maxPromptBytes: [0, 16 * 1024 * 1024],
     maxRequestImages: [0, 256],
+    queueMaxPending: [1, 32],
+    downgradeBackoffRetries: [0, 2],
     sessionTtlMs: [1000, 86400000],
     maxSessions: [1, 4096],
   };
@@ -113,8 +162,11 @@ export function validateSettings(input, { partial = false } = {}) {
     } else if (k === "continuation") {
       if (typeof v !== "boolean") throw fault("INVALID_SETTINGS");
       if (v) throw fault("UNSUPPORTED_CONTINUATION");
-    } else if (k === "allowRemoteImages" || k === "mcpEnabled") {
+    } else if (k === "allowRemoteImages" || k === "mcpEnabled" || k === "nativeYoutubeEnabled" || k === "prefixCacheEnabled") {
       if (typeof v !== "boolean") throw fault("INVALID_SETTINGS");
+    } else if (k === "queueWaitMs") {
+      if (!Number.isSafeInteger(v) || (v !== 0 && (v < 100 || v > 90000)))
+        throw fault("INVALID_SETTINGS");
     } else if (!Number.isSafeInteger(v) || v < ranges[k][0] || v > ranges[k][1])
       throw fault("INVALID_SETTINGS");
   }
@@ -436,9 +488,36 @@ export class StateStore {
       path.join(os.homedir(), ".gemini-app2api"),
     adminPassword = process.env.GATEWAY_ADMIN_PASSWORD,
     defaultProfile = DEFAULT_OAUTH_PROFILE,
+    nativeYoutubeDefault = undefined,
+    prefixCacheDefault = undefined,
+    queueWaitMsDefault = undefined,
+    queueMaxPendingDefault = undefined,
+    downgradeBackoffRetriesDefault = undefined,
+    createIfMissing = true,
     flockHelper = null,
   } = {}) {
+    if (nativeYoutubeDefault !== undefined && typeof nativeYoutubeDefault !== "boolean") {
+      throw fault("INVALID_NATIVE_YOUTUBE");
+    }
+    if (prefixCacheDefault !== undefined && typeof prefixCacheDefault !== "boolean") {
+      throw fault("INVALID_PREFIX_CACHE");
+    }
+    if (queueWaitMsDefault !== undefined && (!Number.isSafeInteger(queueWaitMsDefault) || (queueWaitMsDefault !== 0 && (queueWaitMsDefault < 100 || queueWaitMsDefault > 90000)))) {
+      throw fault("INVALID_QUEUE_WAIT_MS");
+    }
+    if (queueMaxPendingDefault !== undefined && (!Number.isSafeInteger(queueMaxPendingDefault) || queueMaxPendingDefault < 1 || queueMaxPendingDefault > 32)) {
+      throw fault("INVALID_QUEUE_MAX_PENDING");
+    }
+    if (downgradeBackoffRetriesDefault !== undefined && (!Number.isSafeInteger(downgradeBackoffRetriesDefault) || downgradeBackoffRetriesDefault < 0 || downgradeBackoffRetriesDefault > 2)) {
+      throw fault("INVALID_DOWNGRADE_BACKOFF_RETRIES");
+    }
+    this.nativeYoutubeDefault = nativeYoutubeDefault;
+    this.prefixCacheDefault = prefixCacheDefault;
+    this.queueWaitMsDefault = queueWaitMsDefault;
+    this.queueMaxPendingDefault = queueMaxPendingDefault;
+    this.downgradeBackoffRetriesDefault = downgradeBackoffRetriesDefault;
     const fallbackProfile = resolveDefaultOAuthProfile(defaultProfile);
+    this._fallbackProfile = fallbackProfile;
     this.directory = path.resolve(directory);
     const configuredPassword = adminPassword === "" ? undefined : adminPassword;
     if (typeof configuredPassword === "string" && !configuredPassword.trim()) throw fault("ADMIN_PASSWORD_MIN_12_CHARS");
@@ -447,6 +526,25 @@ export class StateStore {
       : passwordRecord(configuredPassword);
     this.runtimeAdminRequired = !!this.runtimeAdmin;
     this.file = path.join(this.directory, "state.json");
+    this._checkAncestors();
+    if (createIfMissing) {
+      this._ensureDirectory();
+    } else if (fs.existsSync(this.directory)) {
+      checkFile(this.directory, true);
+    }
+    this.flockHelper = flockHelper;
+    this.lockFd = undefined;
+    this.pidLockIdentity = null;
+    this.locked = false;
+    this.closed = false;
+    if (fs.existsSync(this.file)) {
+      this._loadFromDisk();
+    } else {
+      this.data = this._initialData();
+      if (createIfMissing) this.save();
+    }
+  }
+  _checkAncestors() {
     // Reject symlink ancestors rather than following an untrusted state path.
     let ancestor = this.directory;
     while (!fs.existsSync(ancestor)) {
@@ -461,53 +559,77 @@ export class StateStore {
         if (path.dirname(p) === p) break;
       }
     }
+  }
+  _ensureDirectory() {
+    this._checkAncestors();
     const existedBefore = fs.existsSync(this.directory);
     fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     if (!existedBefore && IS_WIN32) restrictWin32DirectoryAcl(this.directory);
     checkFile(this.directory, true);
-    this.flockHelper = flockHelper;
-    this.lockFd = undefined;
-    this.pidLockIdentity = null;
-    this.locked = false;
-    this.closed = false;
+  }
+  _initialData() {
+    // Leave env-defaulted settings unset in fresh state so startup env vars
+    // act as live defaults until explicitly saved via Admin UI or CLI.
+    const {
+      nativeYoutubeEnabled: _defaultNativeYoutube,
+      prefixCacheEnabled: _defaultPrefixCache,
+      queueWaitMs: _defaultQueueWaitMs,
+      queueMaxPending: _defaultQueueMaxPending,
+      downgradeBackoffRetries: _defaultDowngradeBackoffRetries,
+      ...initialSettings
+    } = defaults;
+    return {
+      version: 1,
+      admin: this.runtimeAdmin,
+      settings: initialSettings,
+      accounts: [],
+      keys: [],
+      profile: this._fallbackProfile ? structuredClone(this._fallbackProfile) : null,
+    };
+  }
+  _loadFromDisk() {
+    checkFile(this.file);
+    const size = fs.statSync(this.file).size;
+    if (size > 4 * 1024 * 1024) throw fault("INVALID_STATE", 503);
+    let loaded;
+    try {
+      loaded = JSON.parse(fs.readFileSync(this.file, "utf8"));
+    } catch {
+      throw fault("INVALID_STATE", 503);
+    }
+    if (
+      loaded.version !== 1 ||
+      !Array.isArray(loaded.accounts) ||
+      !Array.isArray(loaded.keys) ||
+      (loaded.admin !== null && (!loaded.admin?.hash || !loaded.admin?.salt))
+    )
+      throw fault("INVALID_STATE", 503);
+    validateSettings(currentStoredSettings(loaded.settings));
+    if (
+      (loaded.profile === null || loaded.profile === undefined) &&
+      loaded.accounts.length === 0 &&
+      this._fallbackProfile
+    ) {
+      loaded.profile = structuredClone(this._fallbackProfile);
+    }
+    this.data = loaded;
+  }
+  reload() {
     if (fs.existsSync(this.file)) {
-      checkFile(this.file);
-      const size = fs.statSync(this.file).size;
-      if (size > 4 * 1024 * 1024) throw fault("INVALID_STATE", 503);
-      try {
-        this.data = JSON.parse(fs.readFileSync(this.file, "utf8"));
-      } catch {
-        throw fault("INVALID_STATE", 503);
-      }
-      if (
-        this.data.version !== 1 ||
-        !Array.isArray(this.data.accounts) ||
-        !Array.isArray(this.data.keys) ||
-        (this.data.admin !== null && (!this.data.admin?.hash || !this.data.admin?.salt))
-      )
-        throw fault("INVALID_STATE", 503);
-      validateSettings(currentStoredSettings(this.data.settings));
-      if (
-        (this.data.profile === null || this.data.profile === undefined) &&
-        this.data.accounts.length === 0 &&
-        fallbackProfile
-      ) {
-        this.data.profile = structuredClone(fallbackProfile);
-      }
+      this._loadFromDisk();
     } else {
-      this.data = {
-        version: 1,
-        admin: this.runtimeAdmin,
-        settings: { ...defaults },
-        accounts: [],
-        keys: [],
-        profile: fallbackProfile ? structuredClone(fallbackProfile) : null,
-      };
+      this.data = this._initialData();
+    }
+    return this.data;
+  }
+  ensureInitialized() {
+    if (!fs.existsSync(this.file)) {
       this.save();
     }
   }
   lock() {
     if (this.locked) throw fault("STATE_IN_USE", 503);
+    if (!fs.existsSync(this.directory)) this._ensureDirectory();
     if (IS_WIN32) {
       checkFile(this.directory, true);
       const acquired = tryAcquireWin32KernelLock(this.directory);
@@ -695,6 +817,7 @@ export class StateStore {
       `.state-${crypto.randomBytes(12).toString("hex")}.tmp`,
     );
     let fd;
+    let committed = false;
     try {
       fd = fs.openSync(temp, "wx", 0o600);
       fs.writeFileSync(fd, JSON.stringify(this.data));
@@ -703,8 +826,10 @@ export class StateStore {
       fd = undefined;
       if (IS_WIN32) {
         renameWithWin32Retry(temp, this.file);
+        committed = true;
       } else {
         fs.renameSync(temp, this.file);
+        committed = true;
         const dir = fs.openSync(this.directory, "r");
         try {
           fs.fsyncSync(dir);
@@ -712,6 +837,11 @@ export class StateStore {
           fs.closeSync(dir);
         }
       }
+    } catch (err) {
+      if (committed && err && typeof err === "object") {
+        err.stateCommitted = true;
+      }
+      throw err;
     } finally {
       if (fd !== undefined) {
         try { fs.closeSync(fd); } catch {}
@@ -742,12 +872,44 @@ export class StateStore {
     this.save();
   }
   settings() {
-    return { ...defaults, ...currentStoredSettings(this.data.settings) };
+    const mergedDefaults = {
+      ...defaults,
+      ...(this.nativeYoutubeDefault !== undefined ? { nativeYoutubeEnabled: this.nativeYoutubeDefault } : {}),
+      ...(this.prefixCacheDefault !== undefined ? { prefixCacheEnabled: this.prefixCacheDefault } : {}),
+      ...(this.queueWaitMsDefault !== undefined ? { queueWaitMs: this.queueWaitMsDefault } : {}),
+      ...(this.queueMaxPendingDefault !== undefined ? { queueMaxPending: this.queueMaxPendingDefault } : {}),
+      ...(this.downgradeBackoffRetriesDefault !== undefined ? { downgradeBackoffRetries: this.downgradeBackoffRetriesDefault } : {}),
+    };
+    return { ...mergedDefaults, ...currentStoredSettings(this.data.settings) };
+  }
+  nativeYoutubeSource() {
+    if (Object.hasOwn(this.data.settings || {}, "nativeYoutubeEnabled")) return "state";
+    if (this.nativeYoutubeDefault !== undefined) return "env";
+    return "default";
+  }
+  clearNativeYoutubeOverride() {
+    if (this.data.settings && Object.hasOwn(this.data.settings, "nativeYoutubeEnabled")) {
+      const prev = { ...this.data.settings };
+      delete this.data.settings.nativeYoutubeEnabled;
+      try {
+        this.save();
+      } catch (err) {
+        if (!err?.stateCommitted) this.data.settings = prev;
+        throw err;
+      }
+    }
+    return this.settings();
   }
   updateSettings(value) {
     validateSettings(value, { partial: true });
+    const prev = { ...this.data.settings };
     this.data.settings = { ...this.data.settings, ...value };
-    this.save();
+    try {
+      this.save();
+    } catch (err) {
+      if (!err?.stateCommitted) this.data.settings = prev;
+      throw err;
+    }
     return this.settings();
   }
   createKey(label) {

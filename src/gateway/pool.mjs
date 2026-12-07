@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { fault } from "./state.mjs";
 import { normalizeRoutingAccountIds } from './routing-policy.mjs';
-import { isExplicitQuotaFailure } from './quota-failover.mjs';
+import { isExplicitQuotaFailure, isTransientQuotaDowngrade } from './quota-failover.mjs';
 import { isVerifiedEmptyResponse } from './output-recovery.mjs';
 import { TOOL_ERRORS, automaticRecoveryKind } from './automatic-recovery.mjs';
 import { ACCOUNT_MODELS, isProviderRejection, modelRoutingAllowed } from "./provider-state.mjs";
@@ -41,10 +41,23 @@ export function classifyFailure(error) {
   return "other";
 }
 
+export const DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS = Object.freeze([4000, 9000]);
+export const MAX_DOWNGRADE_BACKOFF_RETRIES = 2;
+const DEFAULT_DOWNGRADE_BACKOFF_JITTER = 0.15;
+const MIN_DEADLINE_HEADROOM_MS = 5000;
+
+function computeBackoffDelayMs(attemptIndex, scheduleMs, jitter, random = Math.random) {
+  const base = scheduleMs[Math.min(attemptIndex, scheduleMs.length - 1)] ?? 4000;
+  if (!Number.isFinite(base) || base <= 0) return 0;
+  if (!Number.isFinite(jitter) || jitter <= 0) return Math.round(base);
+  const factor = 1 + (random() * 2 - 1) * jitter;
+  return Math.max(1, Math.round(base * factor));
+}
+
 /** Pure gateway retry planner. Separates account/session bookkeeping in AccountPool
  * from budget/policy decisions while preserving overlapping retry counters. */
 export function planRetry(failure, ledger, policy, availability) {
-  const { error, kind, rawAutomaticKind, verifiedEmpty, explicitQuota } = failure;
+  const { error, kind, rawAutomaticKind, verifiedEmpty, explicitQuota, transientQuotaDowngrade = isTransientQuotaDowngrade(error) } = failure;
   if (error?.responseStarted === true) return { action: 'stop' };
   const isToolError = TOOL_ERRORS.has(error?.code);
   const toolProtocolCapped = isToolError && ledger.toolProtocolRecoveries >= 2;
@@ -52,6 +65,15 @@ export function planRetry(failure, ledger, policy, availability) {
     ? rawAutomaticKind
     : null;
   const quotaRetry = (policy.allowQuotaFailover || policy.allowAutomaticRecovery) && explicitQuota;
+  const downgradeBackoffLimit = Number.isInteger(policy.downgradeBackoffRetries) && policy.downgradeBackoffRetries > 0
+    ? Math.min(MAX_DOWNGRADE_BACKOFF_RETRIES, policy.downgradeBackoffRetries)
+    : 0;
+  const usedDowngradeBackoffs = ledger.downgradeBackoffRetries ?? 0;
+  const downgradeBackoff =
+    policy.allowFailover !== false &&
+    downgradeBackoffLimit > 0 &&
+    transientQuotaDowngrade &&
+    usedDowngradeBackoffs < downgradeBackoffLimit;
   const emptyRetry = policy.allowEmptyResponseFailover && verifiedEmpty && ledger.emptyRecoveries === 0;
   // A turn interrupted before showing usable output may be replaced once without splicing,
   // except on terminal refusal/auth/precondition/downgrade or unpermitted quota failures.
@@ -67,9 +89,10 @@ export function planRetry(failure, ledger, policy, availability) {
     ledger.shortOutputRecoveries === 0;
   const generalRetry = policy.allowFailover && ['quota', 'transient'].includes(kind) && ledger.attempt + 1 < 3;
   const quotaFailuresDelta = quotaRetry ? 1 : 0;
+  const downgradeBackoffDelta = downgradeBackoff && !availability.hasAlternative ? 1 : 0;
   if (
-    !(automaticKind || quotaRetry || emptyRetry || generalRetry || shortOutputRetry) ||
-    ledger.attempt + 1 >= ledger.maxAttempts + ledger.quotaFailures + quotaFailuresDelta
+    !(automaticKind || quotaRetry || emptyRetry || generalRetry || shortOutputRetry || downgradeBackoff) ||
+    ledger.attempt + 1 >= ledger.maxAttempts + ledger.quotaFailures + quotaFailuresDelta + usedDowngradeBackoffs + downgradeBackoffDelta
   ) {
     return { action: 'stop', quotaFailuresDelta };
   }
@@ -78,8 +101,9 @@ export function planRetry(failure, ledger, policy, availability) {
     emptyRecoveries: emptyRetry ? 1 : 0,
     shortOutputRecoveries: shortOutputRetry ? 1 : 0,
     toolProtocolRecoveries: (automaticKind === 'tool_protocol' || (isToolError && shortOutputRetry)) ? 1 : 0,
+    downgradeBackoffRetries: downgradeBackoffDelta,
   };
-  const reason = automaticKind ?? (emptyRetry ? 'empty_response' : shortOutputRetry ? 'short_output' : kind);
+  const reason = automaticKind ?? (emptyRetry ? 'empty_response' : shortOutputRetry ? 'short_output' : (downgradeBackoff && !availability.hasAlternative ? 'quota_downgrade_backoff' : kind));
   const nextRecoveryCode = (automaticKind === 'tool_protocol' || automaticKind === 'structured_output') ? error.code : undefined;
   const nextRecoveryReason = (automaticKind === 'tool_protocol' || automaticKind === 'structured_output')
     ? (error.toolProtocolReason ?? error.nativeEvidence?.toolProtocolReason ?? null)
@@ -87,12 +111,31 @@ export function planRetry(failure, ledger, policy, availability) {
   const metadata = {
     reason,
     quotaFailover: quotaRetry,
+    quotaDowngradeBackoff: downgradeBackoff && !availability.hasAlternative,
     emptyRecovery: emptyRetry,
     shortOutputRecovery: shortOutputRetry,
     automaticRecovery: Boolean(automaticKind),
   };
   if (availability.hasAlternative) {
     return { action: 'try_alternative', budgetDelta, metadata, nextRecoveryCode, nextRecoveryReason, delayMs: 0 };
+  }
+  if (downgradeBackoff) {
+    const schedule = Array.isArray(policy.downgradeBackoffScheduleMs) && policy.downgradeBackoffScheduleMs.length > 0
+      ? policy.downgradeBackoffScheduleMs
+      : DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS;
+    const jitter = Number.isFinite(policy.downgradeBackoffJitter)
+      ? policy.downgradeBackoffJitter
+      : DEFAULT_DOWNGRADE_BACKOFF_JITTER;
+    const delayMs = computeBackoffDelayMs(usedDowngradeBackoffs, schedule, jitter, policy.random ?? Math.random);
+    return {
+      action: 'retry_same',
+      isDowngradeBackoff: true,
+      budgetDelta,
+      metadata,
+      nextRecoveryCode,
+      nextRecoveryReason,
+      delayMs,
+    };
   }
   const canRetrySameAccount =
     policy.allowAutomaticRecovery &&
@@ -105,17 +148,23 @@ export function planRetry(failure, ledger, policy, availability) {
   const delayMs = automaticKind === 'transport' && policy.sameAccountRetryDelayMs > 0
     ? policy.sameAccountRetryDelayMs
     : 0;
-  return { action: 'retry_same', budgetDelta, metadata, nextRecoveryCode, nextRecoveryReason, delayMs };
+  return { action: 'retry_same', isDowngradeBackoff: false, budgetDelta, metadata, nextRecoveryCode, nextRecoveryReason, delayMs };
 }
 export class AccountPool {
   #routingAccountIds;
   #telemetry;
+  #pacing = new Map();
   constructor(accounts, {
     settings = () => ({ maxSessions: 256, sessionTtlMs: 3600000 }),
     now = Date.now, allowFailover = true, allowQuotaFailover = false,
     allowEmptyResponseFailover = false, allowAutomaticRecovery = false,
     sameAccountRetryDelayMs = 250,
-    routingAccountIds = null, onFailover = () => {},
+    downgradeBackoffRetries = 0,
+    getDowngradeBackoffRetries = null,
+    downgradeBackoffScheduleMs = DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS,
+    downgradeBackoffJitter = DEFAULT_DOWNGRADE_BACKOFF_JITTER,
+    random = Math.random,
+    routingAccountIds = null, onFailover = () => {}, onCapacityChange = () => {},
   } = {}) {
     this.accounts = accounts;
     this.settings = settings;
@@ -125,7 +174,21 @@ export class AccountPool {
     this.allowEmptyResponseFailover = allowEmptyResponseFailover === true;
     this.allowAutomaticRecovery = allowAutomaticRecovery === true;
     this.sameAccountRetryDelayMs = Number.isInteger(sameAccountRetryDelayMs) && sameAccountRetryDelayMs >= 0 ? sameAccountRetryDelayMs : 250;
+    this.#staticDowngradeBackoffRetries = Number.isInteger(downgradeBackoffRetries) && downgradeBackoffRetries >= 0
+      ? Math.min(MAX_DOWNGRADE_BACKOFF_RETRIES, downgradeBackoffRetries)
+      : 0;
+    this.#getDowngradeBackoffRetries = typeof getDowngradeBackoffRetries === "function"
+      ? getDowngradeBackoffRetries
+      : null;
+    this.downgradeBackoffScheduleMs = Array.isArray(downgradeBackoffScheduleMs) && downgradeBackoffScheduleMs.length > 0
+      ? [...downgradeBackoffScheduleMs]
+      : [...DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS];
+    this.downgradeBackoffJitter = Number.isFinite(downgradeBackoffJitter) && downgradeBackoffJitter >= 0
+      ? downgradeBackoffJitter
+      : DEFAULT_DOWNGRADE_BACKOFF_JITTER;
+    this.random = random;
     this.onFailover = onFailover;
+    this.onCapacityChange = onCapacityChange;
     const ids = normalizeRoutingAccountIds(routingAccountIds);
     this.#routingAccountIds = ids === null ? null : new Set(ids);
     this.#telemetry = new ModelTelemetry({ now: this.now });
@@ -133,6 +196,12 @@ export class AccountPool {
     this.runtime = new Map();
     this.failovers = [];
     this.cursor = 0;
+  }
+  #staticDowngradeBackoffRetries = 0;
+  #getDowngradeBackoffRetries = null;
+  get downgradeBackoffRetries() {
+    const raw = this.#getDowngradeBackoffRetries ? this.#getDowngradeBackoffRetries() : this.#staticDowngradeBackoffRetries;
+    return Number.isInteger(raw) && raw >= 0 ? Math.min(MAX_DOWNGRADE_BACKOFF_RETRIES, raw) : 0;
   }
   routingAllowed(id) { return this.#routingAccountIds === null || this.#routingAccountIds.has(id); }
   routingPolicy() {
@@ -145,10 +214,110 @@ export class AccountPool {
     if (!this.runtime.has(id)) this.runtime.set(id, { inFlight: 0, requests: 0, failures: 0, lastUsedAt: null });
     return this.runtime.get(id);
   }
+  #pacingKey(accountId, model) {
+    return `${accountId}\0${canonicalModel(model)}`;
+  }
+  #isPaced(accountId, model, now = this.now()) {
+    if (this.#pacing.size === 0) return false;
+    const key = this.#pacingKey(accountId, model);
+    const entry = this.#pacing.get(key);
+    if (!entry) return false;
+    if (now >= entry.until) {
+      clearTimeout(entry.timer);
+      this.#pacing.delete(key);
+      return false;
+    }
+    return true;
+  }
+  #setPacing(accountId, model, delayMs) {
+    if (!Number.isFinite(delayMs) || delayMs <= 0) return;
+    const key = this.#pacingKey(accountId, model);
+    const until = this.now() + delayMs;
+    const existing = this.#pacing.get(key);
+    if (existing && existing.until >= until) return;
+    if (existing) clearTimeout(existing.timer);
+    const entry = { until, timer: null };
+    entry.timer = setTimeout(() => {
+      if (this.#pacing.get(key) === entry) {
+        this.#pacing.delete(key);
+        this.onCapacityChange();
+      }
+    }, delayMs);
+    entry.timer.unref?.();
+    this.#pacing.set(key, entry);
+  }
+  #clearPacingForAccount(accountId) {
+    const prefix = `${accountId}\0`;
+    for (const [key, entry] of this.#pacing) {
+      if (key.startsWith(prefix)) {
+        clearTimeout(entry.timer);
+        this.#pacing.delete(key);
+      }
+    }
+  }
+  close() {
+    for (const entry of this.#pacing.values()) clearTimeout(entry.timer);
+    this.#pacing.clear();
+  }
+  #isStructurallyEligible(account, model) {
+    return this.routingAllowed(account.id) && account.enabled && account.status === "ready" && modelRoutingAllowed(account, model);
+  }
+  hasEligibleAccount(model = "gemini-neon") {
+    model = canonicalModel(model);
+    if (!ACCOUNT_MODELS.includes(model)) return false;
+    return this.accounts.list().some(a => this.#isStructurallyEligible(a, model));
+  }
   available(model = "gemini-neon") {
     model = canonicalModel(model);
     if (!ACCOUNT_MODELS.includes(model)) return [];
-    return this.accounts.list().filter(a => this.routingAllowed(a.id) && a.enabled && a.status === "ready" && this.stats(a.id).inFlight < 2 && modelRoutingAllowed(a, model));
+    const now = this.now();
+    return this.accounts.list().filter(a => this.#isStructurallyEligible(a, model) && this.stats(a.id).inFlight < 2 && !this.#isPaced(a.id, model, now));
+  }
+  #selectAccount(choices, { preferredAccountId = null, avoidAccountId = null } = {}) {
+    if (!choices.length) return null;
+    let candidates = choices;
+    if (avoidAccountId) {
+      const alternatives = candidates.filter(a => a.id !== avoidAccountId);
+      if (alternatives.length) candidates = alternatives;
+    }
+    const pinned = preferredAccountId ? candidates.find(a => a.id === preferredAccountId) : null;
+    return pinned ?? candidates[this.cursor++ % candidates.length];
+  }
+  selectionHintFor(owner, sessionId, model = "gemini-neon") {
+    if (typeof owner !== "string" || !owner || typeof sessionId !== "string" || !sessionId) return null;
+    const session = this.sessions.get(keyOf(owner, sessionId));
+    if (!session) return null;
+    if (!session.inFlight && this.now() - session.lastUsedAt > this.settings().sessionTtlMs) return null;
+    const targetModel = canonicalModel(model);
+    const avoidAccountId = session.lastFailure?.model === targetModel ? session.lastFailure.accountId : null;
+    return { preferredAccountId: session.accountId ?? null, avoidAccountId };
+  }
+  reserveSlot(model = "gemini-neon", selectionHint = null) {
+    model = canonicalModel(model);
+    const choices = this.available(model);
+    const hint = typeof selectionHint === "string"
+      ? { preferredAccountId: selectionHint, avoidAccountId: null }
+      : (selectionHint ?? {});
+    const account = this.#selectAccount(choices, hint);
+    if (!account) return null;
+    const stat = this.stats(account.id);
+    stat.inFlight++;
+    let adopted = false;
+    let released = false;
+    return {
+      accountId: account.id,
+      model,
+      adopt: () => {
+        if (adopted || released) return false;
+        adopted = true;
+        return true;
+      },
+      release: () => {
+        if (adopted || released) return;
+        released = true;
+        this.#releaseAccount(account.id, stat);
+      },
+    };
   }
   snapshotAccounts() {
     return this.accounts.list().map(a => {
@@ -186,8 +355,10 @@ export class AccountPool {
     // Deleting configuration never cancels an already accepted request. Retain
     // its counter until that request releases it, but remove future affinity.
     for (const session of this.sessions.values()) if (session.accountId === id) { session.accountId = null; session.lastFailure = null; }
+    this.#clearPacingForAccount(id);
     if (!this.runtime.get(id)?.inFlight) this.runtime.delete(id);
     this.#telemetry.forgetAccount(id);
+    this.onCapacityChange();
   }
   #releaseAccount(id, stat) {
     stat.inFlight--;
@@ -195,6 +366,7 @@ export class AccountPool {
       this.runtime.delete(id);
       this.#telemetry.forgetAccount(id);
     }
+    this.onCapacityChange();
   }
   async runTest(accountId, { model, signal }, execute) {
     model = canonicalModel(model);
@@ -221,11 +393,20 @@ export class AccountPool {
       throw error;
     } finally { this.#releaseAccount(accountId, stat); }
   }
-  async run({ owner, sessionId, signal, model = "gemini-neon" }, execute) {
+  async run({ owner, sessionId, signal, model = "gemini-neon", reservation = null, deadlineAt = null, preferredAccountId = null }, execute) {
     model = canonicalModel(model);
-    if (!ACCOUNT_MODELS.includes(model)) throw fault("UNSUPPORTED_MODEL");
-    if (typeof owner !== "string" || !owner) throw fault("INVALID_OWNER", 401);
-    if (sessionId !== undefined && (typeof sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId))) throw fault("INVALID_SESSION_ID");
+    if (!ACCOUNT_MODELS.includes(model)) {
+      reservation?.release();
+      throw fault("UNSUPPORTED_MODEL");
+    }
+    if (typeof owner !== "string" || !owner) {
+      reservation?.release();
+      throw fault("INVALID_OWNER", 401);
+    }
+    if (sessionId !== undefined && (typeof sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(sessionId))) {
+      reservation?.release();
+      throw fault("INVALID_SESSION_ID");
+    }
     const id = sessionId ?? crypto.randomUUID(), key = sessionId !== undefined ? keyOf(owner, sessionId) : null;
     let session = key !== null ? this.sessions.get(key) : null;
     if (session && !session.inFlight && this.now() - session.lastUsedAt > this.settings().sessionTtlMs) { this.sessions.delete(key); session = null; }
@@ -234,7 +415,9 @@ export class AccountPool {
       this.sessions.set(key, session);
     }
     if (!session) {
-      if (key !== null) this.prune();
+      if (key !== null) {
+        try { this.prune(); } catch (err) { reservation?.release(); throw err; }
+      }
       session = { id: "ses_" + crypto.randomBytes(10).toString("hex"), owner, accountId: null, model: null, lastFailure: null,
         turns: 0, lastUsedAt: this.now(), inFlight: false, activeRequests: 0, requestSequence: 0, outcomeSequence: 0 };
       if (key !== null) this.sessions.set(key, session);
@@ -243,35 +426,114 @@ export class AccountPool {
     session.activeRequests++; session.inFlight = true;
     // Affinity is a per-request preference. Concurrent requests do not mutate
     // each other's route or require a single request to own the session.
-    const preferredId = session.accountId, previousModel = session.model, remembered = session.lastFailure;
+    const preferredId = preferredAccountId || session.accountId, previousModel = session.model, remembered = session.lastFailure;
     const tried = new Set();
-    let previous = null, emptyRecoveries = 0, shortOutputRecoveries = 0, toolProtocolRecoveries = 0, sameAccountRetries = 0, sameAccountRetryId = null, retryDelayMs = 0, formatRecoveryCode = null, formatRecoveryReason = null, quotaFailures = 0, outcome = null;
+    let previous = null, emptyRecoveries = 0, shortOutputRecoveries = 0, toolProtocolRecoveries = 0, sameAccountRetries = 0, downgradeBackoffRetries = 0, sameAccountRetryId = null, retryDelayMs = 0, formatRecoveryCode = null, formatRecoveryReason = null, quotaFailures = 0, outcome = null;
+    let heldSlot = null;
+    let pendingDowngradeError = null;
     const maxAttempts = this.allowAutomaticRecovery || this.allowQuotaFailover || this.allowEmptyResponseFailover ? 4 : 3;
     try {
-      if (signal?.aborted) throw fault('REQUEST_CANCELLED', 499);
+      if (signal?.aborted) {
+        reservation?.release();
+        throw fault('REQUEST_CANCELLED', 499);
+      }
       const boundaryRecovery = remembered?.model === model ? remembered : null;
-      for (let attempt = 0; attempt < maxAttempts + quotaFailures; attempt++) {
+      for (let attempt = 0; attempt < maxAttempts + quotaFailures + downgradeBackoffRetries; attempt++) {
         if (retryDelayMs > 0) {
           const delay = retryDelayMs;
           retryDelayMs = 0;
-          await sleepWithAbort(delay, signal);
+          try {
+            await sleepWithAbort(delay, signal);
+          } catch (sleepError) {
+            if (heldSlot) {
+              const slot = heldSlot;
+              heldSlot = null;
+              this.#releaseAccount(slot.accountId, slot.stat);
+            }
+            if (signal?.reason?.code === 'REQUEST_DEADLINE' && pendingDowngradeError) {
+              throw pendingDowngradeError;
+            }
+            throw sleepError;
+          }
         }
-        if (signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
-        let choices = this.available(model).filter(a => !tried.has(a.id));
-        if (!choices.length && sameAccountRetryId) {
-          choices = this.available(model).filter(a => a.id === sameAccountRetryId);
-          sameAccountRetryId = null;
+        if (signal?.aborted) {
+          if (heldSlot) {
+            const slot = heldSlot;
+            heldSlot = null;
+            this.#releaseAccount(slot.accountId, slot.stat);
+          }
+          if (signal?.reason?.code === 'REQUEST_DEADLINE' && pendingDowngradeError) {
+            throw pendingDowngradeError;
+          }
+          throw fault("REQUEST_CANCELLED", 499);
         }
+        let account = null;
+        let stat = null;
+        let preReserved = false;
         const carried = attempt === 0 ? boundaryRecovery : null;
-        if (carried) {
-          const alternatives = choices.filter(a => a.id !== carried.accountId);
-          if (alternatives.length) choices = alternatives;
+
+        if (attempt === 0 && reservation) {
+          const candidate = this.accounts.list().find(a => a.id === reservation.accountId);
+          if (candidate && this.#isStructurallyEligible(candidate, model) && reservation.adopt()) {
+            account = candidate;
+            stat = this.stats(account.id);
+            preReserved = true;
+          } else {
+            reservation.release();
+          }
+          reservation = null;
         }
-        const pinned = choices.find(a => a.id === preferredId);
-        const account = pinned ?? choices[this.cursor++ % Math.max(1, choices.length)];
-        if (!account) throw fault("NO_AVAILABLE_ACCOUNTS", 503);
-        const stat = this.stats(account.id);
-        tried.add(account.id); stat.inFlight++; stat.requests++; stat.lastUsedAt = this.now();
+
+        if (!account && heldSlot) {
+          const alternatives = this.available(model).filter(a => !tried.has(a.id));
+          if (alternatives.length > 0) {
+            // Atomically claim the alternative account's slot BEFORE releasing heldSlot
+            // (releasing triggers admission.pump() synchronously, which could otherwise
+            // take the alternative's last slot and push its inFlight past 2).
+            const alt = this.#selectAccount(alternatives);
+            const altStat = this.stats(alt.id);
+            altStat.inFlight++;
+            account = alt;
+            stat = altStat;
+            preReserved = true;
+            const slot = heldSlot;
+            heldSlot = null;
+            this.#releaseAccount(slot.accountId, slot.stat);
+          } else {
+            const candidate = this.accounts.list().find(a => a.id === heldSlot.accountId);
+            if (candidate && this.#isStructurallyEligible(candidate, model)) {
+              account = candidate;
+              stat = heldSlot.stat;
+              preReserved = true;
+              heldSlot = null;
+            } else {
+              const slot = heldSlot;
+              heldSlot = null;
+              this.#releaseAccount(slot.accountId, slot.stat);
+              if (pendingDowngradeError) throw pendingDowngradeError;
+            }
+          }
+        }
+
+        if (!account) {
+          let choices = this.available(model).filter(a => !tried.has(a.id));
+          if (!choices.length && sameAccountRetryId) {
+            choices = this.available(model).filter(a => a.id === sameAccountRetryId);
+            sameAccountRetryId = null;
+          }
+          account = this.#selectAccount(choices, {
+            preferredAccountId: preferredId,
+            avoidAccountId: carried?.accountId ?? null,
+          });
+        }
+        if (!account) {
+          if (pendingDowngradeError) throw pendingDowngradeError;
+          throw fault("NO_AVAILABLE_ACCOUNTS", 503);
+        }
+        stat ??= this.stats(account.id);
+        tried.add(account.id);
+        if (!preReserved) stat.inFlight++;
+        stat.requests++; stat.lastUsedAt = this.now();
         this.#telemetry.start(account.id, model, { isRetry: attempt > 0 });
         if (!previous && preferredId && preferredId !== account.id) previous = { id: preferredId,
           reason: previousModel && previousModel !== model ? 'requested_model_changed' : carried?.kind ?? 'account_unavailable' };
@@ -279,6 +541,7 @@ export class AccountPool {
           const event = { at: this.now(), sessionId: session.id, from: previous.id, to: account.id, reason: previous.reason };
           this.failovers.unshift(event); this.failovers.length = Math.min(100, this.failovers.length); this.onFailover(event);
         }
+        let keepSlotForBackoff = false;
         try {
           const result = await execute(account.id, { owner, sessionId: sessionId ?? null, responseSessionId: id, signal,
             failover: previous !== null, failoverReason: previous?.reason ?? null, recoveryCode: formatRecoveryCode, recoveryReason: formatRecoveryReason });
@@ -308,14 +571,25 @@ export class AccountPool {
           };
           const hasAlternative = this.available(model).some(a => !tried.has(a.id));
           const decision = planRetry(
-            { error, kind, rawAutomaticKind, verifiedEmpty: isVerifiedEmptyResponse(error, model), explicitQuota: isExplicitQuotaFailure(error) },
-            { attempt, maxAttempts, quotaFailures, emptyRecoveries, shortOutputRecoveries, toolProtocolRecoveries, sameAccountRetries, triedCount: tried.size },
+            {
+              error,
+              kind,
+              rawAutomaticKind,
+              verifiedEmpty: isVerifiedEmptyResponse(error, model),
+              explicitQuota: isExplicitQuotaFailure(error),
+              transientQuotaDowngrade: isTransientQuotaDowngrade(error),
+            },
+            { attempt, maxAttempts, quotaFailures, emptyRecoveries, shortOutputRecoveries, toolProtocolRecoveries, sameAccountRetries, downgradeBackoffRetries, triedCount: tried.size },
             {
               allowFailover: this.allowFailover,
               allowQuotaFailover: this.allowQuotaFailover,
               allowEmptyResponseFailover: this.allowEmptyResponseFailover,
               allowAutomaticRecovery: this.allowAutomaticRecovery,
               sameAccountRetryDelayMs: this.sameAccountRetryDelayMs,
+              downgradeBackoffRetries: this.downgradeBackoffRetries,
+              downgradeBackoffScheduleMs: this.downgradeBackoffScheduleMs,
+              downgradeBackoffJitter: this.downgradeBackoffJitter,
+              random: this.random,
             },
             { hasAlternative },
           );
@@ -323,24 +597,49 @@ export class AccountPool {
             quotaFailures += decision.quotaFailuresDelta ?? 0;
             throw error;
           }
+          if (decision.action === 'retry_same' && decision.isDowngradeBackoff) {
+            // Do not sleep into a guaranteed REQUEST_DEADLINE (which would turn a
+            // retryable 429 into terminal 422 GENERATION_FAILED). Surface 429 now.
+            if (Number.isFinite(deadlineAt) && (deadlineAt - this.now()) <= decision.delayMs + MIN_DEADLINE_HEADROOM_MS) {
+              throw error;
+            }
+            // Record short in-memory pacing BEFORE any other slot can jump in, and hold
+            // this attempt's slot across sleepWithAbort to eliminate slot stealing.
+            this.#setPacing(account.id, model, decision.delayMs);
+            keepSlotForBackoff = true;
+            heldSlot = { accountId: account.id, stat };
+            pendingDowngradeError = error;
+          }
           quotaFailures += decision.budgetDelta.quotaFailures;
           emptyRecoveries += decision.budgetDelta.emptyRecoveries;
           shortOutputRecoveries += decision.budgetDelta.shortOutputRecoveries;
           toolProtocolRecoveries += decision.budgetDelta.toolProtocolRecoveries;
+          downgradeBackoffRetries += decision.budgetDelta.downgradeBackoffRetries ?? 0;
           if (decision.nextRecoveryCode !== undefined) {
             formatRecoveryCode = decision.nextRecoveryCode;
             formatRecoveryReason = decision.nextRecoveryReason ?? null;
           }
           previous = { id: account.id, ...decision.metadata };
           if (decision.action === 'retry_same') {
-            sameAccountRetries++;
-            sameAccountRetryId = account.id;
+            if (!decision.isDowngradeBackoff) {
+              sameAccountRetries++;
+              sameAccountRetryId = account.id;
+            }
             if (decision.delayMs > 0) retryDelayMs = decision.delayMs;
           }
-        } finally { this.#releaseAccount(account.id, stat); }
+        } finally {
+          if (!keepSlotForBackoff) this.#releaseAccount(account.id, stat);
+        }
       }
+      if (pendingDowngradeError) throw pendingDowngradeError;
       throw fault("NO_AVAILABLE_ACCOUNTS", 503);
     } finally {
+      if (reservation) reservation.release();
+      if (heldSlot) {
+        const slot = heldSlot;
+        heldSlot = null;
+        this.#releaseAccount(slot.accountId, slot.stat);
+      }
       // Newer requests' outcomes win; an older completion cannot restore an old
       // account/failure hint. This is bookkeeping, never an admission condition.
       if (outcome && sequence >= session.outcomeSequence) {

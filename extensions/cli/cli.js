@@ -39,6 +39,8 @@ const USAGE_ERROR_CODES = new Set([
   'INVALID_THINKING_LEVEL',
   'INVALID_ARGUMENTS',
   'INVALID_RESPONSE_FORMAT',
+  'INVALID_YOUTUBE_URL',
+  'UNSUPPORTED_NATIVE_YOUTUBE_MODE',
 ]);
 
 function readCliVersion() {
@@ -52,7 +54,7 @@ function readCliVersion() {
       // Try fallback manifest path.
     }
   }
-  return '0.1.1';
+  return '0.1.5';
 }
 
 export const CLI_VERSION = readCliVersion();
@@ -63,6 +65,7 @@ Zero-dependency one-shot Google Gemini CLI over native HTTP/2
 Usage:
   gemini-app ask [options] [prompt...]     Ask Gemini (supports piped stdin and images)
   gemini-app search [options] [query...]   Google Search-grounded query with citations
+  gemini-app youtube [options] <url> [prompt...]  Watch & analyze a public YouTube video
   gemini-app quota [--json]                Check subscription tier and remaining quota
   gemini-app models [--json]               List available Gemini models and context windows
   gemini-app login [--remote] [--accept-terms]  Sign in to Google Gemini via OAuth
@@ -95,6 +98,15 @@ Options for \`search\`:
       --no-sources         Omit Markdown ### Sources section in text output
   -o, --output <path>      Write final response to a file instead of stdout
       --json               Emit structured JSON output with parsed sources
+      --timeout <seconds>  Overall timeout in seconds (1..600, default: 180)
+
+Options for \`youtube\`:
+  -m, --model <id>         gemini-hydrogen (default, fast) or gemini-neon (level 2)
+  -t, --thinking <level>   0..2 or off|none|minimal|low|medium|high|xhigh (default: 1 on Hydrogen, 2 on Neon)
+  -s, --system <text>      Optional formatting or conciseness instructions
+      --system-file <path> Read system instructions from a local file (max 512 KiB)
+  -o, --output <path>      Write final response to a file instead of stdout
+      --json               Emit structured JSON output with cleanup metadata
       --timeout <seconds>  Overall timeout in seconds (1..600, default: 180)
 
 Environment variables:
@@ -443,6 +455,7 @@ function parseCommandArgs(command, rawArgs) {
       'output', 'timeout',
     ]),
     search: new Set(['help', 'json', 'noSources', 'system', 'systemFile', 'output', 'timeout']),
+    youtube: new Set(['help', 'json', 'model', 'thinking', 'system', 'systemFile', 'output', 'timeout']),
     quota: new Set(['help', 'json', 'timeout']),
     models: new Set(['help', 'json']),
     login: new Set(['help', 'remote', 'acceptTerms']),
@@ -664,7 +677,7 @@ export async function runGeminiCli(
 
   const command = args.shift();
   const wantsJsonEarly = args.includes('--json');
-  const knownCommands = new Set(['ask', 'search', 'quota', 'models', 'login', 'status', 'logout']);
+  const knownCommands = new Set(['ask', 'search', 'youtube', 'quota', 'models', 'login', 'status', 'logout']);
   if (!knownCommands.has(command)) {
     emitCliError(
       stderr,
@@ -702,6 +715,7 @@ export async function runGeminiCli(
         authManager: auth,
         clientLabel: CLI_AUTH_OWNER,
         loginCommand: 'npx gemini-app-cli login',
+        enableYoutube: true,
       });
 
     if (command === 'models') {
@@ -1002,6 +1016,84 @@ export async function runGeminiCli(
 
       const sourcesMd = parsed.noSources ? '' : formatMcpCitationsMarkdown(result.annotations);
       const rendered = (result.content || '') + sourcesMd;
+      const finalOut = rendered && !rendered.endsWith('\n') ? `${rendered}\n` : rendered;
+      if (parsed.output) {
+        writeOutputFileSafe(parsed.output, finalOut);
+      } else if (finalOut) {
+        stdout.write(finalOut);
+      }
+      return 0;
+    }
+
+    if (command === 'youtube') {
+      const urlArg = parsed.positionals[0]?.trim() || '';
+      if (!urlArg) {
+        throw usageError('YouTube URL is required. Usage: gemini-app youtube <url> [prompt...]');
+      }
+      const positionalPrompt = parsed.positionals.slice(1).join(' ').trim();
+      const pipedPrompt = (await readPipedStdin(stdin, MAX_STDIN_SEARCH_BYTES, { signal: controller.signal })).trim();
+      const prompt = positionalPrompt && pipedPrompt
+        ? `${positionalPrompt}\n\n${pipedPrompt}`
+        : positionalPrompt || pipedPrompt;
+      const system = parsed.systemFile !== undefined
+        ? readRegularFileBounded(parsed.systemFile, MAX_SYSTEM_FILE_BYTES, 'System prompt file')
+        : parsed.system;
+      const thinkingLevel = parsed.thinking !== undefined ? parseThinkingArg(parsed.thinking) : undefined;
+
+      const result = await handlers.runGeminiYoutube(
+        {
+          url: urlArg,
+          ...(prompt ? { prompt } : {}),
+          ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+          ...(thinkingLevel !== undefined ? { thinking_level: thinkingLevel } : {}),
+          ...(system !== undefined ? { system } : {}),
+        },
+        {
+          signal: controller.signal,
+          timeoutMs: parsed.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS,
+        },
+      );
+
+      if (result.incomplete) {
+        const msg = `YouTube response incomplete${result.incompleteReason ? ` (${result.incompleteReason})` : ''}`;
+        if (parsed.json) {
+          stderr.write(
+            JSON.stringify({
+              ok: false,
+              code: result.incompleteReason || 'INCOMPLETE_RESPONSE',
+              error: msg,
+              model: result.model,
+              partialContent: result.content,
+            }) + '\n',
+          );
+        } else {
+          stderr.write(`Error: ${msg}\n`);
+        }
+        return 1;
+      }
+
+      if (parsed.json) {
+        const jsonOut =
+          JSON.stringify(
+            {
+              ok: true,
+              model: result.model,
+              content: result.content,
+              ...(result.nativeYoutube ? { native_youtube: result.nativeYoutube } : {}),
+              ...(result.usage ? { usage: result.usage } : {}),
+            },
+            null,
+            2,
+          ) + '\n';
+        if (parsed.output) {
+          writeOutputFileSafe(parsed.output, jsonOut);
+        } else {
+          stdout.write(jsonOut);
+        }
+        return 0;
+      }
+
+      const rendered = result.content || '';
       const finalOut = rendered && !rendered.endsWith('\n') ? `${rendered}\n` : rendered;
       if (parsed.output) {
         writeOutputFileSafe(parsed.output, finalOut);

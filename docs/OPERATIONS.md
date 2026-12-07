@@ -119,6 +119,7 @@ Open `/admin/` → sign in → **Accounts** → **Google sign-in**, and complete
 | `GATEWAY_QUOTA_FAILOVER=1` | Traverse remaining eligible accounts (at most once each under the request deadline) on explicit `429` quota refusals; default off |
 | `GATEWAY_EMPTY_RESPONSE_FAILOVER=1` | Switch once to another eligible account on a verified empty upstream response; default off |
 | `GATEWAY_AUTOMATIC_RECOVERY=1` | Integrated quota + transport + verified-empty + tool-format recovery (up to `4` non-quota attempts across eligible accounts, plus `1` bounded same-account retry for single-account pools on non-quota/non-auth failures, within the original deadline); default off |
+| `GATEWAY_NATIVE_YOUTUBE=1` | Default state (`0` = off, `1` = on) for Native YouTube video analysis (`native_youtube` / MCP `gemini_youtube`) when no explicit override is saved in Admin Settings or via `gemini-gateway native-youtube on\|off\|default`; default off |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | Optional standard outbound HTTP(S) `CONNECT` proxy for Google OAuth and native HTTP/2 RPCs (direct connection when unset); native HTTP/2 turns also send `15s` `PING` + TCP keepalives |
 | `GATEWAY_LIVE_VALIDATION=1` | Strict single-attempt validation mode (disables general failover) |
 | `timeoutMs` / `maxConcurrent` | `180,000 ms` / `8` (admin `PATCH` ranges: `1,000–600,000 ms` / `1–64`; per-account concurrency fixed at `2`) |

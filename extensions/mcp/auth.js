@@ -11,15 +11,10 @@ import { acceptGoogleMainTerms as defaultAcceptGoogleMainTerms } from '../../src
 import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
 import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.mjs';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.mjs';
-import { resolveOAuthConfig } from '../pi/auth.js';
+import { resolveOAuthConfig, computeExpiresAtMs } from '../pi/auth.js';
 
 export const DEFAULT_MCP_HOME_DIRNAME = '.gemini-app2api-mcp';
 export const DEFAULT_AUTH_FILENAME = 'auth.json';
-
-function computeExpiresAtMs(expiresInSeconds) {
-  const ttlSeconds = Number.isFinite(expiresInSeconds) && expiresInSeconds > 0 ? expiresInSeconds : 3600;
-  return Date.now() + Math.max(60, ttlSeconds - 300) * 1000;
-}
 
 export function resolveAuthFilePath(
   env = process.env,

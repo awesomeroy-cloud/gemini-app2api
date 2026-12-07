@@ -418,6 +418,58 @@ test("cancelling while OAuth POST is pending retires the eventual flow without n
   expect(f.seen.length).toBe(0);
 });
 
+test("remote manual OAuth callback paste recovers from bad state and completes sign-in", async ({ page }) => {
+  let resolveDone, rejectDone;
+  let used = false;
+  f.app.accounts.identify = async () => ({ email: "remote-manual@example.invalid", subject: "remote-manual-subject" });
+  f.app.accounts.login = async () => ({
+    authorizationUrl: "https://accounts.google.com/o/oauth2/auth?synthetic=manual&state=valid-state",
+    done: new Promise((resolve, reject) => { resolveDone = resolve; rejectDone = reject; }),
+    close() { used = true; rejectDone(Error("synthetic cancellation")); },
+    async completeCallbackUrl(rawInput) {
+      if (used) throw Object.assign(Error("already used"), { code: "LOGIN_ALREADY_USED" });
+      const trimmed = String(rawInput).trim();
+      const parsed = trimmed.startsWith("http://") || trimmed.startsWith("https://")
+        ? new URL(trimmed)
+        : new URL(trimmed.startsWith("?") ? trimmed : `?${trimmed}`, "http://127.0.0.1");
+      if (parsed.searchParams.get("state") !== "valid-state") {
+        throw Object.assign(Error("bad state"), { code: "INVALID_LOGIN_STATE" });
+      }
+      if (!parsed.searchParams.get("code")) {
+        throw Object.assign(Error("missing code"), { code: "INVALID_CALLBACK_URL" });
+      }
+      used = true;
+      const tokens = { accessToken: "synthetic-manual-access", refreshToken: "synthetic-manual-refresh", expiresInSeconds: 3600 };
+      resolveDone(tokens);
+      return tokens;
+    },
+  });
+  await login(page); await route(page, "accounts");
+  const popup = await oneClickOAuth(page);
+  await expect(page.locator("#oauth-manual-callback")).toBeVisible();
+  await expect(page.locator("#oauth-manual-callback")).not.toHaveAttribute("open", "");
+  await page.locator("#oauth-manual-callback > summary").click();
+  await expect(page.locator("#oauth-callback-url")).toBeVisible();
+  await expect(page.locator("#oauth-callback-url")).toBeEnabled();
+  await expect(page.locator("#oauth-callback-submit")).toBeEnabled();
+
+  // Bad state submitted with Enter keeps dialog open and shows inline error.
+  await page.locator("#oauth-callback-url").fill("http://localhost:54321/?state=wrong&code=abc");
+  await page.locator("#oauth-callback-url").press("Enter");
+  await expect(page.locator("#oauth-callback-feedback")).toContainText("INVALID_LOGIN_STATE");
+  await expect(page.locator("#oauth-waiting")).toBeVisible();
+  await expect(page.locator("#oauth-callback-url")).toBeEnabled();
+
+  // Valid query-only paste completes the flow and adds the account.
+  await page.locator("#oauth-callback-url").fill("?state=valid-state&code=valid-code");
+  await page.locator("#oauth-callback-submit").click();
+  await expect.poll(() => f.store.data.accounts.length).toBe(3);
+  await expect(page.locator("#action-dialog")).not.toBeVisible();
+  await expect.poll(() => popup.isClosed()).toBe(true);
+  await expect(page.locator("#accounts-results")).toContainText("remote-manual@example.invalid");
+  expect(f.seen.length).toBe(0);
+});
+
 test("OAuth rejects non-Google authorization URLs and permits an explicit retry", async ({ page }) => {
   syntheticOAuth();
   f.app.accounts.login = async () => ({
@@ -1847,4 +1899,98 @@ test("GitHub star topbar link and dismissible prompt banner render trilingually 
   await expect(page.locator('[data-page="accounts"]')).toBeVisible();
   await expect(banner).toHaveCount(0);
   await expect(topbarStar).toBeVisible();
+});
+
+test("account reconnect sends target accountId with acceptTerms=false, preserves retry target, and restores focus on drawer cancel and card completion", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  const state = {
+    broken: true,
+    loginPosts: [],
+    pollMode: "pending",
+  };
+  const makeAccounts = () => [
+    {
+      id: "acc-broken",
+      label: "Custom Broken Account",
+      enabled: true,
+      authenticationStatus: state.broken ? "auth_error" : "signed_in",
+      status: state.broken ? "auth_error" : "ready",
+      routingAllowed: true,
+      requests: 5,
+      failures: 1,
+      inFlight: 0,
+      modelStates: { "gemini-neon": { state: "unverified" } },
+    },
+  ];
+  await page.route("**/admin/api/overview", async r => {
+    const res = await r.fetch();
+    const data = await res.json();
+    await r.fulfill({ json: { ...data, accounts: makeAccounts() } });
+  });
+  await page.route("**/admin/api/accounts", async r => {
+    if (r.request().method() !== "GET") return r.continue();
+    await r.fulfill({ json: { accounts: makeAccounts() } });
+  });
+  await page.route("**/admin/api/accounts/login", async r => {
+    if (r.request().method() !== "POST") return r.continue();
+    state.loginPosts.push(r.request().postDataJSON());
+    await r.fulfill({
+      status: 201,
+      json: {
+        flowId: `flow-${state.loginPosts.length}`,
+        authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?synthetic=1",
+        expiresAt: new Date(Date.now() + 600000).toISOString(),
+        acceptTerms: false,
+      },
+    });
+  });
+  await page.route("**/admin/api/accounts/login/*", async r => {
+    if (r.request().method() === "DELETE") return r.fulfill({ status: 200, json: { cancelled: true } });
+    if (state.pollMode === "mismatch") {
+      return r.fulfill({ status: 200, json: { status: "failed", errorCode: "OAUTH_ACCOUNT_MISMATCH" } });
+    }
+    if (state.pollMode === "completed") {
+      state.broken = false;
+      return r.fulfill({ status: 200, json: { status: "completed", termsStatus: "unknown" } });
+    }
+    return r.fulfill({ status: 200, json: { status: "pending", phase: "oauth" } });
+  });
+  await page.addInitScript(() => {
+    window.open = () => ({ closed: false, close() {}, location: { replace() {} } });
+  });
+
+  await login(page);
+  // Check topbar Accept Gemini ToS — reconnect must NOT inherit it.
+  await page.locator("#login-accept-terms").check();
+
+  // 1. Drawer reconnect -> Escape cancel returns focus to #drawer-reconnect (NOT document.body)
+  await page.locator('[data-account-card="acc-broken"] [data-action="open-drawer"]').click();
+  const drawerReconnect = page.locator("#drawer-reconnect");
+  await expect(drawerReconnect).toBeVisible();
+  await expect(drawerReconnect).toHaveClass(/reconnect-btn/);
+  await drawerReconnect.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#action-dialog")).toContainText("Custom Broken Account");
+  expect(state.loginPosts[0]).toEqual({ acceptTerms: false, accountId: "acc-broken" });
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#action-dialog")).toBeHidden();
+  await expect(drawerReconnect).toBeFocused();
+  await page.locator("#drawer-close").click();
+  await expect(page.locator("#account-drawer")).toBeHidden();
+
+  // 2. Card reconnect -> mismatch shows clear error & retry keeps target accountId -> completion moves focus to same card's open-drawer
+  state.pollMode = "mismatch";
+  const cardReconnect = page.locator('[data-account-card="acc-broken"] [data-action="reconnect-account"]');
+  await expect(cardReconnect).toBeVisible();
+  await cardReconnect.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#oauth-error")).toContainText("OAUTH_ACCOUNT_MISMATCH");
+  await expect(page.locator("#oauth-retry")).toHaveAttribute("data-target-account-id", "acc-broken");
+
+  state.pollMode = "completed";
+  await page.locator("#oauth-retry").click();
+  await expect(page.locator("#action-dialog")).toBeHidden();
+  expect(state.loginPosts[2]).toEqual({ acceptTerms: false, accountId: "acc-broken" });
+  await expect(cardReconnect).toHaveCount(0);
+  await expect(page.locator('[data-account-card="acc-broken"] [data-action="open-drawer"]')).toBeFocused();
 });

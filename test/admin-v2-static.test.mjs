@@ -180,12 +180,32 @@ test('Google sign-in requests a normal new tab with one synchronous trusted-clic
   assert.ok(handler.indexOf("window.open('about:blank'") < handler.indexOf('await api('));
   assert.match(handler, /window\.open\('about:blank', '_blank'\)/);
   assert.doesNotMatch(handler, /window\.open\([^;\n]*(?:['"]popup|width=|height=)/);
-  assert.match(handler, /api\('\/accounts\/login', \{ method: 'POST', data: \{ acceptTerms: attempt\.acceptTerms \}/);
+  assert.match(handler, /api\('\/accounts\/login', \{ method: 'POST', data: \{ acceptTerms: attempt\.acceptTerms, \.\.\.\(attempt\.targetAccountId \? \{ accountId: attempt\.targetAccountId \} : \{\}\)/);
+  assert.ok(handler.indexOf('oauthWaiting(attempt)') < handler.indexOf('setOAuthControlsDisabled(true)'), 'capture live trigger focus before disabling controls');
+  assert.match(handler, /acceptTerms: !targetAccountId && S\.loginAcceptTerms === true/);
   assert.match(handler, /url\.origin !== 'https:\/\/accounts\.google\.com'/);
   assert.doesNotMatch(handler, /labelDialog|dialog-label|popup\.document|popup\.location\.href\s*[^=]/);
   assert.doesNotMatch(source.slice(source.indexOf('async function boot()')), /addAccount\(|window\.open\(/);
   assert.equal((source.match(/\baddAccount\(/g) || []).length, 1, 'only the declaration, invoked by button listeners');
   assert.ok(source.includes("L('Google sign-in', 'Google 登入')], addAccount"), 'the sign-in action remains directly bound to the trusted click handler');
+  assert.ok(source.includes("L('Sign in again', '重新登入', '重新登录'), addAccount"), 'account reconnect buttons bind directly to addAccount without adding extra window.open calls');
+  assert.match(source, /id: 'drawer-reconnect'/);
+  assert.match(source, /'data-action': 'reconnect-account'/);
+  assert.match(source, /'data-target-account-id': attempt\.targetAccountId/);
+  const fCopy = fixture(true);
+  assert.match(fCopy.safeError({ code: 'OAUTH_ACCOUNT_MISMATCH', status: 409 }), /different Google account.*OAUTH_ACCOUNT_MISMATCH/i);
+  assert.match(fCopy.safeError({ code: 'ACCOUNT_LIMIT', status: 409 }), /64 accounts.*ACCOUNT_LIMIT/i);
+  for (const code of ['INVALID_CALLBACK_URL', 'INVALID_LOGIN_STATE', 'LOGIN_ALREADY_USED', 'LOGIN_DECLINED', 'OAUTH_FLOW_EXPIRED', 'OAUTH_FLOW_NOT_PENDING']) {
+    for (const lang of ['en', 'zh-HK', 'zh-CN']) {
+      fCopy.S.lang = lang;
+      const msg = fCopy.safeError({ code, status: 400 });
+      assert.ok(msg.includes(code), `${code} in ${lang}`);
+      assert.doesNotMatch(msg, /operation failed|操作失敗|操作失败/, `dedicated copy for ${code} in ${lang}`);
+    }
+  }
+  assert.match(source, /id: 'oauth-manual-callback'/);
+  assert.match(source, /id: 'oauth-callback-url'[\s\S]*?type: 'text'/);
+  assert.match(source, /id: 'oauth-callback-submit', type: 'button'/);
 });
 
 test('OAuth completion alone closes waiting state and refreshes; polling and cancellation are bounded', () => {
@@ -269,7 +289,7 @@ test('terms consent defaults off, stays transient and demo acceptance is network
   assert.equal((await f.api('/accounts')).accounts[0].terms.status, 'accepted');
   assert.equal(calls, 0);
   assert.doesNotMatch(source, /savePref\([^\n]*[Tt]erms/);
-  assert.match(source, /acceptTerms: S\.loginAcceptTerms === true/);
+  assert.match(source, /acceptTerms: !targetAccountId && S\.loginAcceptTerms === true/);
   assert.match(source, /data: \{ confirmed: true \}/);
 });
 
@@ -888,11 +908,26 @@ test('admin-v2 supports /mcp path metadata, mcpEnabled editable setting, and MCP
   assert.equal(f.requestMetadata({ path: '/mcp' }).path, '/mcp');
   assert.equal(f.requestMetadata({ path: '/mcp?token=secret' }).path, '[other endpoint]');
   assert.ok(f.editableSettings.includes('mcpEnabled'));
+  assert.ok(f.editableSettings.includes('nativeYoutubeEnabled'));
   assert.ok(f.editableSettings.includes('maxRequestImages'));
+  assert.ok(f.editableSettings.includes('queueWaitMs'));
+  assert.ok(f.editableSettings.includes('queueMaxPending'));
+  assert.ok(f.editableSettings.includes('downgradeBackoffRetries'));
+  assert.ok(f.editableSettings.includes('prefixCacheEnabled'));
   assert.equal(f.makeDemo().settings.mcpEnabled, true);
+  assert.equal(f.makeDemo().settings.nativeYoutubeEnabled, false);
   assert.equal(f.makeDemo().settings.maxRequestImages, 24);
+  assert.equal(f.makeDemo().settings.queueWaitMs, 0);
+  assert.equal(f.makeDemo().settings.queueMaxPending, 16);
+  assert.equal(f.makeDemo().settings.downgradeBackoffRetries, 0);
+  assert.equal(f.makeDemo().settings.prefixCacheEnabled, false);
+  assert.match(source, /Object\.keys\(S\.draft\)\.filter\(key => editableSettings\.includes\(key\)/);
+  assert.match(source, /const updated = await api\('\/settings'/);
+  assert.match(source, /id: 'native-youtube-risk'/);
+  assert.match(source, /aria-describedby': 'native-youtube-help native-youtube-risk'/);
   f.S.lang = 'en';
   assert.match(f.safeError({ code: 'MCP_DISABLED', status: 403 }), /MCP endpoint.*disabled.*MCP_DISABLED.*HTTP 403/i);
+  assert.match(f.safeError({ code: 'NATIVE_YOUTUBE_DISABLED', status: 403 }), /Native YouTube.*disabled.*NATIVE_YOUTUBE_DISABLED.*HTTP 403/i);
   f.S.lang = 'zh-HK';
   assert.match(f.safeError({ code: 'MCP_DISABLED', status: 403 }), /MCP 端點.*停用.*MCP_DISABLED.*HTTP 403/);
   f.S.lang = 'zh-CN';

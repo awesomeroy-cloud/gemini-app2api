@@ -39,7 +39,7 @@ export function resolveOAuthConfig({ defaultProfile = DEFAULT_OAUTH_PROFILE, env
   };
 }
 
-function computeExpiresAtMs(expiresInSeconds) {
+export function computeExpiresAtMs(expiresInSeconds) {
   const ttlSeconds = Number.isFinite(expiresInSeconds) && expiresInSeconds > 0 ? expiresInSeconds : 3600;
   return Date.now() + Math.max(60, ttlSeconds - 300) * 1000;
 }

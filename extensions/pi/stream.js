@@ -15,6 +15,7 @@ const ALLOWED_RECOVERY_KINDS = new Set([
   'structured_output',
   'incomplete_response',
   'provider_soft_error',
+  'empty_response',
 ]);
 
 const GENERIC_PROTOCOL_MESSAGES = new Set([
