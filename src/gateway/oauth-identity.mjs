@@ -20,7 +20,7 @@ export function validateIdentity(data) {
 // Fixed Google endpoint; never follow redirects or disclose response bodies.
 export async function identifyGoogleAccount(
   tokens,
-  { fetchImpl = fetchWithProxy, timeoutMs = 8000 } = {},
+  { fetchImpl = fetchWithProxy, timeoutMs = 8000, signal } = {},
 ) {
   if (
     typeof tokens?.accessToken !== "string" ||
@@ -29,12 +29,16 @@ export async function identifyGoogleAccount(
   )
     throw fault("GOOGLE_IDENTITY_UNAVAILABLE", 502);
   try {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const boundedSignal = signal
+      ? AbortSignal.any([signal, timeoutSignal])
+      : timeoutSignal;
     const response = await fetchImpl(
       "https://www.googleapis.com/oauth2/v3/userinfo",
       {
         headers: { Authorization: `Bearer ${tokens.accessToken}` },
         redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: boundedSignal,
       },
     );
     if (!response.ok) {

@@ -98,7 +98,7 @@ test('confirmed Free subscription clears stale pre-Free Neon access badge on car
     await expect(neonRow).toContainText('Free plan · not routed');
     const carbonRow = page.locator('#account-drawer [data-provider-model="gemini-carbon"]');
     await expect(carbonRow).toHaveAttribute('data-plan-excluded', 'true');
-    await expect(carbonRow).toContainText('Ultra plan only · not routed');
+    await expect(carbonRow).toContainText('Requires Pro / Ultra · not routed');
     await expect(carbonRow).not.toContainText('Free plan');
     await expect(page.locator('#account-drawer [data-provider-model="gemini-hydrogen"]')).toHaveAttribute('data-provider-state', 'verified');
     await page.keyboard.press('Escape');

@@ -2016,9 +2016,12 @@ export function createGateway({
       const accountsDrain = Promise.resolve(accounts.close());
       server.closeIdleConnections();
       await new Promise((resolve) => {
-        server.close(resolve);
         const timer = setTimeout(() => server.closeAllConnections(), 1500);
         timer.unref();
+        server.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
       });
       await Promise.allSettled([accountsDrain, ...inFlightTasks]);
       auditStore.close();

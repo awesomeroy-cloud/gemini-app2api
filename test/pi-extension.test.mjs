@@ -1764,9 +1764,13 @@ test('filterGeminiModels restricts Free accounts to gemini-auto on both createPr
     ['gemini-app/gemini-auto', 'anthropic/claude-sonnet'],
   );
 
-  // Pro keeps every gemini-app model except gemini-carbon (Google AI Ultra only); unknown credentials keep all of them
+  // Pro keeps every gemini-app model (including gemini-carbon); Plus hides gemini-carbon; unknown credentials keep all of them
   assert.deepEqual(
     filterGeminiModels(MODELS, { type: 'oauth', subscriptionTier: 'pro' }).map((m) => m.id),
+    ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'],
+  );
+  assert.deepEqual(
+    filterGeminiModels(MODELS, { type: 'oauth', subscriptionTier: 'plus' }).map((m) => m.id),
     ['gemini-neon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'],
   );
   assert.deepEqual(
@@ -1797,7 +1801,7 @@ test('filterGeminiModels restricts Free accounts to gemini-auto on both createPr
   );
 });
 
-test('Pi registers gemini-carbon with Neon-equivalent metadata and hides it from Free, Plus and Pro accounts only', () => {
+test('Pi registers gemini-carbon with Neon-equivalent metadata and hides it from Free and Plus accounts only', () => {
   const ids = MODELS.map((m) => m.id);
   assert.deepEqual(ids, ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto']);
   const carbon = MODELS.find((m) => m.id === 'gemini-carbon');
@@ -1818,16 +1822,14 @@ test('Pi registers gemini-carbon with Neon-equivalent metadata and hides it from
   const listed = (credential) => filterGeminiModels(mixed, credential).map((m) => `${m.provider}/${m.id}`);
   const allIds = mixed.map((m) => `${m.provider}/${m.id}`);
   const withoutOwnCarbon = allIds.filter((id) => id !== 'gemini-app/gemini-carbon');
-  // Only the gemini-app Carbon is hidden; a same-named model from another provider is left alone.
-  for (const tier of ['plus', 'pro']) {
-    assert.deepEqual(listed({ type: 'oauth', subscriptionTier: tier }), withoutOwnCarbon, `tier ${tier}`);
-  }
+  // Only the gemini-app Carbon is hidden on Plus; a same-named model from another provider is left alone.
+  assert.deepEqual(listed({ type: 'oauth', subscriptionTier: 'plus' }), withoutOwnCarbon, 'tier plus');
   assert.deepEqual(listed({ type: 'oauth', subscriptionTier: 'free' }), ['gemini-app/gemini-auto', 'other-provider/gemini-carbon']);
-  for (const tier of ['ultra', 'ultra_neon', 'unknown', undefined]) {
+  for (const tier of ['pro', 'ultra', 'ultra_neon', 'unknown', undefined]) {
     assert.deepEqual(listed({ type: 'oauth', subscriptionTier: tier }), allIds, `tier ${tier}`);
   }
   // Non-OAuth credentials carry no verified tier, so nothing is hidden.
-  assert.deepEqual(listed({ type: 'api_key', subscriptionTier: 'pro' }), allIds);
+  assert.deepEqual(listed({ type: 'api_key', subscriptionTier: 'plus' }), allIds);
   assert.deepEqual(listed(undefined), allIds);
   // Tier strings and model ids that look like prototype keys are plain data.
   for (const hostile of ['__proto__', 'constructor', 'prototype']) {
@@ -2178,6 +2180,41 @@ test('pi-gemini-app defers tool calls and rebases same-id snapshot revisions wit
     assert.equal(cancelled, true);
     assert.equal(res.stopReason, 'toolUse');
     assert.deepEqual(callsOf(res), [{ path: 'a.ts', text: 'final' }]);
+  }
+
+  // 4b. Issue #23: temporary server-side auto-linking of an unfinished URL after >2KB prose rebases cleanly (both orders + bare URL).
+  {
+    const prose = 'Lorem ipsum dolor sit amet.\n'.repeat(120); // > 2048 B
+    const finalLine = '| **5** | [Card](https://app.basecamp.com/6079416/buckets/1/cards/2) |\n';
+
+    // Order A: raw unfinished URL -> temporary auto-link -> final full URL
+    const orderA = await runFrames([
+      [prose + '| **5** | [Card](https://app.basecamp.com/6079416/', false],
+      [prose + '| **5** | [Card]([https://app.basecamp.com/6079416/](https://app.basecamp.com/6079416/)', false],
+      [prose + finalLine, true],
+    ]);
+    assert.equal(orderA.result.stopReason, 'stop', orderA.result.errorMessage);
+    const textA = orderA.result.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+    assert.equal(textA, prose + finalLine);
+
+    // Order B: temporary auto-link first -> reverted to clean Markdown URL
+    const orderB = await runFrames([
+      [prose + '| **5** | [Card]([https://app.basecamp.com/6079416/](https://app.basecamp.com/6079416/)', false],
+      [prose + finalLine, true],
+    ]);
+    assert.equal(orderB.result.stopReason, 'stop', orderB.result.errorMessage);
+    const textB = orderB.result.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+    assert.equal(textB, prose + finalLine);
+
+    // Bare URL auto-linked after trailing space on the same unfinished line
+    const bareFinal = 'Visit [https://example.com/docs](https://example.com/docs) for details.\n';
+    const bareRes = await runFrames([
+      [prose + 'Visit https://example.com/docs ', false],
+      [prose + bareFinal, true],
+    ]);
+    assert.equal(bareRes.result.stopReason, 'stop', bareRes.result.errorMessage);
+    const textBare = bareRes.result.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+    assert.equal(textBare, prose + bareFinal);
   }
 
   // 5. Revising already-shown >2KB prose still fails closed with NON_MONOTONIC_NATIVE_RESPONSE.

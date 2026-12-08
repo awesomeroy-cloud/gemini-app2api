@@ -20,10 +20,12 @@ export async function fetchGoogleSubscription(accessToken, { signal, timeoutMs =
       try { request?.close(error ? http2.constants.NGHTTP2_CANCEL : http2.constants.NGHTTP2_NO_ERROR); } catch {}
       const session = client;
       if (session) {
-        const cleanup = setTimeout(() => { try { session.destroy(); } catch {} }, 250); cleanup.unref();
+        const destroySession = () => { try { session.destroy(); } catch {} };
+        try { session.socket?.unref?.(); } catch {}
+        const cleanup = setTimeout(destroySession, 250); cleanup.unref();
         session.once?.('close', () => clearTimeout(cleanup));
-        try { if (typeof session.close === 'function') session.close(); else { clearTimeout(cleanup); session.destroy(); } }
-        catch { clearTimeout(cleanup); try { session.destroy(); } catch {} }
+        try { if (typeof session.close === 'function') session.close(); else { clearTimeout(cleanup); destroySession(); } }
+        catch { clearTimeout(cleanup); destroySession(); }
       }
       if (error) reject(error); else resolve(result);
     };

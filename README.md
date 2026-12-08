@@ -98,7 +98,7 @@ See [Operations Guide](docs/OPERATIONS.md#docker--linux-loopback-publishing--lin
 | **Base URL** | `http://127.0.0.1:18989/v1` *(or `http://gateway:18989/v1` inside Compose / your HTTPS proxy URL)* |
 | **MCP Endpoint** | `http://127.0.0.1:18989/mcp` *(Streamable HTTP; toggleable in Admin **Settings**; stdio bridge via `bin/gemini-gateway mcp`)* |
 | **API Key** | Client key from **API keys** *(authenticates both `/v1/*` and `/mcp`)* |
-| **Models** | `gemini-neon` *(flagship Pro; `gemini-argon` aliases here)*, `gemini-carbon` *(Gemini 4 Carbon; Google AI Ultra accounts only)*, `gemini-hydrogen` *(fast)*, `gemini-flash-lite` ([reference mapping](docs/API_SUPPORT.md#reference-model-mapping-and-downstream-catalog-boundary)) |
+| **Models** | `gemini-neon` *(flagship Pro; `gemini-argon` aliases here)*, `gemini-carbon` *(Gemini 4 Carbon; eligible Google AI Pro / Ultra accounts)*, `gemini-hydrogen` *(fast)*, `gemini-flash-lite` ([reference mapping](docs/API_SUPPORT.md#reference-model-mapping-and-downstream-catalog-boundary)) |
 | **Endpoints** | `GET /v1/models` · `POST /v1/chat/completions` · `POST /v1/responses` · `POST /mcp` ([full contract](docs/API_SUPPORT.md)) |
 
 ```sh
@@ -155,7 +155,7 @@ curl -fsS http://127.0.0.1:18989/v1/chat/completions \
 | Model | Role | Native Mode | Advisory `context_window` |
 |---|---|---:|---|
 | **`gemini-neon`** | Gemini 4 Neon flagship Pro reasoning & coding (`gemini-argon` aliases here) | `PRO` (`3`) | `512,000` |
-| **`gemini-carbon`** | Gemini 4 Carbon (Gemini app mode 8); exclusive to Google AI Ultra accounts in the Gemini app. The `512,000` value is the same advisory value as Neon (same app path) and has not been needle-tested for Carbon | `ULTRA` (`8`) | `512,000` |
+| **`gemini-carbon`** | Gemini 4 Carbon (Gemini app mode 8); available on eligible Google AI Pro and Ultra accounts (excluded on Free and Plus; actual access is account-dependent). The `512,000` value is the same advisory value as Neon (same app path) and has not been needle-tested for Carbon | `ULTRA` (`8`) | `512,000` |
 | **`gemini-hydrogen`** | Gemini 4 Hydrogen low-latency reasoning (~1.7–2.6× faster, lighter quota) | `FAST` (`1`) | `512,000` |
 | **`gemini-flash-lite`** | High-throughput lightweight tasks | `6` | — |
 

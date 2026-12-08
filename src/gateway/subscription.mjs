@@ -7,8 +7,8 @@ import { fault } from './oauth-client-defaults.mjs';
 export const SUBSCRIPTION_FIELDS = Object.freeze({ nativeTier: 21, isForced: 29 });
 export const SUBSCRIPTION_CAPABILITY_USER_TIER = 529;
 const TIERS = Object.freeze({ 1: 'free', 2: 'pro', 3: 'ultra', 4: 'plus', 5: 'ultra_neon' });
-// The Gemini app offers Carbon only on Google AI Ultra; confirmed Free, Plus and Pro accounts never list it.
-export const CARBON_EXCLUDED_TIERS = Object.freeze(['free', 'plus', 'pro']);
+// Confirmed Free and Plus accounts are excluded from Carbon by default; Pro and Ultra accounts are eligible (actual entitlement is still verified upstream per account).
+export const CARBON_EXCLUDED_TIERS = Object.freeze(['free', 'plus']);
 const CARBON_EXCLUDED_TIER_SET = new Set(CARBON_EXCLUDED_TIERS);
 export const isCarbonExcludedTier = (tier) => typeof tier === 'string' && CARBON_EXCLUDED_TIER_SET.has(tier);
 const NAMES = Object.freeze({ 0: 'TIER_UNSPECIFIED', 1: 'BASIC_USER', 2: 'TIER1', 3: 'TIER2', 4: 'LITE_USER', 5: 'TIER_NEON' });

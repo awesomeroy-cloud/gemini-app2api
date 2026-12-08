@@ -14,7 +14,7 @@ import {
 import { PROVIDER_ID, VIRTUAL_BASE_URL, OPENCODE_MODELS, buildOpenCodeV2Models, mergeOpenCodeConfig, filterOpenCodeModels } from '../extensions/opencode/models.js';
 import { MODEL_SPECS } from '../src/openai-contract.mjs';
 
-// Pro and Plus accounts keep every model except gemini-carbon (Google AI Ultra only).
+// Plus accounts keep every model except gemini-carbon (excluded on Free and Plus).
 const MODEL_IDS_WITHOUT_CARBON = Object.keys(MODEL_SPECS).filter((id) => id !== 'gemini-carbon');
 
 function makeFrame(text, { mode = 3, thinking = 2, attribution = 'Used 4 Neon High model' } = {}) {
@@ -56,12 +56,13 @@ test('OpenCode config hook registers gemini-app provider from MODEL_SPECS and pr
   assert.equal(cfg.provider[PROVIDER_ID].models['gemini-neon'].name, 'Custom Neon');
   assert.equal(cfg.provider[PROVIDER_ID].models['gemini-hydrogen'].limit.context, 512000);
 
-  // Free tier filter keeps only gemini-auto
+  // Free tier filter keeps only gemini-auto; Pro keeps all models; Plus hides gemini-carbon
   assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'free')), ['gemini-auto']);
-  assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'pro')), MODEL_IDS_WITHOUT_CARBON);
+  assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'pro')), Object.keys(MODEL_SPECS));
+  assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'plus')), MODEL_IDS_WITHOUT_CARBON);
 });
 
-test('OpenCode registers gemini-carbon with Neon-equivalent metadata and lists it only for Google AI Ultra or unknown tiers', () => {
+test('OpenCode registers gemini-carbon with Neon-equivalent metadata and lists it for Pro, Ultra, or unknown tiers (hidden on Free and Plus)', () => {
   const expectedOrder = ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'];
   assert.deepEqual(Object.keys(OPENCODE_MODELS), expectedOrder);
   const carbon = OPENCODE_MODELS['gemini-carbon'];
@@ -85,12 +86,10 @@ test('OpenCode registers gemini-carbon with Neon-equivalent metadata and lists i
   mergeOpenCodeConfig(cfg);
   assert.deepEqual(Object.keys(cfg.provider[PROVIDER_ID].models), expectedOrder);
 
-  for (const tier of ['ultra', 'ultra_neon', 'unknown', undefined]) {
+  for (const tier of ['pro', 'ultra', 'ultra_neon', 'unknown', undefined]) {
     assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, tier)), expectedOrder, `tier ${tier} keeps Carbon`);
   }
-  for (const tier of ['plus', 'pro']) {
-    assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, tier)), MODEL_IDS_WITHOUT_CARBON, `tier ${tier} hides Carbon`);
-  }
+  assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'plus')), MODEL_IDS_WITHOUT_CARBON, 'tier plus hides Carbon');
   assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'free')), ['gemini-auto']);
   // The filter copies its input: hiding Carbon never mutates the shared model table.
   assert.deepEqual(Object.keys(OPENCODE_MODELS), expectedOrder);
@@ -917,7 +916,22 @@ test('OpenCode V2 plugin enforces free-tier model gating and reloads on credenti
   try {
     assert.deepEqual(mock.evaluateEnabledModels(), ['gemini-auto']);
 
-    // Switch active credential to Pro and emit credential.switched event
+    // Switch active credential to Plus and emit credential.switched event: Carbon stays hidden
+    mock.setActiveCred({
+      type: 'oauth',
+      methodID: OPENCODE_V2_OAUTH_METHOD_ID,
+      refresh: 'r-plus',
+      access: 'a-plus',
+      expires: Date.now() + 600_000,
+      metadata: { tier: 'plus', tierRpc: 'GetUserStatus' },
+    });
+    mock.emitEvent({ type: 'credential.switched', data: { integrationID: PROVIDER_ID } });
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.ok(mock.getModelReloadCount() >= 1);
+    assert.deepEqual(mock.evaluateEnabledModels(), MODEL_IDS_WITHOUT_CARBON);
+
+    // Switch to a Google AI Pro account: Carbon is enabled together with every other model
     mock.setActiveCred({
       type: 'oauth',
       methodID: OPENCODE_V2_OAUTH_METHOD_ID,
@@ -928,11 +942,10 @@ test('OpenCode V2 plugin enforces free-tier model gating and reloads on credenti
     });
     mock.emitEvent({ type: 'credential.switched', data: { integrationID: PROVIDER_ID } });
     await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(mock.evaluateEnabledModels(), Object.keys(MODEL_SPECS));
+    assert.ok(mock.evaluateEnabledModels().includes('gemini-carbon'));
 
-    assert.ok(mock.getModelReloadCount() >= 1);
-    assert.deepEqual(mock.evaluateEnabledModels(), MODEL_IDS_WITHOUT_CARBON);
-
-    // Switch to a Google AI Ultra account: Carbon is enabled again together with every other model
+    // Switch to a Google AI Ultra account: Carbon remains enabled together with every other model
     mock.setActiveCred({
       type: 'oauth',
       methodID: OPENCODE_V2_OAUTH_METHOD_ID,
@@ -1004,7 +1017,7 @@ test('OpenCode V2: first-time Free OAuth login reloads models and secondary meth
     });
     mock.emitEvent({ type: 'credential.switched', data: { integrationID: PROVIDER_ID } });
     await new Promise((r) => setTimeout(r, 30));
-    assert.deepEqual(mock.evaluateEnabledModels(), MODEL_IDS_WITHOUT_CARBON);
+    assert.deepEqual(mock.evaluateEnabledModels(), Object.keys(MODEL_SPECS));
 
     detectedTier = 'free';
     const secondaryRefreshed = await method.refresh({
@@ -1015,7 +1028,7 @@ test('OpenCode V2: first-time Free OAuth login reloads models and secondary meth
       expires: Date.now() - 1000,
     });
     assert.equal(secondaryRefreshed.metadata?.tier, 'free');
-    assert.deepEqual(mock.evaluateEnabledModels(), MODEL_IDS_WITHOUT_CARBON, 'refreshing secondary Free account must not clobber active Pro tier');
+    assert.deepEqual(mock.evaluateEnabledModels(), Object.keys(MODEL_SPECS), 'refreshing secondary Free account must not clobber active Pro tier');
   } finally {
     await cleanup();
   }

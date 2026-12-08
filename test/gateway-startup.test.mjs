@@ -349,3 +349,92 @@ test('startup failure forces nonzero exit and unlocks state even when close() re
   });
   assert.equal(fs.existsSync(path.join(hung.directory, 'runtime.lock')), false);
 });
+
+test('clean SIGTERM/SIGHUP shutdown and clean startup-failure exit promptly even with surviving ref handles (#21)', async (t) => {
+  const loaderDir = state(t);
+  const keepaliveLoader = path.join(loaderDir, 'keepalive-loader.mjs');
+  fs.writeFileSync(
+    keepaliveLoader,
+    `setInterval(() => {}, 60000);\n`,
+    { mode: 0o600 },
+  );
+
+  for (const sig of ['SIGTERM', 'SIGHUP']) {
+    const directory = state(t);
+    const envDir = state(t);
+    const envFile = path.join(envDir, '.env');
+    fs.writeFileSync(envFile, '# synthetic\n', { mode: 0o600 });
+    const env = { ...process.env };
+    for (const name of Object.keys(env)) {
+      if (name.startsWith('GATEWAY_') || name === 'PORT') delete env[name];
+    }
+    const child = spawn(
+      process.execPath,
+      [`--import=${pathToFileURL(keepaliveLoader).href}`, 'src/gateway-server.mjs'],
+      {
+        env: {
+          ...env,
+          GATEWAY_DATA_DIR: directory,
+          GATEWAY_ENV_FILE: envFile,
+          GATEWAY_ADMIN_PASSWORD: password,
+          PORT: '0',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    t.after(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    });
+    let output = '';
+    child.stdout.on('data', (c) => { output += c; });
+    const until = Date.now() + 8000;
+    while (!output.includes('\n') && child.exitCode === null && Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(output.includes('gateway.started'), `expected startup line for ${sig}`);
+    const startedStopAt = Date.now();
+    child.kill(sig);
+    const [code, signal] = await Promise.race([
+      once(child, 'exit'),
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`${sig} shutdown hung with surviving handle`)), 5000)),
+    ]);
+    assert.equal(code, 0, `${sig} clean shutdown must exit 0`);
+    assert.equal(signal, null);
+    assert.ok(Date.now() - startedStopAt < 3000);
+    assert.equal(fs.existsSync(path.join(directory, 'runtime.lock')), false);
+  }
+
+  // Startup failure with clean close + surviving handle must also exit 1 immediately (not hang).
+  const badDir = state(t);
+  const envDir = state(t);
+  const envFile = path.join(envDir, '.env');
+  fs.writeFileSync(envFile, '# synthetic\n', { mode: 0o600 });
+  const env = { ...process.env };
+  for (const name of Object.keys(env)) {
+    if (name.startsWith('GATEWAY_') || name === 'PORT') delete env[name];
+  }
+  const failChild = spawn(
+    process.execPath,
+    [`--import=${pathToFileURL(keepaliveLoader).href}`, 'src/gateway-server.mjs'],
+    {
+      env: {
+        ...env,
+        GATEWAY_DATA_DIR: badDir,
+        GATEWAY_ENV_FILE: envFile,
+        GATEWAY_ADMIN_PASSWORD: 'short',
+        PORT: '0',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  t.after(() => {
+    if (failChild.exitCode === null && failChild.signalCode === null) failChild.kill('SIGKILL');
+  });
+  const [failCode, failSignal] = await Promise.race([
+    once(failChild, 'exit'),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('startup failure hung with surviving handle')), 5000)),
+  ]);
+  assert.equal(failCode, 1);
+  assert.equal(failSignal, null);
+  assert.equal(fs.existsSync(path.join(badDir, 'runtime.lock')), false);
+});

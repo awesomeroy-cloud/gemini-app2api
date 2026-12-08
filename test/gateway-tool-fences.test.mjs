@@ -551,3 +551,103 @@ test('preview() streams ordinary inline code without holding trailing line until
     );
   }
 });
+
+test('preview() holds unfinished trailing URLs monotonically until newline or clean EOF (#23)', () => {
+  const policy = compileToolPolicy([{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: {}, additionalProperties: false } } }]);
+
+  // 1. Both Markdown link and temporary auto-linked rewrite share the exact same safe preview prefix.
+  const lineA = '| **5** | [Card](https://app.basecamp.com/6079416/';
+  const lineB = '| **5** | [Card]([https://app.basecamp.com/6079416/](https://app.basecamp.com/6079416/)';
+  for (const input of [lineA, lineB]) {
+    const s = createToolCallSplitter({ policy });
+    s.push(input);
+    assert.equal(s.preview(), '| **5** | [Card](');
+  }
+
+  // 2. Completing the line with `\n` releases the full URL verbatim; clean EOF without `\n` also releases verbatim.
+  {
+    const s = createToolCallSplitter({ policy });
+    const full = '| **5** | [Card](https://app.basecamp.com/6079416/buckets/1/cards/2) |\n';
+    let out = '';
+    for (const ev of s.push(full)) if (ev.type === 'content') out += ev.text;
+    assert.equal(out, full);
+  }
+  {
+    const s = createToolCallSplitter({ policy });
+    const eofUrl = 'See https://example.com/final';
+    s.push(eofUrl);
+    assert.equal(s.preview(), 'See ');
+    let out = '';
+    for (const ev of s.flush()) if (ev.type === 'content') out += ev.text;
+    assert.equal(out, eofUrl);
+  }
+
+  // 3. Interrupted flush must NOT leak a held unconfirmed auto-link draft.
+  {
+    const s = createToolCallSplitter({ policy });
+    s.push(lineB);
+    let out = '';
+    for (const ev of s.flush({ interrupted: true })) if (ev.type === 'content') out += ev.text;
+    assert.equal(out, '| **5** | [Card](');
+  }
+
+  // 4. Mid-word `h`/`w` (like `path`/`both`/`new`) do NOT false-hold; inline backticks keep URLs streaming.
+  {
+    const s1 = createToolCallSplitter({ policy });
+    s1.push('Check the path and both new');
+    assert.equal(s1.preview(), 'Check the path and both new');
+
+    const s2 = createToolCallSplitter({ policy });
+    s2.push('Code `https://example.com/a` ok');
+    assert.equal(s2.preview(), 'Code `https://example.com/a` ok');
+  }
+
+  // 4b. Unmatched backticks on list or paragraph lines hold URLs consistently across preview() and flush({ interrupted: true });
+  //     once the backtick closes on the same line, the inline-code URL releases immediately and monotonically.
+  for (const unmatched of ['- `draft https://example.org/a', 'Check `draft https://example.org/a']) {
+    const sPrev = createToolCallSplitter({ policy });
+    sPrev.push(unmatched);
+    const expected = unmatched.slice(0, unmatched.indexOf('https://'));
+    assert.equal(sPrev.preview(), expected, `preview holds unmatched backtick URL: ${unmatched}`);
+
+    const sFlush = createToolCallSplitter({ policy });
+    sFlush.push(unmatched);
+    let out = '';
+    for (const ev of sFlush.flush({ interrupted: true })) if (ev.type === 'content') out += ev.text;
+    assert.equal(out, expected, `interrupted flush holds unmatched backtick URL: ${unmatched}`);
+  }
+  {
+    const sClosed = createToolCallSplitter({ policy });
+    sClosed.push('- `draft https://example.org/a` tail');
+    assert.equal(sClosed.preview(), '- `draft https://example.org/a` tail');
+  }
+
+  // 5. Character-by-character strict monotonicity across URL edge cases (partial schemes, www, nested brackets, backticks).
+  const urlCases = [
+    '| 5 | [Card](https://app.example.com/6079416/buckets/1/cards/2) |\n',
+    '| 5 | [Card]([https://app.example.com/6079416/](https://app.example.com/6079416/)',
+    'Visit HTTP://EXAMPLE.COM/test and https://a.b/c',
+    'Bare www.example.com/path and [www.example.com](https://www.example.com)',
+    'False starts: h ht htt http https https: https:/ w ww www [ [h [w [[ [http[ xhttp://a',
+    'Mixed backticks: use [`code`] then [https://example.com] and `https://quoted.test` done.',
+    '- `draft https://example.org/a` tail and https://example.org/b',
+    '- `unclosed https://example.org/a',
+  ];
+  for (const source of urlCases) {
+    const s = createToolCallSplitter({ policy });
+    let emitted = '';
+    let lastVisible = '';
+    for (const ch of source) {
+      for (const ev of s.push(ch)) if (ev.type === 'content') emitted += ev.text;
+      const visible = emitted + s.preview();
+      assert.ok(
+        visible.startsWith(lastVisible),
+        `non-monotonic URL preview on ${JSON.stringify(source)}: ${JSON.stringify(lastVisible)} -> ${JSON.stringify(visible)}`,
+      );
+      lastVisible = visible;
+    }
+    for (const ev of s.flush()) if (ev.type === 'content') emitted += ev.text;
+    assert.equal(emitted, source);
+    assert.ok(emitted.startsWith(lastVisible));
+  }
+});

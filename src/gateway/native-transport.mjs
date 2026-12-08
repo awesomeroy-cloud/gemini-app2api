@@ -210,6 +210,7 @@ export function openDirectTurn(
     if (typeof session?.close !== "function") { destroy(); return; }
     // Graceful session shutdown flushes RST_STREAM before closing the socket.
     // A hard bound still prevents a peer from holding cleanup open forever.
+    try { session?.socket?.unref?.(); } catch {}
     const cleanup = setTimeout(destroy, 250); cleanup.unref();
     session.once?.("close", () => clearTimeout(cleanup));
     try { session.close(); } catch { clearTimeout(cleanup); destroy(); }

@@ -19,7 +19,7 @@ const fail = (code, status = 400, param = null) => { throw protocolError(code, s
 export const NATIVE_MODELS = Object.freeze(['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite']);
 // Temporary compatibility alias while clients migrate from retired gemini-argon to gemini-neon (mode 3). Mode 8 is no longer Argon: it is Gemini 4 Carbon.
 export const MODEL_ALIASES = Object.freeze({ 'gemini-argon': 'gemini-neon' });
-// Native ModeCategory wire values: PRO=3 (Gemini 4 Neon), ULTRA=8 (Gemini 4 Carbon, Google AI Ultra accounts), FAST=1 (Gemini 4 Hydrogen), FLASH_LITE=6. Never auto/Plus.
+// Native ModeCategory wire values: PRO=3 (Gemini 4 Neon), ULTRA=8 (Gemini 4 Carbon, eligible Google AI Pro / Ultra accounts), FAST=1 (Gemini 4 Hydrogen), FLASH_LITE=6. Never auto/Plus.
 export const MODEL_MODES = Object.freeze({ 'gemini-neon': 3, 'gemini-carbon': 8, 'gemini-hydrogen': 1, 'gemini-flash-lite': 6 });
 export const NATIVE_SEARCH_THINKING_LEVELS = Object.freeze({
   'gemini-neon': Object.freeze([2]),

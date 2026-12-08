@@ -84,6 +84,7 @@ export class Accounts {
   }
   #raceShutdown(promise, cancelError = () => fault("REQUEST_CANCELLED", 499), extraSignal = null) {
     if (this.closed || this.shutdownController.signal.aborted || extraSignal?.aborted) {
+      Promise.resolve(promise).catch(() => {});
       return Promise.reject(cancelError());
     }
     return new Promise((resolve, reject) => {
@@ -292,7 +293,10 @@ export class Accounts {
         if (this.closed || controller.status !== "pending") return;
         if (!tokens?.refreshToken) throw fault("REFRESH_TOKEN_REQUIRED", 502);
         const identity = this.checkedIdentity(
-          await this.#raceShutdown(this.identify(tokens), () => fault("OAUTH_LOGIN_FAILED", 502)),
+          await this.#raceShutdown(
+            this.identify(tokens, { signal: this.shutdownController.signal }),
+            () => fault("OAUTH_LOGIN_FAILED", 502),
+          ),
         );
         if (this.closed || controller.status !== "pending") return;
         const bySubject = this.store.data.accounts.find(
@@ -473,8 +477,14 @@ export class Accounts {
         () => fault("REQUEST_CANCELLED", 499),
         signal,
       );
+      if (this.closed || this.shutdownController.signal.aborted || signal?.aborted) {
+        throw fault("REQUEST_CANCELLED", 499);
+      }
+      const identitySignal = signal
+        ? AbortSignal.any([signal, this.shutdownController.signal])
+        : this.shutdownController.signal;
       const rawIdentity = await this.#raceShutdown(
-        this.identify({ accessToken }),
+        this.identify({ accessToken }, { signal: identitySignal }),
         () => fault("REQUEST_CANCELLED", 499),
         signal,
       );

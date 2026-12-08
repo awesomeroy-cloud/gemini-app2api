@@ -963,7 +963,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
           const modelReg = await ctx.model.transform((editor) => {
             appliedModelTier = activeTier;
             const freeTier = activeTier === 'free';
-            // Carbon is Google AI Ultra only: Plus and Pro lose it, while their other models stay enabled.
+            // Carbon is excluded on Free and Plus plans; Pro and Ultra keep it alongside their other models.
             if (!freeTier && !isCarbonExcludedTier(activeTier)) return;
             for (const model of editor.list(PROVIDER_ID)) {
               if (freeTier ? model.id !== 'gemini-auto' : model.id === 'gemini-carbon') {

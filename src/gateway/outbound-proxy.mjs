@@ -260,11 +260,24 @@ export async function fetchWithProxy(url, init = {}, { env = process.env, fetchI
   if (init.signal?.aborted) throw init.signal.reason || new DOMException('Aborted', 'AbortError');
   return new Promise((resolve, reject) => {
     let settled = false;
+    let responseStream = null;
+    let transportClosed = false;
+    const closeTransport = () => {
+      if (transportClosed) return;
+      transportClosed = true;
+      init.signal?.removeEventListener('abort', onAbort);
+      try { socket.destroy(); } catch {}
+      try { tunnel.destroy(); } catch {}
+    };
     const done = (err, value) => {
       if (settled) return;
       settled = true;
-      init.signal?.removeEventListener('abort', onAbort);
-      if (err) reject(err); else resolve(value);
+      if (err) {
+        closeTransport();
+        reject(err);
+      } else {
+        resolve(value);
+      }
     };
     const tunnel = createConnectTunnel(proxyUrl, targetHost, targetPort, {
       signal: init.signal,
@@ -278,15 +291,16 @@ export async function fetchWithProxy(url, init = {}, { env = process.env, fetchI
       rejectUnauthorized: tlsOptions.rejectUnauthorized ?? true,
       ...(tlsOptions.ca ? { ca: tlsOptions.ca } : {}),
     });
+    // Omit `agent` so Node uses `createConnection` directly instead of constructing a per-request Agent that ignores it.
     const req = https.request({
       host: targetHost,
       port: targetPort,
       path: target.pathname + target.search,
       method: init.method || 'GET',
       headers,
-      agent: false,
       createConnection: () => socket,
     }, (res) => {
+      responseStream = res;
       const status = res.statusCode || 502;
       if (init.redirect === 'error' && status >= 300 && status < 400 && res.headers.location) {
         res.destroy();
@@ -299,19 +313,33 @@ export async function fetchWithProxy(url, init = {}, { env = process.env, fetchI
         if (Array.isArray(v)) for (const item of v) responseHeaders.append(k, item);
         else responseHeaders.set(k, String(v));
       }
-      const webBody = status === 204 || status === 304 || init.method === 'HEAD' ? null : Readable.toWeb(res);
-      done(null, new Response(webBody, { status, headers: responseHeaders }));
+      try {
+        if (status === 204 || status === 205 || status === 304 || init.method === 'HEAD') {
+          const response = new Response(null, { status, headers: responseHeaders });
+          try { res.destroy(); } catch {}
+          closeTransport();
+          done(null, response);
+          return;
+        }
+        res.once('close', closeTransport);
+        res.once('end', closeTransport);
+        res.once('error', closeTransport);
+        const webBody = Readable.toWeb(res);
+        done(null, new Response(webBody, { status, headers: responseHeaders }));
+      } catch (err) {
+        try { res.destroy(); } catch {}
+        done(err);
+      }
     });
     const onAbort = () => {
-      req.destroy();
-      socket.destroy();
-      tunnel.destroy();
-      done(init.signal?.reason || new DOMException('Aborted', 'AbortError'));
+      const reason = init.signal?.reason || new DOMException('Aborted', 'AbortError');
+      try { responseStream?.destroy(reason); } catch {}
+      try { req.destroy(reason); } catch {}
+      closeTransport();
+      done(reason);
     };
     init.signal?.addEventListener('abort', onAbort, { once: true });
     req.on('error', (err) => {
-      socket.destroy();
-      tunnel.destroy();
       done(err);
     });
     if (body) req.write(body);

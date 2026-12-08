@@ -2,6 +2,20 @@
 
 Release notes for Gemini App2API.
 
+## 1.13.2 — 2026-12-08
+
+### Graceful Shutdown & Outbound Proxy Teardown (Fixes #21), Unfinished URL Preview Hold (Fixes #23), Google AI Pro `gemini-carbon` Eligibility (Fixes #22), and OpenClaw Prefix-Cache `tool_call_id` Normalization (`pi-gemini-app@0.1.21`, `openclaw-gemini-app@0.1.17`, `opencode-gemini-app@0.1.13`, `mcp-gemini-app@0.1.12`, `gemini-app-cli@0.1.6`)
+- **Graceful Shutdown & Outbound Handle Teardown (Fixes #21)** (`src/gateway-server.mjs`, `src/gateway/app.mjs`, `src/gateway/outbound-proxy.mjs`, `src/gateway/native-transport.mjs`, `src/gateway/subscription-transport.mjs`, `src/gateway/oauth-identity.mjs`, `src/gateway/accounts.mjs`, `test/gateway-startup.test.mjs`, `test/gateway-transport.test.mjs`):
+  - Added explicit `process.exit(0)` at the end of clean `SIGTERM`/`SIGINT`/`SIGHUP` shutdown (preserving idempotent drain and `store.unlock()`) and unconditional `process.exit(1)` on startup failures so Docker containers no longer linger as zombie `unhealthy` processes.
+  - Cleared `server.close()` fallback timers on clean close, unref'd closing HTTP/2 sockets during the 250 ms graceful flush window, forwarded `shutdownController.signal` into `identifyGoogleAccount()` with early-abort rejection handling in `#raceShutdown()`, and fixed `fetchWithProxy()` to omit `agent: false` so `https.request` traverses the CONNECT tunnel, handles `204`/`205`/`304`/`HEAD` null-body responses without callback exceptions, and destroys sockets/tunnels cleanly on end or mid-body abort.
+- **Unfinished Trailing URL Preview Hold (Fixes #23)** (`src/tool-protocol.mjs`, `test/gateway-tool-fences.test.mjs`, `test/pi-extension.test.mjs`):
+  - Added a zero-allocation `O(n)` `matchUrlPreviewTrigger()` hold inside the shared `createToolCallSplitter()` (`safePendingPreview()` + `scanInlineText(..., { interrupted: true })`) that conservatively holds unfinished trailing URLs (`http://`, `https://`, `www.`, `[http://`, `[https://`, `[www.`) and URLs inside unclosed backticks until newline, closing backtick, or clean EOF — preventing post-2 KB Gemini App temporary auto-link rewrites from tripping `NON_MONOTONIC_NATIVE_RESPONSE` while preserving strict monotonicity and verbatim EOF output.
+- **Google AI Pro `gemini-carbon` Eligibility (Fixes #22)** (`src/gateway/subscription.mjs`, `src/admin-v2/app.js`, `src/gateway/mcp-core.mjs`, `src/openai-contract.mjs`, `extensions/*`, `docs/API_SUPPORT.md`, `docs/ACCOUNT_LIFECYCLE.md`, `README*.md`, tests):
+  - Removed `'pro'` from the single-source-of-truth `CARBON_EXCLUDED_TIERS` (`['free', 'plus']`), unlocking `gemini-carbon` routing and model discovery for eligible Google AI Pro accounts across Gateway, Pi, OpenClaw, and OpenCode while keeping Free and Plus excluded and letting upstream attribution/precondition verification fail closed on Pro accounts without Carbon access.
+  - Updated trilingual Admin UI exclusion badges (`Requires Pro / Ultra · not routed` / `需 Pro / Ultra 方案 · 不路由`), demo fixtures, and documentation across all packages.
+- **Strict Prefix-Cache `tool_call_id` Aliasing for OpenClaw** (`src/gateway/continuation-cache.mjs`, `test/gateway-prefix-cache.test.mjs`):
+  - Normalized OpenClaw strict-alphanumeric `call<24hex>` IDs strictly to gateway `call_<24hex>` inside prefix-cache hashing (with same-history alias collision fail-closed protection), restoring Robin continuation cache hits on stock OpenClaw sessions.
+
 ## 1.13.1 — 2026-12-07
 
 ### Remote OAuth Callback Paste in Admin UI, Zero-Param Command-Line OAuth (`gemini-gateway login`), and Pi / OpenClaw Verified `empty_response` Single Retry (Fixes #19, Fixes #20) (`pi-gemini-app@0.1.20`, `openclaw-gemini-app@0.1.16`, `opencode-gemini-app@0.1.12`, `mcp-gemini-app@0.1.11`, `gemini-app-cli@0.1.5`)

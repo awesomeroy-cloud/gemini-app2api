@@ -113,20 +113,20 @@ test("queueing ON: structural ineligibility fails immediately with 503 without w
   });
   t.after(f.close);
 
-  // Mark the sole account as confirmed Pro tier -> ineligible for gemini-carbon.
+  // Mark the sole account as confirmed Plus tier -> ineligible for gemini-carbon.
   f.store.data.accounts[0].subscription = {
     source: "official",
     provider: "google-robin",
     rpc: "GetUserStatus",
     status: "ok",
-    nativeTier: 2,
+    nativeTier: 4,
   };
   f.store.save();
 
   const t0 = Date.now();
   const res = await sendChat(f, {
     model: "gemini-carbon",
-    messages: [{ role: "user", content: "Carbon test on Pro" }],
+    messages: [{ role: "user", content: "Carbon test on Plus" }],
   });
   const elapsed = Date.now() - t0;
   assert.equal(res.status, 503);
@@ -142,7 +142,7 @@ test("queueing ON: cross-model non-HoL wakeup lets idle neon account bypass bloc
   });
   t.after(f.close);
 
-  // acc-0: Ultra (Carbon + Neon); acc-1: Pro (Neon only).
+  // acc-0: Ultra (Carbon + Neon); acc-1: Plus (Neon only).
   f.store.data.accounts[0].subscription = {
     source: "official",
     provider: "google-robin",
@@ -155,7 +155,7 @@ test("queueing ON: cross-model non-HoL wakeup lets idle neon account bypass bloc
     provider: "google-robin",
     rpc: "GetUserStatus",
     status: "ok",
-    nativeTier: 2,
+    nativeTier: 4,
   };
   f.store.save();
 

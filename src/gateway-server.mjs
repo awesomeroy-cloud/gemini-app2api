@@ -172,6 +172,7 @@ try {
       } catch {}
       process.exit(1);
     }
+    process.exit(0);
   };
   const onSignal = () => {
     void shutdown();
@@ -208,6 +209,5 @@ try {
       }) + "\n",
     );
   } catch {}
-  process.exitCode = 1;
-  if (!startupClose.ok || startupUnlockFailed) process.exit(1);
+  process.exit(1);
 }

@@ -54,7 +54,7 @@ function readCliVersion() {
       // Try fallback manifest path.
     }
   }
-  return '0.1.5';
+  return '0.1.6';
 }
 
 export const CLI_VERSION = readCliVersion();
@@ -75,7 +75,7 @@ Usage:
   gemini-app --help                        Show this help
 
 Options for \`ask\`:
-  -m, --model <id>         gemini-neon (default), gemini-carbon (Ultra only), gemini-hydrogen, gemini-flash-lite, gemini-auto
+  -m, --model <id>         gemini-neon (default), gemini-carbon (Pro/Ultra), gemini-hydrogen, gemini-flash-lite, gemini-auto
   -s, --system <text>      System instructions
       --system-file <path> Read system instructions from a local file (max 512 KiB)
   -t, --thinking <level>   0..2 or off|none|minimal|low|medium|high|xhigh (default: 2)

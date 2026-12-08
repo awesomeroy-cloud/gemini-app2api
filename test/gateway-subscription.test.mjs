@@ -428,12 +428,12 @@ test('Carbon verification needs mode 8 plus Carbon attribution and records attri
   for (const model of ['__proto__', 'constructor', 'prototype']) assert.equal(verifiedState(model, { model, resolvedModeCategory: 8, attribution: 'Used 4 Carbon High model' }), null);
 });
 
-test('Carbon routing leaves confirmed Free, Plus and Pro accounts out unless verified after the plan snapshot; Ultra, Ultra Neon and unconfirmed plans are not excluded', () => {
+test('Carbon routing leaves confirmed Free and Plus accounts out unless verified after the plan snapshot; Pro, Ultra, Ultra Neon and unconfirmed plans are not excluded', () => {
   const CARBON = 'gemini-carbon';
   const snapshotAt = Date.parse('2026-11-20T12:00:00.000Z');
   const official = (nativeTier, extra = {}) => safeSubscription({ source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: 'ok', nativeTier, updatedAt: new Date(snapshotAt).toISOString(), ...extra });
   const verifiedAt = at => ({ [CARBON]: { state: 'verified', checkedAt: at, mode: 8, attributionVerified: true } });
-  for (const [nativeTier, plan] of [[1, 'free'], [4, 'plus'], [2, 'pro']]) {
+  for (const [nativeTier, plan] of [[1, 'free'], [4, 'plus']]) {
     const account = { subscription: official(nativeTier) };
     assert.equal(account.subscription.tier, plan);
     assert.equal(isConfirmedCarbonExcludedSubscription(account), true, plan);
@@ -453,11 +453,12 @@ test('Carbon routing leaves confirmed Free, Plus and Pro accounts out unless ver
     for (const other of ['gemini-hydrogen', 'gemini-flash-lite']) assert.equal(modelRoutingAllowed(account, other), true, plan + ' ' + other);
   }
   for (const [label, account] of [
+    ['pro', { subscription: official(2) }],
     ['ultra', { subscription: official(3) }],
     ['ultra_neon', { subscription: official(5) }],
     ['unknown tier', { subscription: official(99) }],
     ['error status', { subscription: official(1, { status: 'error', errorCode: 'SUBSCRIPTION_TIMEOUT' }) }],
-    ['not official', { subscription: { source: 'unknown', rpc: 'GetUserStatus', status: 'ok', tier: 'pro', nativeTier: 2 } }],
+    ['not official', { subscription: { source: 'unknown', rpc: 'GetUserStatus', status: 'ok', tier: 'plus', nativeTier: 4 } }],
     ['unqueried', { subscription: safeSubscription({}) }],
     ['no subscription', {}],
   ]) {
@@ -467,7 +468,7 @@ test('Carbon routing leaves confirmed Free, Plus and Pro accounts out unless ver
   for (const model of ['__proto__', 'constructor', 'prototype']) assert.equal(modelRoutingAllowed({ subscription: official(1) }, model), true);
 });
 
-test('Pool and HTTP keep Carbon off confirmed Free/Plus/Pro accounts, route it to Ultra, and record mode 8 with Carbon attribution', async t => {
+test('Pool and HTTP keep Carbon off confirmed Free/Plus accounts, route it to Pro/Ultra, and record mode 8 with Carbon attribution', async t => {
   const f = await fixture({ accountCount: 2, allowFailover: false });
   t.after(f.close);
   const official = nativeTier => ({ source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: 'ok', nativeTier, updatedAt: '2026-11-20T12:00:00.000Z' });
@@ -475,7 +476,7 @@ test('Pool and HTTP keep Carbon off confirmed Free/Plus/Pro accounts, route it t
   const ids = model => f.app.pool.available(model).map(a => a.id).sort();
   assert.deepEqual(snap('acc-0').planExcludedModels, []);
   assert.equal(snap('acc-0').routingEligibilityByModel['gemini-carbon'], true);
-  for (const [nativeTier, excluded] of [[1, ['gemini-neon', 'gemini-carbon']], [4, ['gemini-carbon']], [2, ['gemini-carbon']], [3, []], [5, []]]) {
+  for (const [nativeTier, excluded] of [[1, ['gemini-neon', 'gemini-carbon']], [4, ['gemini-carbon']], [2, []], [3, []], [5, []]]) {
     f.store.data.accounts[0].subscription = official(nativeTier);
     const a = snap('acc-0');
     assert.deepEqual(a.planExcludedModels, excluded, 'tier ' + nativeTier);
@@ -485,9 +486,9 @@ test('Pool and HTTP keep Carbon off confirmed Free/Plus/Pro accounts, route it t
     assert.equal(ids('gemini-carbon').includes('acc-0'), !excluded.includes('gemini-carbon'));
   }
   assert.deepEqual(snap('acc-1').planExcludedModels, []);
-  // acc-0 is a confirmed Pro plan and acc-1 a confirmed Ultra plan: only acc-1 may serve Carbon.
-  f.store.data.accounts[0].subscription = official(2);
-  f.store.data.accounts[1].subscription = official(3);
+  // acc-0 is a confirmed Plus plan and acc-1 a confirmed Pro plan: only acc-1 may serve Carbon.
+  f.store.data.accounts[0].subscription = official(4);
+  f.store.data.accounts[1].subscription = official(2);
   f.store.save();
   assert.deepEqual(ids('gemini-carbon'), ['acc-1']);
   assert.deepEqual(ids('gemini-neon'), ['acc-0', 'acc-1']);
@@ -495,16 +496,49 @@ test('Pool and HTTP keep Carbon off confirmed Free/Plus/Pro accounts, route it t
   const served = await f.api('/v1/chat/completions', { method: 'POST', body });
   assert.equal(served.status, 200); assert.equal(served.headers.get('x-native-mode'), '8'); await served.text();
   assert.equal(f.seen.length, 1); assert.equal(f.seen[0].modeCategory, 8);
-  const [pro, ultra] = f.app.accounts.list();
-  assert.equal(pro.modelStates['gemini-carbon'].state, 'unverified');
-  assert.equal(ultra.modelStates['gemini-carbon'].state, 'verified'); assert.equal(ultra.modelStates['gemini-carbon'].mode, 8);
+  const [plus, pro] = f.app.accounts.list();
+  assert.equal(plus.modelStates['gemini-carbon'].state, 'unverified');
+  assert.equal(pro.modelStates['gemini-carbon'].state, 'verified'); assert.equal(pro.modelStates['gemini-carbon'].mode, 8);
   assert.equal(f.store.data.accounts[1].providerStates['gemini-carbon'].attributionVerified, true);
-  assert.equal(ultra.modelStates['gemini-neon'].state, 'unverified');
+  assert.equal(pro.modelStates['gemini-neon'].state, 'unverified');
   assert.equal((await (await f.request('/ready')).json()).upstreamVerified, false); // /ready stays Neon-only: a verified Carbon turn does not move it
-  // Without an Ultra account in the pool Carbon is refused before any upstream call, while Neon is still served.
+  // Without an eligible Pro/Ultra account in the pool Carbon is refused before any upstream call, while Neon is still served on Plus.
   f.store.data.accounts[1].enabled = false;
   const refused = await f.api('/v1/chat/completions', { method: 'POST', body }); assert.equal(refused.status, 503); await refused.text();
   assert.equal(f.seen.length, 1);
   const neon = await f.api('/v1/chat/completions', { method: 'POST', body: { ...body, model: 'gemini-neon' } });
   assert.equal(neon.status, 200); await neon.text(); assert.equal(f.seen.at(-1).modeCategory, 3);
+});
+
+test('Confirmed Pro account without upstream Carbon entitlement fails honestly on precondition or downgrade while keeping Neon usable', async t => {
+  const f = await fixture({
+    accountCount: 1,
+    allowFailover: false,
+    downgradeBackoffRetries: 0,
+    turns: [
+      { text: 'Downgraded Neon answer', mode: 3, attribution: 'Used 4 Neon High model' },
+      'Neon ok',
+    ],
+  });
+  t.after(f.close);
+  f.store.data.accounts[0].subscription = { source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: 'ok', nativeTier: 2, updatedAt: '2026-11-20T12:00:00.000Z' };
+  f.store.save();
+  // 1. Upstream downgrades mode 8 Carbon request to mode 3 Neon -> rejected with 502 MODEL_DOWNGRADE_REJECTED, Carbon stays unverified.
+  const downgraded = await f.api('/v1/chat/completions', { method: 'POST', body: { model: 'gemini-carbon', messages: [{ role: 'user', content: 'Carbon downgrade check' }] } });
+  assert.equal(downgraded.status, 502);
+  assert.equal((await downgraded.json()).error.code, 'MODEL_DOWNGRADE_REJECTED');
+  assert.equal(f.app.accounts.list()[0].modelStates['gemini-carbon'].state, 'unverified');
+  // 2. Upstream rejects mode 8 Carbon request with gRPC FAILED_PRECONDITION (9) -> Carbon recorded as rejected, Neon stays usable.
+  const origOpenTurn = f.app.provider.openTurn;
+  f.app.provider.openTurn = (token, opts) => opts.modeCategory === 8
+    ? { events: (async function* () { yield { type: 'end', httpStatus: 200, grpcStatus: 9, grpcMessage: 'FAILED_PRECONDITION' }; })(), cancel() {} }
+    : origOpenTurn(token, opts);
+  const precond = await f.api('/v1/chat/completions', { method: 'POST', body: { model: 'gemini-carbon', messages: [{ role: 'user', content: 'Carbon precondition check' }] } });
+  assert.equal(precond.status, 502);
+  assert.equal((await precond.json()).error.code, 'NATIVE_PRECONDITION_REQUIRED');
+  assert.equal(f.app.accounts.list()[0].modelStates['gemini-carbon'].state, 'rejected');
+  const neon = await f.api('/v1/chat/completions', { method: 'POST', body: { model: 'gemini-neon', messages: [{ role: 'user', content: 'Neon still works' }] } });
+  assert.equal(neon.status, 200);
+  await neon.text();
+  assert.equal(f.app.accounts.list()[0].modelStates['gemini-neon'].state, 'verified');
 });

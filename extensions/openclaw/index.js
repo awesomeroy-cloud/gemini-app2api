@@ -54,7 +54,7 @@ export function buildGeminiAppOpenClawProvider(deps = {}) {
         wizard: {
           choiceId: 'gemini-app-oauth',
           choiceLabel: 'Gemini App (Google OAuth)',
-          choiceHint: 'Sign in with your Google Gemini subscription (Neon 512k, Carbon 512k on Ultra, Hydrogen 512k, Flash Lite, Auto)',
+          choiceHint: 'Sign in with your Google Gemini subscription (Neon 512k, Carbon 512k on Pro/Ultra, Hydrogen 512k, Flash Lite, Auto)',
           groupId: 'google',
           groupLabel: 'Google',
           methodId: 'oauth',

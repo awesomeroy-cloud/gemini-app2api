@@ -1084,9 +1084,9 @@ async function testAccountModel(a, model) {
 }
 const modelExcludedByPlan = (a, model) =>
   Array.isArray(a.planExcludedModels) && a.planExcludedModels.includes(model);
-// Carbon is Google AI Ultra only in the Gemini app, so its exclusion is not a Free-plan case; Neon keeps the Free wording.
+// Carbon is available on eligible Pro and Ultra plans (excluded on Free and Plus); Neon keeps the Free wording.
 const planExcludedLabel = model => model === 'gemini-carbon'
-  ? L('Ultra plan only · not routed', '僅限 Ultra 方案 · 不路由', '仅限 Ultra 方案 · 不路由')
+  ? L('Requires Pro / Ultra · not routed', '需 Pro / Ultra 方案 · 不路由', '需 Pro / Ultra 方案 · 不路由')
   : L('Free plan · not routed', '免費方案 · 不路由', '免费方案 · 不路由');
 function modelStateLabel(state) {
   return ({ unverified: L('Not verified', '未驗證'), verified: L('Last verified', '曾成功驗證'), rejected: L('Previous upstream rejection', '曾被上游拒絕'), blocked: L('Previous account rejection (historical)', '過往帳戶拒絕紀錄') })[state] || L('Not verified', '未驗證');
@@ -1229,7 +1229,7 @@ function poolPulseGrid() {
 function presetSnippetText(preset = S.preset) {
   const base = gatewayBaseUrl();
   if (preset === 'cline') {
-    return `// Plan / Daily Flagship: gemini-neon (512k Pro · ~1.6-2x quota; gemini-argon aliases here)\n// Fast / High-Volume:    gemini-hydrogen (512k · ~2x faster)\n// Google AI Ultra only:  gemini-carbon\n{\n  "apiProvider": "openai",\n  "openAiBaseUrl": ${JSON.stringify(base)},\n  "openAiModelId": "gemini-neon"\n}`;
+    return `// Plan / Daily Flagship: gemini-neon (512k Pro · ~1.6-2x quota; gemini-argon aliases here)\n// Fast / High-Volume:    gemini-hydrogen (512k · ~2x faster)\n// Google AI Pro / Ultra: gemini-carbon\n{\n  "apiProvider": "openai",\n  "openAiBaseUrl": ${JSON.stringify(base)},\n  "openAiModelId": "gemini-neon"\n}`;
   }
   if (preset === 'mcp') {
     const mcpUrl = gatewayMcpUrl();
@@ -2822,7 +2822,6 @@ function makeDemo() {
       id: 'acct_primary', label: 'Primary workspace', enabled: true, status: 'ready', authenticationStatus: 'signed_in', cooldownUntil: null, lastUsedAt: ago(12), inFlight: 2, requests: 1842, failures: 8,
       quota: { source: 'unknown', remainingPercent: null, updatedAt: null },
       subscription: { source: 'official', status: 'ok', tier: 'pro', updatedAt: ago(600) },
-      planExcludedModels: ['gemini-carbon'],
       modelTelemetry: {
         'gemini-hydrogen': entry(1120, 1114, 5, 1, 4820480, 4, 1, 2, { quota: 2, transient: 1, soft_error: 1, protocol: 1 }, ago(12)),
         'gemini-neon': entry(540, 537, 2, 1, 2359296, 2, 1, 1, { quota: 1, soft_error: 1 }, ago(45)),
@@ -2842,7 +2841,8 @@ function makeDemo() {
     {
       id: 'acct_reserve', label: 'Reserve account', enabled: true, status: 'ready', authenticationStatus: 'signed_in', cooldownUntil: null, lastUsedAt: ago(280), inFlight: 0, requests: 218, failures: 6,
       quota: { source: 'unknown', remainingPercent: null, updatedAt: null },
-      subscription: { source: 'unknown', status: 'unknown', tier: 'unknown', updatedAt: null },
+      subscription: { source: 'official', status: 'ok', tier: 'plus', updatedAt: ago(900) },
+      planExcludedModels: ['gemini-carbon'],
       modelTelemetry: {
         'gemini-hydrogen': entry(132, 129, 3, 0, 512000, 3, 1, 1, { quota: 1, transient: 1, soft_error: 1 }, ago(280)),
         'gemini-neon': entry(62, 60, 2, 0, 229376, 1, 0, 1, { quota: 1, transient: 1 }, ago(640)),

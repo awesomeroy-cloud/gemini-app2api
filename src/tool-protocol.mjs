@@ -332,6 +332,29 @@ function callerResultPreviewCut(str) {
  * unquoted wire-format `[Caller tool result]` + `{"tool_call_id":...}` block is
  * rejected as recoverable MALFORMED_TOOL_CALL when leading (no prior visible
  * text) or suppressed when trailing after real visible text. */
+const URL_PREVIEW_TRIGGERS = ['http://', 'https://', 'www.', '[http://', '[https://', '[www.'];
+function isAsciiAlnum(code) {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+function matchUrlPreviewTrigger(str, i) {
+  if (i > 0 && isAsciiAlnum(str.charCodeAt(i - 1))) return 'none';
+  const rem = str.length - i;
+  let partial = false;
+  for (let t = 0; t < URL_PREVIEW_TRIGGERS.length; t++) {
+    const trig = URL_PREVIEW_TRIGGERS[t];
+    const len = rem < trig.length ? rem : trig.length;
+    let k = 0;
+    for (; k < len; k++) {
+      let c = str.charCodeAt(i + k);
+      if (c >= 65 && c <= 90) c += 32;
+      if (c !== trig.charCodeAt(k)) break;
+    }
+    if (k === trig.length) return 'full';
+    if (k === rem) partial = true;
+  }
+  return partial ? 'partial' : 'none';
+}
+
 export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBytes(12).toString('hex'), policy = compileToolPolicy([]) } = {}) {
   let pending = '', scanned = 0, seen = 0, closed = false, suppressed = false, bytes = 0, consumedChars = 0;
   let mode = 'text', marker = '`', fenceLength = 3, toolBody = '', toolBytes = 0, headerBytes = 0, inlineTicks = 0;
@@ -403,6 +426,11 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
         while (text[i] === '`' && text[i - 1] === '`') i++;
         continue;
       }
+      if (interrupted && !ticks && matchUrlPreviewTrigger(text, i) !== 'none') {
+        if (i) pushContent(events, text.slice(0, i));
+        if (persistTicks) inlineTicks = 0;
+        return;
+      }
       if (text[i] !== '`') { i++; continue; }
       let end = i; while (text[end] === '`') end++;
       const length = end - i;
@@ -415,7 +443,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
         return;
       }
       if (!ticks) {
-        if (!persistTicks) {
+        if (!persistTicks || interrupted) {
           if (lastBacktickRun === null) {
             lastBacktickRun = new Map();
             for (let j = i; j < text.length;) {
@@ -601,13 +629,17 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
   };
   // Incremental O(n) preview scanner matching scanInlineText()'s backtick and escape rules.
   // Resets automatically whenever pending advances to a new line (consumedChars changes).
-  let pLineOffset = -1, pIdx = 0, pTicks = 0, pHold = -1, pRunStart = -1, pEscTicks = false;
+  // `pTickUrlHold` conservatively holds URL triggers inside an unclosed backtick span until
+  // the matching closing backtick arrives (releasing immediately once closed) so preview()
+  // and flush({ interrupted: true }) agree on unmatched backticks.
+  let pLineOffset = -1, pIdx = 0, pTicks = 0, pHold = -1, pTickUrlHold = -1, pRunStart = -1, pEscTicks = false;
   const safePendingPreview = str => {
     if (pLineOffset !== consumedChars) {
       pLineOffset = consumedChars;
       pIdx = 0;
       pTicks = inlineTicks;
       pHold = -1;
+      pTickUrlHold = -1;
       pRunStart = -1;
       pEscTicks = false;
     }
@@ -627,10 +659,11 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
         return str.slice(0, pHold);
       }
       if (pIdx === str.length) {
+        if (pTickUrlHold >= 0) return str.slice(0, pTickUrlHold);
         return (atLineOpen || !pTicks) ? (atLineOpen ? '' : str.slice(0, pRunStart)) : str;
       }
       if (!pTicks) pTicks = length;
-      else if (pTicks === length) pTicks = 0;
+      else if (pTicks === length) { pTicks = 0; pTickUrlHold = -1; }
       pRunStart = -1;
     }
     let i = pIdx;
@@ -649,7 +682,18 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
         pIdx = i;
         continue;
       }
-      if (str[i] !== '`') { i++; pIdx = i; continue; }
+      if (str[i] !== '`') {
+        if (!pTicks) {
+          const urlMatch = matchUrlPreviewTrigger(str, i);
+          if (urlMatch === 'full') { pHold = i; pIdx = i; return str.slice(0, pHold); }
+          if (urlMatch === 'partial') { pIdx = i; return str.slice(0, i); }
+        } else if (pTickUrlHold < 0) {
+          const urlMatch = matchUrlPreviewTrigger(str, i);
+          if (urlMatch === 'full') { pTickUrlHold = i; }
+          else if (urlMatch === 'partial') { pIdx = i; return str.slice(0, i); }
+        }
+        i++; pIdx = i; continue;
+      }
       let end = i;
       while (end < str.length && str[end] === '`') end++;
       const length = end - i;
@@ -662,14 +706,15 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       if (end === str.length) {
         pRunStart = i;
         pIdx = end;
+        if (pTickUrlHold >= 0) return str.slice(0, pTickUrlHold);
         return (atLineOpen || !pTicks) ? (atLineOpen ? '' : str.slice(0, i)) : str;
       }
       if (!pTicks) pTicks = length;
-      else if (pTicks === length) pTicks = 0;
+      else if (pTicks === length) { pTicks = 0; pTickUrlHold = -1; }
       i = end;
       pIdx = i;
     }
-    return str;
+    return pTickUrlHold >= 0 ? str.slice(0, pTickUrlHold) : str;
   };
   return {
     push(text) {

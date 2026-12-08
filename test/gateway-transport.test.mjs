@@ -1,8 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import https from "node:https";
 import http2 from "node:http2";
 import net from "node:net";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
 import {
   openDirectTurn,
   NATIVE_COMPATIBILITY_VERSION,
@@ -13,6 +18,7 @@ import {
 import {
   resolveOutboundProxy,
   createConnectTunnel,
+  fetchWithProxy,
 } from "../src/gateway/outbound-proxy.mjs";
 import { NativeDirectProvider } from "../src/native-provider.mjs";
 import { automaticRecoveryKind } from "../src/gateway/automatic-recovery.mjs";
@@ -765,4 +771,111 @@ test("buildConsumerToolInitial rejects leading UTF-8 BOM and lone surrogates ide
   );
   const interior = buildConsumerToolInitial({ userText: "ok\uFEFFinterior 🚀" });
   assert.ok(Buffer.isBuffer(interior) && interior.length > 0);
+});
+
+test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handles 205 safely, and destroys tunnel on end/abort (#21)", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "proxy-h1-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const keyPath = path.join(dir, "key.pem");
+  const certPath = path.join(dir, "cert.pem");
+  const gen = spawnSync("openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+    "-keyout", keyPath, "-out", certPath, "-days", "1",
+    "-subj", "/CN=proxy-only.invalid",
+  ], { encoding: "utf8" });
+  if (gen.status !== 0) {
+    t.skip("openssl unavailable");
+    return;
+  }
+
+  let slowRes = null;
+  const target = https.createServer({
+    key: fs.readFileSync(keyPath),
+    cert: fs.readFileSync(certPath),
+  }, (req, res) => {
+    if (req.url === "/205") {
+      res.writeHead(205, { "content-length": "0" });
+      res.end();
+      return;
+    }
+    if (req.url === "/slow") {
+      slowRes = res;
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.write("chunk1-");
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/plain", connection: "keep-alive" });
+    res.end("via-connect-only");
+  });
+  await new Promise((r) => target.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => {
+    try { slowRes?.destroy(); } catch {}
+    target.closeAllConnections?.();
+    target.close(r);
+  }));
+
+  const targetPort = target.address().port;
+  const tunnelClosedEvents = [];
+  let connectTargets = [];
+  const proxy = http.createServer();
+  proxy.on("connect", (req, clientSocket, head) => {
+    connectTargets.push(req.url);
+    // Only route the unroutable hostname proxy-only.invalid to our local HTTPS server.
+    if (req.url !== "proxy-only.invalid:443") {
+      clientSocket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+      clientSocket.destroy();
+      return;
+    }
+    const closed = new Promise((resolve) => clientSocket.once("close", resolve));
+    tunnelClosedEvents.push(closed);
+    const upstream = net.connect(targetPort, "127.0.0.1", () => {
+      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head?.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on("error", () => clientSocket.destroy());
+    clientSocket.on("error", () => upstream.destroy());
+  });
+  await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => {
+    proxy.closeAllConnections?.();
+    proxy.close(r);
+  }));
+
+  const env = { HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}` };
+  const tlsOptions = { rejectUnauthorized: false };
+
+  // 1. Unroutable host succeeds ONLY because https.request traverses our CONNECT tunnel, and socket closes on body end.
+  const okRes = await fetchWithProxy("https://proxy-only.invalid/ok", {}, { env, tlsOptions });
+  assert.equal(okRes.status, 200);
+  assert.equal(await okRes.text(), "via-connect-only");
+  assert.deepEqual(connectTargets, ["proxy-only.invalid:443"]);
+  await Promise.race([
+    tunnelClosedEvents[0],
+    new Promise((_, rej) => setTimeout(() => rej(new Error("tunnel socket stayed open after 200 end")), 2000)),
+  ]);
+
+  // 2. 205 Reset Content returns cleanly with null body (never throws TypeError inside response callback) and closes tunnel.
+  const resetRes = await fetchWithProxy("https://proxy-only.invalid/205", {}, { env, tlsOptions });
+  assert.equal(resetRes.status, 205);
+  assert.equal(resetRes.body, null);
+  await Promise.race([
+    tunnelClosedEvents[1],
+    new Promise((_, rej) => setTimeout(() => rej(new Error("tunnel socket stayed open after 205")), 2000)),
+  ]);
+
+  // 3. Mid-body abort rejects body read and destroys tunnel socket promptly.
+  const ac = new AbortController();
+  const slowResp = await fetchWithProxy("https://proxy-only.invalid/slow", { signal: ac.signal }, { env, tlsOptions });
+  assert.equal(slowResp.status, 200);
+  const reader = slowResp.body.getReader();
+  const first = await reader.read();
+  assert.equal(Buffer.from(first.value).toString("utf8"), "chunk1-");
+  ac.abort(new DOMException("aborted-mid-body", "AbortError"));
+  await assert.rejects(() => reader.read());
+  await Promise.race([
+    tunnelClosedEvents[2],
+    new Promise((_, rej) => setTimeout(() => rej(new Error("tunnel socket stayed open after mid-body abort")), 2000)),
+  ]);
 });
