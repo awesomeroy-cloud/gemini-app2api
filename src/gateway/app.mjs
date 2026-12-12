@@ -1105,7 +1105,6 @@ export function createGateway({
             ...(timings ? { timings } : {}),
             ...(cancellationSource ? { cancellationSource } : {}),
             providerAttempts,
-            ...(providerFailures.length ? { providerFailures } : {}),
             ...(outputIncomplete ? { outputIncomplete: true } : {}),
             ...(nativeResponseRevisions !== null ? { nativeResponseRevisions } : {}),
           },

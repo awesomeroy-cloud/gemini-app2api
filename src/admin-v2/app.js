@@ -1880,9 +1880,11 @@ function extractAuditBlocks(d) {
   }
   const reqBlocks = [];
   let systemPrompt = '';
+  let compacted = null;
   if (d.request_body) {
     try {
       const body = JSON.parse(d.request_body);
+      if (body && typeof body._audit_compacted === 'object') compacted = body._audit_compacted;
       if (typeof body.instructions === 'string' && body.instructions.trim()) systemPrompt = body.instructions;
       if (Array.isArray(body.messages)) {
         for (const m of body.messages) {
@@ -1925,7 +1927,14 @@ function extractAuditBlocks(d) {
           } else {
             const role = item?.role || item?.type || 'user';
             const text = typeof item?.content === 'string' ? item.content
-              : Array.isArray(item?.content) ? item.content.map(p => typeof p === 'string' ? p : p?.text || JSON.stringify(p)).join('\n')
+              : Array.isArray(item?.content) ? item.content.map(p => {
+                if (typeof p === 'string') return p;
+                if (typeof p?.text === 'string') return p.text;
+                if (p?.type === 'image_url' || p?.type === 'input_image') return '[image]';
+                if (p?.type === 'input_audio' || p?.type === 'audio') return `[audio${p?.input_audio?.format ? `:${p.input_audio.format}` : ''}]`;
+                if (p?.type === 'video_url' || p?.type === 'input_video' || p?.type === 'video') return '[video]';
+                return JSON.stringify(p);
+              }).join('\n')
               : typeof item?.text === 'string' ? item.text
               : JSON.stringify(item, null, 2);
             reqBlocks.push({ type: 'text', role, text });
@@ -1937,7 +1946,7 @@ function extractAuditBlocks(d) {
       reqBlocks.push({ type: 'text', role: 'request', text: d.request_body });
     }
   }
-  return { resBlocks, reqBlocks, systemPrompt };
+  return { resBlocks, reqBlocks, systemPrompt, compacted };
 }
 function extractAuditCitations(raw) {
   if (!raw) return [];
@@ -1999,7 +2008,7 @@ function renderAuditDrawer() {
   }
   const d = a.detail;
   const modelText = d.served_model && d.served_model !== d.model ? `${d.model} → ${d.served_model}` : (d.model || '-');
-  const { resBlocks, reqBlocks, systemPrompt } = extractAuditBlocks(d);
+  const { resBlocks, reqBlocks, systemPrompt, compacted } = extractAuditBlocks(d);
   const toolsFormatted = prettyJsonText(d.tool_calls);
   const errFormatted = prettyJsonText(d.error);
   const reqFormatted = prettyJsonText(d.request_body);
@@ -2077,6 +2086,11 @@ function renderAuditDrawer() {
           btn(L('Collapse all', '全部摺疊'), () => toggleGroup(reqGroup, false), { class: 'compact quiet' }),
         ),
       ),
+      ...(compacted ? [notice(L(
+        `Request compacted to valid JSON (${humanBytes(compacted.original_bytes || 0)}${finite(compacted.kept_items) && finite(compacted.total_items) ? ` · kept ${compacted.kept_items}/${compacted.total_items} items` : ''}${finite(compacted.tools_summarized) && compacted.tools_summarized > 0 ? ` · ${compacted.tools_summarized} tools summarized` : ''}).`,
+        `請求已結構化裁剪為有效 JSON（原始 ${humanBytes(compacted.original_bytes || 0)}${finite(compacted.kept_items) && finite(compacted.total_items) ? ` · 保留 ${compacted.kept_items}/${compacted.total_items} 條` : ''}${finite(compacted.tools_summarized) && compacted.tools_summarized > 0 ? ` · ${compacted.tools_summarized} 個工具已摘要` : ''}）。`,
+        `请求已结构化裁剪为有效 JSON（原始 ${humanBytes(compacted.original_bytes || 0)}${finite(compacted.kept_items) && finite(compacted.total_items) ? ` · 保留 ${compacted.kept_items}/${compacted.total_items} 条` : ''}${finite(compacted.tools_summarized) && compacted.tools_summarized > 0 ? ` · ${compacted.tools_summarized} 个工具已摘要` : ''}）。`,
+      ), 'amber')] : []),
       reqGroup,
     );
 

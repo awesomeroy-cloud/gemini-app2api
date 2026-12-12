@@ -140,6 +140,180 @@ function stringifySanitizedBody(body) {
   });
 }
 
+function clipStringUtf8(str, maxBytes) {
+  if (typeof str !== "string" || !str) return "";
+  const buf = Buffer.from(str, "utf8");
+  if (buf.length <= maxBytes) return str;
+  if (maxBytes < 128) return truncateUtf8(str, maxBytes).text;
+  const markerBudget = 48;
+  const usable = Math.max(64, maxBytes - markerBudget);
+  const headBytes = Math.floor(usable * 0.75);
+  const tailBytes = Math.max(16, usable - headBytes);
+  let headEnd = headBytes;
+  while (headEnd > 0 && (buf[headEnd] & 0xc0) === 0x80) headEnd--;
+  let tailStart = Math.max(headEnd, buf.length - tailBytes);
+  while (tailStart < buf.length && (buf[tailStart] & 0xc0) === 0x80) tailStart++;
+  const head = buf.subarray(0, headEnd).toString("utf8");
+  const tail = buf.subarray(tailStart).toString("utf8");
+  const omitted = Math.max(0, str.length - head.length - tail.length);
+  return `${head}\n…[truncated ${omitted} chars]…\n${tail}`;
+}
+
+function compactJsonValue(val, maxStrBytes, depth = 0) {
+  if (typeof val === "string") return clipStringUtf8(val, maxStrBytes);
+  if (!val || typeof val !== "object") return val;
+  if (depth >= 6) return "[nested value omitted]";
+  if (Array.isArray(val)) {
+    const limit = Math.min(val.length, 64);
+    const perItem = limit > 1 ? Math.max(256, Math.floor(maxStrBytes / Math.min(limit, 4))) : maxStrBytes;
+    const arr = [];
+    for (let i = 0; i < limit; i++) arr.push(compactJsonValue(val[i], perItem, depth + 1));
+    if (val.length > limit) arr.push(`[audit: omitted ${val.length - limit} array items]`);
+    return arr;
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(val)) {
+    out[k] = compactJsonValue(v, maxStrBytes, depth + 1);
+  }
+  return out;
+}
+
+function buildCompactedRequestBody(parsed, origBytes, maxBytes, { instructionsCap, toolsCap, headCap, itemStrCap, extraFieldCap }) {
+  const out = {};
+  const special = new Set(["messages", "input", "tools", "instructions", "prompt"]);
+  for (const [k, v] of Object.entries(parsed)) {
+    if (special.has(k)) continue;
+    let size = 0;
+    try { size = Buffer.byteLength(JSON.stringify(v), "utf8"); } catch { continue; }
+    if (size <= extraFieldCap) out[k] = v;
+    else out[k] = compactJsonValue(v, Math.max(256, Math.floor(extraFieldCap / 2)));
+  }
+  if (typeof parsed.instructions === "string") {
+    out.instructions = clipStringUtf8(parsed.instructions, instructionsCap);
+  }
+  if (typeof parsed.prompt === "string") {
+    out.prompt = clipStringUtf8(parsed.prompt, Math.max(instructionsCap, Math.floor(maxBytes * 0.5)));
+  }
+  let toolsSummarized = 0;
+  if (Array.isArray(parsed.tools)) {
+    const rawToolsBytes = Buffer.byteLength(JSON.stringify(parsed.tools), "utf8");
+    if (rawToolsBytes <= toolsCap) {
+      out.tools = parsed.tools;
+    } else {
+      toolsSummarized = parsed.tools.length;
+      const slim = parsed.tools.map((t) => {
+        const name = t?.name || t?.function?.name || t?.type || "tool";
+        const desc = typeof t?.description === "string" ? t.description : (typeof t?.function?.description === "string" ? t.function.description : "");
+        return { type: t?.type || "function", name, ...(desc ? { description: clipStringUtf8(desc, 160) } : {}) };
+      });
+      if (Buffer.byteLength(JSON.stringify(slim), "utf8") <= toolsCap) {
+        out.tools = slim;
+      } else {
+        out.tools = parsed.tools.slice(0, 80).map((t) => t?.name || t?.function?.name || t?.type || "tool");
+      }
+    }
+  }
+  const listKey = Array.isArray(parsed.messages) ? "messages" : Array.isArray(parsed.input) ? "input" : null;
+  let totalItems = 0;
+  let keptItems = 0;
+  let omittedItems = 0;
+  if (listKey) {
+    const list = parsed[listKey];
+    totalItems = list.length;
+    const baseBytes = Buffer.byteLength(JSON.stringify(out), "utf8");
+    const remaining = Math.max(4096, maxBytes - baseBytes - 1024);
+    const headBudget = Math.min(headCap, Math.floor(remaining * 0.25));
+    const head = [];
+    let headBytes = 0;
+    let headIdx = 0;
+    while (headIdx < list.length) {
+      const item = list[headIdx];
+      const role = item?.role;
+      if (role !== "system" && role !== "developer") break;
+      const compacted = compactJsonValue(item, Math.min(itemStrCap, headBudget));
+      const b = Buffer.byteLength(JSON.stringify(compacted), "utf8") + 1;
+      if (headBytes + b > headBudget) break;
+      head.push(compacted);
+      headBytes += b;
+      headIdx++;
+    }
+    const tailBudget = Math.max(2048, remaining - headBytes - 256);
+    const tail = [];
+    let tailBytes = 0;
+    for (let i = list.length - 1; i >= headIdx; i--) {
+      let compacted = compactJsonValue(list[i], itemStrCap);
+      let b = Buffer.byteLength(JSON.stringify(compacted), "utf8") + 1;
+      if (tail.length === 0 && b > tailBudget) {
+        compacted = compactJsonValue(list[i], Math.max(512, Math.floor(tailBudget * 0.6)));
+        b = Buffer.byteLength(JSON.stringify(compacted), "utf8") + 1;
+      }
+      if (tailBytes + b > tailBudget) break;
+      tail.push(compacted);
+      tailBytes += b;
+    }
+    tail.reverse();
+    keptItems = head.length + tail.length;
+    omittedItems = Math.max(0, totalItems - keptItems);
+    const marker = omittedItems > 0
+      ? (listKey === "messages"
+        ? { role: "system", content: `[audit: omitted ${omittedItems} of ${totalItems} earlier messages to keep valid JSON within ${Math.round(maxBytes / 1024)} KiB]` }
+        : { type: "message", role: "system", content: `[audit: omitted ${omittedItems} of ${totalItems} earlier input items to keep valid JSON within ${Math.round(maxBytes / 1024)} KiB]` })
+      : null;
+    out[listKey] = [...head, ...(marker ? [marker] : []), ...tail];
+  } else if (typeof parsed.input === "string") {
+    const baseBytes = Buffer.byteLength(JSON.stringify(out), "utf8");
+    const remaining = Math.max(2048, maxBytes - baseBytes - 1024);
+    out.input = clipStringUtf8(parsed.input, remaining);
+  }
+  out._audit_compacted = {
+    original_bytes: origBytes,
+    max_bytes: maxBytes,
+    ...(listKey ? { total_items: totalItems, kept_items: keptItems, omitted_items: omittedItems } : {}),
+    ...(toolsSummarized ? { tools_summarized: toolsSummarized } : {}),
+  };
+  return JSON.stringify(out);
+}
+
+function capRequestBodyJson(rawJson, maxBytes) {
+  if (typeof rawJson !== "string" || !rawJson) return { text: "", truncated: false, bytes: 0 };
+  const origBytes = Buffer.byteLength(rawJson, "utf8");
+  if (origBytes <= maxBytes) return { text: rawJson, truncated: false, bytes: origBytes };
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const pass1 = buildCompactedRequestBody(parsed, origBytes, maxBytes, {
+        instructionsCap: 24 * 1024,
+        toolsCap: 24 * 1024,
+        headCap: 24 * 1024,
+        itemStrCap: 24 * 1024,
+        extraFieldCap: 8 * 1024,
+      });
+      if (Buffer.byteLength(pass1, "utf8") <= maxBytes) {
+        return { text: pass1, truncated: true, bytes: origBytes };
+      }
+      const pass2 = buildCompactedRequestBody(parsed, origBytes, maxBytes, {
+        instructionsCap: 4 * 1024,
+        toolsCap: 2 * 1024,
+        headCap: 4 * 1024,
+        itemStrCap: 2 * 1024,
+        extraFieldCap: 1024,
+      });
+      if (Buffer.byteLength(pass2, "utf8") <= maxBytes) {
+        return { text: pass2, truncated: true, bytes: origBytes };
+      }
+      const fallback = JSON.stringify({
+        ...(typeof parsed.model === "string" ? { model: parsed.model } : {}),
+        _audit_compacted: { original_bytes: origBytes, max_bytes: maxBytes, fallback: true },
+        preview: extractRequestPreview(parsed),
+      });
+      if (Buffer.byteLength(fallback, "utf8") <= maxBytes) {
+        return { text: fallback, truncated: true, bytes: origBytes };
+      }
+    }
+  } catch {}
+  return truncateUtf8(rawJson, maxBytes);
+}
+
 export function sanitizeHeaders(headers) {
   if (!headers || typeof headers !== "object") return {};
   const out = {};
@@ -351,7 +525,7 @@ export class AuditStore {
       const ts = Number.isFinite(entry.ts) ? Math.floor(entry.ts) : Date.now();
       let reqJson = "";
       try { reqJson = entry.requestBody ? stringifySanitizedBody(entry.requestBody) : ""; } catch { reqJson = ""; }
-      const reqCap = truncateUtf8(reqJson, MAX_REQUEST_BODY_BYTES);
+      const reqCap = capRequestBodyJson(reqJson, MAX_REQUEST_BODY_BYTES);
       const replyStr = typeof entry.reply === "string" ? entry.reply : "";
       const replyCap = truncateUtf8(replyStr, MAX_REPLY_BYTES);
       const renderedPromptStr = typeof entry.renderedPrompt === "string" ? sanitizeBase64(entry.renderedPrompt) : "";
