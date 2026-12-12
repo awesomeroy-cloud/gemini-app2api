@@ -649,6 +649,7 @@ export function createGateway({
     let prefixCacheHeader = null;
     let winningUsedDelta = false;
     let winningSavedWireBytes = 0;
+    let idleStallKind = null;
     const providerFailures = [];
     let diagnostic = null;
     let lease = null;
@@ -924,6 +925,7 @@ export function createGateway({
           ? error.status
           : 502;
       errorCode = errorPayload(error).error.code;
+      idleStallKind = error?.postToolIdleStall ? "post_tool" : error?.postOutputIdleStall ? "post_output" : null;
       previousRequestId = errorPayload(error).error.previous_request_id ?? null;
       // Report the actual failure. Retrying never requires a local allowance.
       nativeEvidence = safeNativeEvidence(error.nativeEvidence);
@@ -1064,7 +1066,7 @@ export function createGateway({
           servedModel,
           stream: outputStreaming,
           status,
-          failed: status >= 400 || Boolean(errorCode),
+          failed: status >= 400 || (Boolean(errorCode) && !outputIncomplete),
           ttfbMs,
           firstDataMs,
           totalMs,
@@ -1106,6 +1108,7 @@ export function createGateway({
             ...(cancellationSource ? { cancellationSource } : {}),
             providerAttempts,
             ...(outputIncomplete ? { outputIncomplete: true } : {}),
+            ...(idleStallKind ? { idleStall: idleStallKind } : {}),
             ...(nativeResponseRevisions !== null ? { nativeResponseRevisions } : {}),
           },
           reqHeaders: req.headers,

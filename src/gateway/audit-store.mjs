@@ -650,10 +650,12 @@ export class AuditStore {
 
     const status = String(query.status || "").trim().toLowerCase();
     if (status) {
-      if (status === "ok" || status === "2xx") where.push("status >= 200 AND status < 300");
+      if (status === "ok") where.push("status >= 200 AND status < 300 AND finish_reason != 'incomplete' AND issue = ''");
+      else if (status === "2xx") where.push("status >= 200 AND status < 300");
+      else if (status === "incomplete" || status === "warn" || status === "warning") where.push("status >= 200 AND status < 300 AND (finish_reason = 'incomplete' OR issue != '' OR failed = 1)");
       else if (status === "4xx") where.push("status >= 400 AND status < 500");
       else if (status === "5xx") where.push("status >= 500");
-      else if (status === "failed" || status === "err" || status === "error") where.push("(failed = 1 OR status >= 400)");
+      else if (status === "failed" || status === "err" || status === "error") where.push("(status >= 400 OR (failed = 1 AND finish_reason != 'incomplete'))");
       else if (/^\d{3}$/.test(status)) { where.push("status = ?"); args.push(Number(status)); }
     }
     const issue = String(query.issue || "").trim();

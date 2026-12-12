@@ -2119,6 +2119,16 @@ function renderAuditDrawer() {
     );
   }
 
+  const isHardFailed = Number(d.status) >= 400 || (Boolean(d.failed) && d.finish_reason !== 'incomplete' && (Number(d.status) < 200 || Number(d.status) >= 300));
+  const errNoticeTone = isHardFailed ? 'rose' : 'amber';
+  const errNoticeSuffix = parsedParams.idleStall === 'post_tool'
+    ? L(' — post-tool idle close (delivered with HTTP 200)', ' — 工具呼叫完成後上游閒置收口（已以 HTTP 200 交付）', ' — 工具调用完成后上游空闲收口（已以 HTTP 200 交付）')
+    : parsedParams.idleStall === 'post_output'
+      ? L(' — post-output idle close (delivered with HTTP 200)', ' — 輸出完成後上游閒置收口（已以 HTTP 200 交付）', ' — 输出完成后上游空闲收口（已以 HTTP 200 交付）')
+      : (!isHardFailed && d.finish_reason === 'incomplete'
+        ? L(' — delivered with HTTP 200 incomplete', ' — 已以 HTTP 200 不完整狀態交付', ' — 已以 HTTP 200 不完整状态交付')
+        : '');
+
   drawer.replaceChildren(
     el('div', { class: 'drawer-head' },
       el('div', { style: 'min-width:0' },
@@ -2145,7 +2155,7 @@ function renderAuditDrawer() {
         ['Resp ID / Key FP', `${d.req_id || '-'} / ${d.key_fp || '-'}`],
         ['User-Agent', d.user_agent || '-'],
       ]),
-      errFormatted && notice(d.error_preview || d.issue || errFormatted, 'rose'),
+      errFormatted && notice(`${d.error_preview || d.issue || errFormatted}${errNoticeSuffix}`, errNoticeTone),
       tabBar,
       ...tabContent,
     ),
@@ -2220,8 +2230,12 @@ function auditsPage() {
       el('table', {},
         el('thead', {}, el('tr', {}, headers.map(h => el('th', { scope: 'col' }, h)))),
         el('tbody', {}, a.items.map(it => {
-          const failed = Number(it.status) >= 400 || Boolean(it.failed);
-          const ok = Number(it.status) >= 200 && Number(it.status) < 300 && !it.failed;
+          const statusNum = Number(it.status);
+          const hardFailed = statusNum >= 400 || (Boolean(it.failed) && it.finish_reason !== 'incomplete' && (statusNum < 200 || statusNum >= 300));
+          const softWarn = !hardFailed && (it.finish_reason === 'incomplete' || Boolean(it.issue) || Boolean(it.failed));
+          const ok = statusNum >= 200 && statusNum < 300 && !hardFailed && !softWarn;
+          const statusTone = hardFailed ? 'rose' : softWarn ? 'amber' : ok ? 'teal' : '';
+          const finishTone = it.finish_reason === 'incomplete' ? 'amber' : it.finish_reason === 'error' ? 'rose' : '';
           const modelLabel = it.served_model && it.served_model !== it.model ? `${it.model} → ${it.served_model}` : (it.model || '-');
           return el('tr', {
             'data-audit-id': String(it.id),
@@ -2232,9 +2246,9 @@ function auditsPage() {
             el('td', {}, el('span', { class: 'mono', style: 'white-space:nowrap' }, date(it.ts))),
             el('td', {}, el('div', { class: 'row', style: 'gap:5px;justify-content:flex-start;flex-wrap:nowrap' }, badge(it.method || 'POST'), el('span', { class: 'mono cell-trunc', title: it.path || '' }, it.path || '/'))),
             el('td', {}, el('span', { class: 'mono cell-trunc', title: modelLabel }, modelLabel)),
-            el('td', {}, el('div', { class: 'row', style: 'gap:4px;justify-content:flex-start;flex-wrap:nowrap' }, badge(String(it.status ?? 0), failed ? 'rose' : ok ? 'teal' : ''), it.finish_reason ? badge(it.finish_reason) : null)),
+            el('td', {}, el('div', { class: 'row', style: 'gap:4px;justify-content:flex-start;flex-wrap:nowrap' }, badge(String(it.status ?? 0), statusTone), it.finish_reason ? badge(it.finish_reason, finishTone) : null)),
             el('td', {}, el('span', { class: 'mono cell-trunc', title: it.account || '-' }, it.account || '-')),
-            el('td', {}, it.issue ? badge(it.issue, failed ? 'rose' : 'amber', false, { title: it.error_preview || it.issue }) : el('span', { class: 'muted' }, '-')),
+            el('td', {}, it.issue ? badge(it.issue, hardFailed ? 'rose' : 'amber', false, { title: it.error_preview || it.issue }) : el('span', { class: 'muted' }, '-')),
             el('td', {}, el('span', { class: 'mono', style: 'white-space:nowrap' }, `${duration(it.ttfb_ms)} / ${duration(it.total_ms)}`)),
             el('td', {}, el('div', { class: 'row', style: 'gap:4px;justify-content:flex-end;flex-wrap:nowrap' }, el('span', { class: 'mono' }, `${num(it.prompt_tokens)} / ${num(it.output_tokens)}`), it.tool_call_count > 0 ? badge(`T:${it.tool_call_count}`) : null)),
           );
@@ -2255,7 +2269,7 @@ function auditsPage() {
           placeholder: L('Prompt, reply, model, IP, req ID…', '提示詞、回覆、模型、IP、請求 ID…'),
           onInput: e => { a.q = e.target.value; clearTimeout(auditsSearchTimer); auditsSearchTimer = setTimeout(() => loadAudits({ reset: true }), 300); },
         })),
-        el('label', {}, t('status'), select('audit-status', [['', L('All', '全部')], ['ok', '2xx OK'], ['4xx', '4xx'], ['5xx', '5xx'], ['failed', L('Failed', '失敗')]], a.status, v => setFilter('status', v))),
+        el('label', {}, t('status'), select('audit-status', [['', L('All', '全部', '全部')], ['ok', '2xx OK'], ['incomplete', L('200 Incomplete', '200 軟收口', '200 软收口')], ['4xx', '4xx'], ['5xx', '5xx'], ['failed', L('Failed (4xx/5xx)', '失敗 (4xx/5xx)', '失败 (4xx/5xx)')]], a.status, v => setFilter('status', v))),
         el('label', {}, t('model'), select('audit-model', [['', L('All models', '所有模型')], ...(f.models || []).map(m => [m, m])], a.model, v => setFilter('model', v))),
         el('label', {}, t('account'), select('audit-account', [['', L('All accounts', '所有帳戶')], ...(f.accounts || []).map(acc => [acc, acc])], a.account, v => setFilter('account', v))),
         el('label', {}, L('Issue', '診斷問題'), select('audit-issue', [['', L('All', '全部')], ['any', L('Any issue', '有異常')], ['none', L('No issue', '無異常')], ...(f.issues || []).map(i => [i, i])], a.issue, v => setFilter('issue', v))),
