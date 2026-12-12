@@ -14,8 +14,8 @@ import {
 import { PROVIDER_ID, VIRTUAL_BASE_URL, OPENCODE_MODELS, buildOpenCodeV2Models, mergeOpenCodeConfig, filterOpenCodeModels } from '../extensions/opencode/models.js';
 import { MODEL_SPECS } from '../src/openai-contract.mjs';
 
-// Plus accounts keep every model except gemini-carbon (excluded on Free and Plus).
-const MODEL_IDS_WITHOUT_CARBON = Object.keys(MODEL_SPECS).filter((id) => id !== 'gemini-carbon');
+// Plus accounts keep hydrogen, flash-lite, and auto (Neon and Carbon are excluded on Free and Plus).
+const MODEL_IDS_FOR_PLUS = Object.keys(MODEL_SPECS).filter((id) => id !== 'gemini-neon' && id !== 'gemini-carbon');
 
 function makeFrame(text, { mode = 3, thinking = 2, attribution = 'Used 4 Neon High model' } = {}) {
   return m(
@@ -56,10 +56,10 @@ test('OpenCode config hook registers gemini-app provider from MODEL_SPECS and pr
   assert.equal(cfg.provider[PROVIDER_ID].models['gemini-neon'].name, 'Custom Neon');
   assert.equal(cfg.provider[PROVIDER_ID].models['gemini-hydrogen'].limit.context, 512000);
 
-  // Free tier filter keeps only gemini-auto; Pro keeps all models; Plus hides gemini-carbon
+  // Free tier filter keeps only gemini-auto; Pro keeps all models; Plus hides gemini-neon and gemini-carbon
   assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'free')), ['gemini-auto']);
   assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'pro')), Object.keys(MODEL_SPECS));
-  assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'plus')), MODEL_IDS_WITHOUT_CARBON);
+  assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'plus')), MODEL_IDS_FOR_PLUS);
 });
 
 test('OpenCode registers gemini-carbon with Neon-equivalent metadata and lists it for Pro, Ultra, or unknown tiers (hidden on Free and Plus)', () => {
@@ -89,7 +89,7 @@ test('OpenCode registers gemini-carbon with Neon-equivalent metadata and lists i
   for (const tier of ['pro', 'ultra', 'ultra_neon', 'unknown', undefined]) {
     assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, tier)), expectedOrder, `tier ${tier} keeps Carbon`);
   }
-  assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'plus')), MODEL_IDS_WITHOUT_CARBON, 'tier plus hides Carbon');
+  assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'plus')), MODEL_IDS_FOR_PLUS, 'tier plus hides Neon and Carbon');
   assert.deepEqual(Object.keys(filterOpenCodeModels(OPENCODE_MODELS, 'free')), ['gemini-auto']);
   // The filter copies its input: hiding Carbon never mutates the shared model table.
   assert.deepEqual(Object.keys(OPENCODE_MODELS), expectedOrder);
@@ -929,7 +929,7 @@ test('OpenCode V2 plugin enforces free-tier model gating and reloads on credenti
     await new Promise((r) => setTimeout(r, 30));
 
     assert.ok(mock.getModelReloadCount() >= 1);
-    assert.deepEqual(mock.evaluateEnabledModels(), MODEL_IDS_WITHOUT_CARBON);
+    assert.deepEqual(mock.evaluateEnabledModels(), MODEL_IDS_FOR_PLUS);
 
     // Switch to a Google AI Pro account: Carbon is enabled together with every other model
     mock.setActiveCred({

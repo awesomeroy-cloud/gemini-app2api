@@ -57,9 +57,9 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
           ]),
         ),
         v(9, 1),
-        str(30, 'Used 4 Neon High model'),
-        v(41, 3),
-        v(42, 2),
+        str(30, 'Used 4 Hydrogen model'),
+        v(41, 1),
+        v(42, 1),
         m(8, m(2, Buffer.concat([str(1, 'google'), v(3, 4)]))),
       ]),
     ),
@@ -158,15 +158,19 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
   assert.equal(lfiBody.result.isError, true);
   assert.match(lfiBody.result.content[0].text, /LOCAL_IMAGE_PATH_DISABLED/);
 
-  // 5. gemini_search routes native_search through Gateway pool and formats verified Markdown sources
-  f.app.provider.openTurn = () => ({
-    cancel() {},
-    getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 0, ended: true }),
-    events: (async function* () {
-      yield { type: 'frame', bytes: searchFrame };
-      yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
-    })(),
-  });
+  // 5. gemini_search routes native_search through Gateway pool using gemini-hydrogen and formats verified Markdown sources
+  let seenSearchOpts = null;
+  f.app.provider.openTurn = (_token, opts) => {
+    seenSearchOpts = opts;
+    return {
+      cancel() {},
+      getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 0, ended: true }),
+      events: (async function* () {
+        yield { type: 'frame', bytes: searchFrame };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+    };
+  };
   const searchRes = await f.api('/mcp', {
     method: 'POST',
     body: {
@@ -178,6 +182,9 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
   });
   const searchBody = await searchRes.json();
   assert.equal(searchBody.result.isError, undefined, searchBody.result.content?.[0]?.text);
+  assert.equal(seenSearchOpts.modeCategory, 1);
+  assert.equal(seenSearchOpts.thinkingLevel, 1);
+  assert.equal(seenSearchOpts.allowNativeTools, true);
   assert.match(searchBody.result.content[0].text, /Grounded gateway answer\./);
   assert.match(searchBody.result.content[0].text, /### Sources/);
   assert.match(searchBody.result.content[0].text, /- \[Official Doc\]\(https:\/\/example\.org\/doc\)/);

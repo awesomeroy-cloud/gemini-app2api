@@ -1084,10 +1084,9 @@ async function testAccountModel(a, model) {
 }
 const modelExcludedByPlan = (a, model) =>
   Array.isArray(a.planExcludedModels) && a.planExcludedModels.includes(model);
-// Carbon is available on eligible Pro and Ultra plans (excluded on Free and Plus); Neon keeps the Free wording.
-const planExcludedLabel = model => model === 'gemini-carbon'
-  ? L('Requires Pro / Ultra · not routed', '需 Pro / Ultra 方案 · 不路由', '需 Pro / Ultra 方案 · 不路由')
-  : L('Free plan · not routed', '免費方案 · 不路由', '免费方案 · 不路由');
+// Both Neon and Carbon require Pro / Ultra (excluded on confirmed Free and Plus plans).
+const planExcludedLabel = () =>
+  L('Requires Pro / Ultra · not routed', '需 Pro / Ultra 方案 · 不路由', '需 Pro / Ultra 方案 · 不路由');
 function modelStateLabel(state) {
   return ({ unverified: L('Not verified', '未驗證'), verified: L('Last verified', '曾成功驗證'), rejected: L('Previous upstream rejection', '曾被上游拒絕'), blocked: L('Previous account rejection (historical)', '過往帳戶拒絕紀錄') })[state] || L('Not verified', '未驗證');
 }
@@ -2842,7 +2841,7 @@ function makeDemo() {
       id: 'acct_reserve', label: 'Reserve account', enabled: true, status: 'ready', authenticationStatus: 'signed_in', cooldownUntil: null, lastUsedAt: ago(280), inFlight: 0, requests: 218, failures: 6,
       quota: { source: 'unknown', remainingPercent: null, updatedAt: null },
       subscription: { source: 'official', status: 'ok', tier: 'plus', updatedAt: ago(900) },
-      planExcludedModels: ['gemini-carbon'],
+      planExcludedModels: ['gemini-neon', 'gemini-carbon'],
       modelTelemetry: {
         'gemini-hydrogen': entry(132, 129, 3, 0, 512000, 3, 1, 1, { quota: 1, transient: 1, soft_error: 1 }, ago(280)),
         'gemini-neon': entry(62, 60, 2, 0, 229376, 1, 0, 1, { quota: 1, transient: 1 }, ago(640)),

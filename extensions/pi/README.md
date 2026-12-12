@@ -76,7 +76,7 @@ Optional environment overrides if using your own OAuth desktop client:
 | `gemini-flash-lite` | Gemini Flash Lite | 128,000 | 8,192 | Text, static images (PNG/JPEG/WebP), tools, thinking (`minimal`–`xhigh`) |
 | `gemini-auto` | Gemini Auto | 128,000 | 8,192 | Smart Model Selection for Free & paid Google accounts (text, static images, tools) |
 
-> **Subscription Tier Detection**: `/login gemini-app` automatically detects your account's Google AI subscription tier via `GetUserStatus`. **Free** accounts filter to `gemini-auto`, **AI Plus** accounts expose all models except `gemini-carbon`, and **AI Pro** / **AI Ultra** accounts expose all models (Carbon access on Pro is account-dependent). Run `/gemini-quota` anytime to inspect your tier and rolling usage windows.
+> **Subscription Tier Detection**: `/login gemini-app` automatically detects your account's Google AI subscription tier via `GetUserStatus`. **Free** accounts filter to `gemini-auto`, **AI Plus** accounts expose `gemini-hydrogen`, `gemini-flash-lite`, and `gemini-auto` (hiding `gemini-neon` and `gemini-carbon`), and **AI Pro** / **AI Ultra** accounts expose all models (Carbon access on Pro is account-dependent). Run `/gemini-quota` anytime to inspect your tier and rolling usage windows.
 >
 > **Quota Tip**: On `thinking=2` coding and tool-call loops, `gemini-neon` uses only `~1.5x–2x` the rolling-window quota of `gemini-hydrogen` (and `~4x–5x` on `thinking=0` generation), so you can daily-drive `gemini-neon` comfortably or switch to `gemini-hydrogen` when you want `~1.7x–2.6x` faster responses and extra quota headroom.
 >

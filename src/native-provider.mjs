@@ -18,7 +18,6 @@ import { quotaDowngradeCode } from './gateway/quota-failover.mjs';
 import { inspectNativeOutput } from './gateway/output-recovery.mjs';
 import { TOOL_ERRORS, toolRecoveryInstruction } from './gateway/automatic-recovery.mjs';
 import { validateStructuredOutputText } from './gateway/structured-output.mjs';
-import { mapNativeSearchAnnotations, extractNativeSearchSources } from './gateway/native-search-citations.mjs';
 import { softErrorReason } from './gateway/soft-error.mjs';
 import { observeNative } from './gateway/native-diagnostic.mjs';
 export { MODEL_ALIASES, MODEL_SPECS, NATIVE_MODELS, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, writeChatResponse, writeResponsesResponse };
@@ -185,14 +184,16 @@ const validateIdleMs = (value, name) => {
   return value;
 };
 const IDLE_TIMEOUT_SENTINEL = Symbol('IDLE_TIMEOUT_SENTINEL');
+export const EXECUTE_NATIVE_TURN = Symbol('executeNativeTurn');
 
 export class NativeDirectProvider {
-  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
+  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, nativeToolRunner = undefined, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
     if (!authManager || typeof authManager.getValidAccessToken !== 'function') throw new TypeError('authManager.getValidAccessToken required');
     if (typeof openTurn !== 'function') throw new TypeError('openTurn required');
     if (typeof uploadImages !== 'function') throw new TypeError('uploadImages required');
     if (typeof downloadImages !== 'function') throw new TypeError('downloadImages required');
     if (deleteConversation !== undefined && typeof deleteConversation !== 'function') throw new TypeError('deleteConversation must be a function');
+    if (nativeToolRunner !== undefined && typeof nativeToolRunner !== 'function') throw new TypeError('nativeToolRunner must be a function');
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) throw new TypeError('invalid timeout');
     const resolvedPostCompleteGraceMs = validateIdleMs(postCompleteGraceMs, 'postCompleteGraceMs');
     const resolvedPostToolIdleMs = validateIdleMs(postToolIdleMs, 'postToolIdleMs');
@@ -216,6 +217,7 @@ export class NativeDirectProvider {
     this.maxPostOutputThoughtHoldMs = resolvedMaxPostOutputThoughtHoldMs;
     this.downloadImages = downloadImages;
     this.deleteConversation = deleteConversation ?? null;
+    this.nativeToolRunner = nativeToolRunner ?? null;
     this.blobCache = blobCache ?? null;
     if (typeof allowTextSnapshotReplacement !== 'boolean') throw new TypeError('invalid snapshot policy');
     this.allowTextSnapshotReplacement = allowTextSnapshotReplacement;
@@ -309,87 +311,29 @@ export class NativeDirectProvider {
   }
 
   async runNativeTool(accountId, body, onDelta, context) {
-    const timeoutMs = context.timeoutMs ?? this.timeoutMs;
-    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) fail('INVALID_TIMEOUT', 400);
-    const isYoutube = body.native_youtube === true;
-    // Dynamic import avoids initialization recursion; diagnostic's inner turn has no native_search/native_youtube flag.
-    const { runNativeSearchDiagnostic, INTERNAL_ATTRIBUTION } = await import('./gateway/native-search-diagnostic.mjs');
-    const { messages } = buildCanonicalPrompt(body);
-    const report = await runNativeSearchDiagnostic({
-      getAccessToken: () => this.authManager.getValidAccessToken(accountId),
-      openTurn: this.openTurn, query: messages[0].content,
-      model: body.model, thinkingLevel: body.thinking_level,
-      toolMode: isYoutube ? 'youtube_tool' : 'google',
-      ...(this.deleteConversation ? { deleteConversation: this.deleteConversation } : {}),
-      allowNativeTools: true, timeoutMs: Math.min(timeoutMs, 180000), signal: context.signal,
-      ...(context.timing ? { timing: context.timing } : {}),
-    });
-    if (!report.ok) {
-      const status =
-        Number.isInteger(report.errorStatus) && report.errorStatus >= 400 && report.errorStatus <= 599
-          ? report.errorStatus
-          : ['NATIVE_RATE_LIMITED', 'NATIVE_QUOTA_EXHAUSTED'].includes(report.errorCode) ? 429
-          : ['NATIVE_CREDENTIAL_REQUIRED', 'NATIVE_UPSTREAM_UNAVAILABLE'].includes(report.errorCode) ? 503
-          : report.errorCode === 'NATIVE_TURN_TIMEOUT' ? 504
-          : report.errorCode === 'NATIVE_TURN_ABORTED' ? 499
-          : report.errorCode === 'ACCOUNT_LOGIN_REQUIRED' ? 401
-          : report.errorCode === 'NATIVE_PERMISSION_OR_AUTH' ? 403 : 502;
-      const error = protocolError(report.errorCode, status);
-      if (report.nativeEvidence) error.nativeEvidence = report.nativeEvidence;
-      throw error;
-    }
-    if (report.otherToolStatusCount) fail('UNSUPPORTED_NATIVE_TOOL_REPORT');
-    if (isYoutube) {
-      if (!report.youtubeToolReported) fail('NATIVE_YOUTUBE_NOT_OBSERVED');
-    } else if (!report.googleToolReported) {
-      fail('NATIVE_SEARCH_NOT_OBSERVED');
-    }
-    const annotations = isYoutube ? [] : mapNativeSearchAnnotations(report.answer, report);
-    const sources = isYoutube ? [] : extractNativeSearchSources(report);
-    const result = {
-      id: 'chatcmpl-' + crypto.randomBytes(16).toString('hex'), created: Math.floor(Date.now()/1000),
-      model: body.model, resolvedModeCategory: report.resolvedModeCategory,
-      ...(report[INTERNAL_ATTRIBUTION] !== undefined ? { attribution: report[INTERNAL_ATTRIBUTION] } : {}),
-      content: report.answer, calls: [],
-      ...(annotations.length ? { annotations } : {}),
-      thinkingLevel: report.thinkingLevel,
-      requestedThinkingLevel: body.thinking_level, continued: false,
-      renderedPrompt: messages[0]?.content ?? '',
-      ...(isYoutube
-        ? {
-            nativeYoutube: {
-              provider: 'gemini',
-              evidence: 'upstream_final_tool_invocation',
-              youtubeToolReported: true,
-              youtubeToolStatusCount: report.youtubeToolStatusCount,
-              youtubeFinalInvocationCount: report.youtubeFinalInvocationCount,
-              revisionCount: report.revisionCount,
-              conversationCleanedUp: report.conversationCleanedUp ?? null,
-            },
-          }
-        : {
-            nativeSearch: {
-              provider: 'gemini', evidence: 'upstream_final_tool_invocation', googleToolReported: true,
-              googleToolStatusCount: report.googleToolStatusCount,
-              googleFinalInvocationCount: report.googleFinalInvocationCount,
-              revisionCount: report.revisionCount, structuredCitationCount: report.citationCount,
-              structuredSourceCount: report.webSourceCount,
-              mappedAnnotationCount: annotations.length,
-              sources,
-              sourceFormat: annotations.length ? 'url_citation_annotations' : 'answer_text; no_public_web_annotations',
-            },
-          }),
-    };
-    const effort = body.reasoning_effort ?? body.reasoning?.effort;
-    if (effort !== undefined) result.requestedReasoningEffort = effort;
-    result.ignoredTokenParameters = ['max_tokens', 'max_completion_tokens'].filter(key => body[key] !== undefined);
-    if (report.quotaObservation) result.quotaObservation = report.quotaObservation;
-    await onDelta({ content: result.content, response: result });
-    return result;
+    if (!this.nativeToolRunner) throw protocolError('NATIVE_TOOL_UNSUPPORTED', 501);
+    return this.nativeToolRunner({ provider: this, accountId, body, onDelta, context });
   }
 
   /** Product callers opt into incremental output; terminal validation still determines completion. */
   async runTurn(accountId, canonicalChatBody, onDelta = () => {}, context = {}) {
+    const timeoutMs = context.timeoutMs ?? this.timeoutMs;
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) fail('INVALID_TIMEOUT', 400);
+    const body =
+      context.preNormalized === true &&
+      canonicalChatBody?.[CANONICAL_BUILT]?.allowAutoModel === this.allowAutoModel
+        ? canonicalChatBody
+        : normalizeChatRequest(canonicalChatBody, {
+            allowAutoModel: this.allowAutoModel,
+            ...(context.imageCache ? { _imageCache: context.imageCache } : {}),
+          });
+    if (body.native_search) return this.runNativeSearch(accountId, body, onDelta, { ...context, timeoutMs });
+    if (body.native_youtube) return this.runNativeTool(accountId, body, onDelta, { ...context, timeoutMs });
+    return this[EXECUTE_NATIVE_TURN](accountId, body, onDelta, { ...context, timeoutMs });
+  }
+
+  /** Internal turn executor shared by ordinary turns and injected native tool runners without re-dispatching. */
+  async [EXECUTE_NATIVE_TURN](accountId, body, onDelta = () => {}, context = {}) {
     const timeoutMs = context.timeoutMs ?? this.timeoutMs;
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) fail('INVALID_TIMEOUT', 400);
     const postCompleteGraceMs = context.postCompleteGraceMs === undefined
@@ -412,16 +356,10 @@ export class NativeDirectProvider {
       : this.maxPostOutputThoughtHoldMs !== undefined
         ? this.maxPostOutputThoughtHoldMs
         : (postOutputToolIdleMs === null ? null : Math.min(600_000, postOutputToolIdleMs * 3));
-    const body =
-      context.preNormalized === true &&
-      canonicalChatBody?.[CANONICAL_BUILT]?.allowAutoModel === this.allowAutoModel
-        ? canonicalChatBody
-        : normalizeChatRequest(canonicalChatBody, {
-            allowAutoModel: this.allowAutoModel,
-            ...(context.imageCache ? { _imageCache: context.imageCache } : {}),
-          });
-    if (body.native_search) return this.runNativeSearch(accountId, body, onDelta, { ...context, timeoutMs });
-    if (body.native_youtube) return this.runNativeTool(accountId, body, onDelta, { ...context, timeoutMs });
+    const openTurn = typeof context.openTurn === 'function' ? context.openTurn : this.openTurn;
+    const allowTextSnapshotReplacement = typeof context.allowTextSnapshotReplacement === 'boolean'
+      ? context.allowTextSnapshotReplacement
+      : this.allowTextSnapshotReplacement;
     const recoveryInstruction = toolRecoveryInstruction(context.recoveryCode, context.recoveryReason);
     const appendRecovery = promptMessages => {
       if (!recoveryInstruction || !promptMessages?.length) return promptMessages;
@@ -433,7 +371,7 @@ export class NativeDirectProvider {
       }
       return next;
     };
-    if (this.allowTextSnapshotReplacement && body.tools.length) fail('NATIVE_TEXT_SNAPSHOT_TOOLS_FORBIDDEN', 400);
+    if (allowTextSnapshotReplacement && body.tools.length) fail('NATIVE_TEXT_SNAPSHOT_TOOLS_FORBIDDEN', 400);
     const built = body[CANONICAL_BUILT];
     const policy = isCompiledToolPolicy(built?.policy) ? built.policy : compileToolPolicy(body.tools, body.tool_choice);
     let { messages, images } = built ?? buildCanonicalPrompt(body, undefined, undefined, policy);
@@ -665,7 +603,7 @@ export class NativeDirectProvider {
         phase = 'open';
         let markOpenHeaders = null;
         try { markOpenHeaders = context.timing?.openStart?.() ?? null; } catch {}
-        turn = this.openTurn(token, { messages, images: attachments, temporaryChat: true,
+        turn = openTurn(token, { messages, images: attachments, temporaryChat: true,
           ...(continuationRequest ? { continuation: continuationRequest.bytes } : {}),
           modeCategory: isAutoModel ? null : modeCategory,
           thinkingLevel: isAutoModel ? null : body.thinking_level,
@@ -903,7 +841,7 @@ export class NativeDirectProvider {
           let rebased = false;
           if (info.text !== null) {
             const id = info.responseId || null;
-            if (this.allowTextSnapshotReplacement && !id) fail('INVALID_NATIVE_RESPONSE');
+            if (allowTextSnapshotReplacement && !id) fail('INVALID_NATIVE_RESPONSE');
             if (snapshotId !== null && id !== snapshotId) fail('INVALID_NATIVE_RESPONSE');
             const extendsPrior = info.text.startsWith(rawText);
             if (!extendsPrior) {
@@ -1010,7 +948,7 @@ export class NativeDirectProvider {
               break;
             }
           }
-          if (!incremental && !this.allowTextSnapshotReplacement && rawText.length > 0 && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
+          if (!incremental && !allowTextSnapshotReplacement && rawText.length > 0 && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified()) {
             const snap = probeFullRawText();
             if (snap.kind === 'closed_tool_error' && snap.error?.toolProtocolReason === 'hallucinated_caller_result') {
               liveToolError = snap.error;

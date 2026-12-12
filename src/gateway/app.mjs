@@ -8,6 +8,7 @@ import { CANONICAL_BUILT, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from "
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
 import { Security } from "./security.mjs";
 import { openDirectTurn } from "./native-transport.mjs";
+import { runNativeToolTurn } from "./native-search-diagnostic.mjs";
 import { Accounts } from "./accounts.mjs";
 import { AccountPool, DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS } from "./pool.mjs";
 import {
@@ -238,8 +239,8 @@ export function errorPayload(error) {
         : code === 'UNSUPPORTED_MODEL' ? 'UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)'
         : code === 'NATIVE_UPSTREAM_UNAVAILABLE' ? 'NATIVE_UPSTREAM_UNAVAILABLE: upstream Google service temporarily unavailable (HTTP 503 / gRPC UNAVAILABLE)'
         : code === 'SERVER_SHUTDOWN' ? 'SERVER_SHUTDOWN: gateway is restarting; retry the request'
-        : code === 'IMAGE_COUNT_EXCEEDED' ? 'IMAGE_COUNT_EXCEEDED: Request exceeds the context window image limit (context_length_exceeded). Reduce attached images or compact conversation history, or raise maxRequestImages in gateway settings.'
-        : code === 'IMAGES_TOO_LARGE' ? 'IMAGES_TOO_LARGE: Request exceeds the context window image payload limit (context_length_exceeded). Reduce attached images or compact conversation history.'
+        : code === 'IMAGE_COUNT_EXCEEDED' ? 'IMAGE_COUNT_EXCEEDED: Request exceeds the context window image/media attachment limit (context_length_exceeded). Reduce attached files or compact conversation history, or raise maxRequestImages in gateway settings.'
+        : code === 'IMAGES_TOO_LARGE' ? 'IMAGES_TOO_LARGE: Request exceeds the context window image/media payload limit (context_length_exceeded). Reduce attached files or compact conversation history.'
         : code === 'PROMPT_TOO_LARGE' ? 'PROMPT_TOO_LARGE: Request exceeds the context window limit (context_length_exceeded). Compact conversation history or reduce prompt size.'
         : code === 'PROMPT_SIZE_LIMIT' ? 'PROMPT_SIZE_LIMIT: Request exceeds the context window prompt size limit (context_length_exceeded). Compact conversation history or raise maxPromptBytes in gateway settings.'
         : code === 'REQUEST_TOO_LARGE' ? 'REQUEST_TOO_LARGE: Request exceeds the context window payload limit (context_length_exceeded). Compact conversation history or reduce request size.'
@@ -404,6 +405,7 @@ export function createGateway({
     uploadImages,
     downloadImages,
     ...(deleteConversation ? { deleteConversation } : {}),
+    nativeToolRunner: runNativeToolTurn,
     timeoutMs: store.settings().timeoutMs,
     continuation: store.settings().continuation,
     maxSessions: store.settings().maxSessions,

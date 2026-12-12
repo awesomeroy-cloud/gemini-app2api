@@ -167,12 +167,35 @@ test("invalid effort names/types, ambiguous controls and unsupported reasoning r
       );
   }
 });
-test("native search permits only effort resolving to its already-supported level2", () => {
+test("native search permits neon efforts resolving to levels 0, 1, or 2 while keeping thinking_level 4 rejected and native_youtube restricted to level 2", () => {
   for (const api of ["chat", "responses"]) {
+    for (const [effort, level] of Object.entries(REASONING_EFFORT_LEVELS)) {
+      assert.equal(
+        normalize(api, {
+          ...input(api),
+          native_search: true,
+          ...effortInput(api, effort),
+        }).thinking_level,
+        level,
+      );
+    }
+    assert.throws(
+      () =>
+        normalize(api, {
+          ...input(api),
+          native_search: true,
+          thinking_level: 4,
+        }),
+      (e) => e.code === "UNSUPPORTED_NATIVE_SEARCH_MODE",
+    );
+    const ytInput =
+      api === "chat"
+        ? { model: "gemini-neon", messages: [{ role: "user", content: "Summarize https://youtu.be/dQw4w9WgXcQ" }] }
+        : { model: "gemini-neon", input: "Summarize https://youtu.be/dQw4w9WgXcQ" };
     assert.equal(
       normalize(api, {
-        ...input(api),
-        native_search: true,
+        ...ytInput,
+        native_youtube: true,
         ...effortInput(api, "medium"),
       }).thinking_level,
       2,
@@ -181,11 +204,11 @@ test("native search permits only effort resolving to its already-supported level
       assert.throws(
         () =>
           normalize(api, {
-            ...input(api),
-            native_search: true,
+            ...ytInput,
+            native_youtube: true,
             ...effortInput(api, effort),
           }),
-        (e) => e.code === "UNSUPPORTED_NATIVE_SEARCH_MODE",
+        (e) => e.code === "UNSUPPORTED_NATIVE_YOUTUBE_MODE",
       );
   }
 });

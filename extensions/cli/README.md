@@ -86,7 +86,7 @@ When `--tools` is enabled (`readonly`, `all`, or a subset of `read,grep,find,ls`
 | Command | Description |
 |---|---|
 | `gemini-app ask [options] [prompt...]` | Ask Gemini with optional stdin, `-f`/`--file`, `-i`/`--image`, `--schema`, `--tools`, `--cwd`, `--max-turns`, `--verbose`, `-m`/`--model`, `-s`/`--system`, `--system-file`, `-t`/`--thinking`, `-o`/`--output`, `--stream`/`--no-stream`, `--json`, `--timeout`. |
-| `gemini-app search [options] [query...]` | Run a Google Search-grounded query via Gemini Neon (`native_search`) with optional `-s`/`--system`, `--system-file`, `--no-sources`, `-o`/`--output`, `--json`, `--timeout`. |
+| `gemini-app search [options] [query...]` | Run a Google Search-grounded query via Gemini Hydrogen (`native_search`) with optional `-s`/`--system`, `--system-file`, `--no-sources`, `-o`/`--output`, `--json`, `--timeout`. |
 | `gemini-app quota [--json] [--timeout <sec>]` | Print subscription tier (`Free`, `AI Plus`, `AI Pro`, `AI Ultra`) and remaining quota windows. |
 | `gemini-app models [--json]` | List available models, context windows, and capabilities. |
 | `gemini-app login [--remote] [--accept-terms]` | Sign in via localhost OAuth (or paste redirect URL with `--remote`). |

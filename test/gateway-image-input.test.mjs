@@ -3,14 +3,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http2 from 'node:http2';
 import { deflateSync } from 'node:zlib';
-import { normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, PROMPT_MAX_BYTES } from '../src/openai-contract.mjs';
+import { normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, PROMPT_MAX_BYTES, CANONICAL_IMAGE_COUNT } from '../src/openai-contract.mjs';
 import { measurePromptImagePayload } from '../src/openai-usage.mjs';
-import { decodeImageDataUrl, createValidatedImageCache, collectImageInputs, createCrc32, jsCrc32, hasCanonicalBase64Tail, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES } from '../src/image-input.mjs';
+import { decodeImageDataUrl, decodeMediaBytes, createValidatedImageCache, collectImageInputs, createCrc32, jsCrc32, hasCanonicalBase64Tail, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES } from '../src/image-input.mjs';
 import { buildConsumerToolInitial } from '../native-wire/consumer-tool-codec.mjs';
-import { buildClientGenerate, GrpcMessageReader, frameGrpcMessage } from '../native-wire/robin-current.mjs';
+import { buildClientGenerate, GrpcMessageReader, frameGrpcMessage, NATIVE_ATTACHMENT_EXTENSIONS } from '../native-wire/robin-current.mjs';
 import { parse } from '../native-wire/protobuf.mjs';
 import { openDirectTurn } from '../src/gateway/native-transport.mjs';
-import { uploadNativeImages } from '../src/gateway/image-upload.mjs';
+import { uploadNativeImages, createImageBlobCache } from '../src/gateway/image-upload.mjs';
+import { buildContinuationPlan } from '../src/gateway/continuation-cache.mjs';
 import { protocolError } from '../src/tool-protocol.mjs';
 import { StateStore } from '../src/gateway/state.mjs';
 import { fixture, textFrame, tools, toolBlock } from './gateway-fixture.mjs';
@@ -103,7 +104,14 @@ test('unsupported image roles, details, file IDs and native search conflicts rej
   for (const detail of ['low', 'high', null, 1]) rejected(() => normalizeChatRequest({ messages: [user([image(url(PNG), detail)])] }), 'UNSUPPORTED_IMAGE_DETAIL');
   rejected(() => normalizeResponsesRequest({ input: [{ role: 'user', content: [{ type: 'input_image', file_id: 'file_fixture' }] }] }), 'UNSUPPORTED_PARAMETER');
   rejected(() => normalizeResponsesRequest({ input: [{ role: 'assistant', content: [{ type: 'input_image', image_url: url(PNG) }] }] }), 'UNSUPPORTED_IMAGE_ROLE');
-  rejected(() => normalizeChatRequest({ messages: [user()], native_search: true }), 'NATIVE_SEARCH_IMAGES_UNSUPPORTED');
+  // Static user images are supported on native_search (Chat + Responses), while native_youtube stays text-only.
+  const searchImgChat = normalizeChatRequest({ messages: [user()], native_search: true });
+  assert.equal(searchImgChat.native_search, true);
+  assert.match(buildCanonicalPrompt(searchImgChat).messages[0].content, /Google Search[\s\S]*image-1\.png/);
+  const searchImgResp = normalizeResponsesRequest({ input: [{ role: 'user', content: [{ type: 'input_text', text: 'check' }, { type: 'input_image', image_url: url(PNG) }] }], native_search: true });
+  assert.equal(searchImgResp.body.native_search, true);
+  assert.match(buildCanonicalPrompt(searchImgResp.body).messages[0].content, /Google Search[\s\S]*image-1\.png/);
+  rejected(() => normalizeChatRequest({ messages: [user([{ type: 'text', text: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }, image()])], native_youtube: true }), 'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED');
 });
 
 function inspectWire(frames, expected, mode = 3) {
@@ -138,6 +146,18 @@ test('native codec rejects invalid internal attachments instead of dropping them
   const request = buildClientGenerate({ ...options, images: [{ mimeType: 'image/png', blobId: 'synthetic_blob_id' }] });
   assert.equal(field(field(parse(field(request, 1)).find(x => x.number === 3).payload, 1), 1).toString(), 'synthetic_blob_id');
   assert.throws(() => buildConsumerToolInitial({ userText: 'x', images: [{ data: PNG, mimeType: 'image/png' }], allowNativeTools: true }), e => e.code === 'NATIVE_SEARCH_IMAGES_UNSUPPORTED');
+  assert.throws(() => buildConsumerToolInitial({ userText: 'x', images: [{ blobId: 'b1', mimeType: 'image/png' }], allowNativeTools: true }), e => e.code === 'NATIVE_SEARCH_IMAGES_UNSUPPORTED');
+  assert.throws(() => buildConsumerToolInitial({ userText: 'x', images: [{ blobId: 'b1', mimeType: 'image/png' }], allowNativeTools: true, nativeToolMode: 'youtube_tool' }), e => e.code === 'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED');
+  assert.throws(() => buildConsumerToolInitial({ userText: 'x', images: [{ blobId: 'b1', mimeType: 'audio/mpeg' }], allowNativeTools: true, nativeToolMode: 'google' }), e => e.code === 'NATIVE_SEARCH_MEDIA_UNSUPPORTED');
+  assert.throws(() => buildConsumerToolInitial({ userText: 'x', images: [{ blobId: 'b1', mimeType: 'video/mp4' }], allowNativeTools: true, nativeToolMode: 'google' }), e => e.code === 'NATIVE_SEARCH_MEDIA_UNSUPPORTED');
+  assert.throws(() => buildConsumerToolInitial({ userText: 'x', images: [], allowNativeTools: false, nativeToolMode: 'google' }), e => e.code === 'INVALID_NATIVE_TOOL_MODE');
+  const searchInitial = buildConsumerToolInitial({ userText: 'x', images: [{ blobId: 'search_blob_1', mimeType: 'image/png' }], allowNativeTools: true, nativeToolMode: 'google' });
+  const searchTemplate = field(field(field(searchInitial, 1000), 1001), 1);
+  assert.equal(scalar(field(searchTemplate, 15)), 0, 'allowNativeTools must encode disableNativeTools=0');
+  const searchAtt = parse(field(searchTemplate, 1)).filter(x => x.number === 3);
+  assert.equal(searchAtt.length, 1);
+  assert.equal(field(field(searchAtt[0].payload, 1), 1).toString(), 'search_blob_1');
+  assert.equal(field(searchAtt[0].payload, 2).toString(), 'image-1.png');
 });
 
 test('Chat/Responses JSON/SSE and caller replay run complete resumable upload -> Blob ID -> generation pipeline', async t => {
@@ -773,4 +793,278 @@ test('maxRequestImages enforces configurable gateway image gate (default 24) wit
   assert.equal(resumable413Body.error.code, 'IMAGES_TOO_LARGE');
   assert.match(resumable413Body.error.message, /exceeds the context window/i);
   assert.match(resumable413Body.error.message, /context_length_exceeded/i);
+});
+
+// Minimal synthetic container builders for audio/video magic-byte & contract tests.
+function synthWav() {
+  const buf = Buffer.alloc(48);
+  buf.write('RIFF', 0, 'latin1'); buf.writeUInt32LE(40, 4); buf.write('WAVE', 8, 'latin1');
+  buf.write('fmt ', 12, 'latin1'); buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(16000, 24); buf.writeUInt32LE(32000, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'latin1'); buf.writeUInt32LE(4, 40);
+  return buf;
+}
+function synthMp3Id3() {
+  return Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), Buffer.from([0xff, 0xfb, 0x90, 0x00, 0x00, 0x00])]);
+}
+function synthMp3Raw() { return Buffer.from([0xff, 0xfb, 0x90, 0x00, 0x01, 0x02]); }
+function synthFlac() {
+  const buf = Buffer.alloc(42);
+  buf.write('fLaC', 0, 'latin1'); buf[4] = 0x80; buf[5] = 0; buf[6] = 0; buf[7] = 34;
+  return buf;
+}
+function synthOgg() {
+  const buf = Buffer.alloc(28);
+  buf.write('OggS', 0, 'latin1'); buf[4] = 0; buf[26] = 1; buf[27] = 0;
+  return buf;
+}
+function synthWebm() {
+  const buf = Buffer.alloc(20);
+  buf[0] = 0x1a; buf[1] = 0x45; buf[2] = 0xdf; buf[3] = 0xa3;
+  return buf;
+}
+function synthFtyp(brand = 'isom') {
+  const buf = Buffer.alloc(20);
+  buf.writeUInt32BE(20, 0); buf.write('ftyp', 4, 'latin1'); buf.write(brand, 8, 'latin1');
+  return buf;
+}
+function synthAacAdts() { return Buffer.from([0xff, 0xf1, 0x50, 0x80, 0x01, 0x1f, 0xfc]); }
+function synthMpegPs() {
+  const buf = Buffer.alloc(20);
+  buf[0] = 0x00; buf[1] = 0x00; buf[2] = 0x01; buf[3] = 0xba;
+  return buf;
+}
+
+test('Chat input_audio and inline video_url validate container magic bytes, enforce strict contract boundaries, and reject smuggling / Responses bleed-through (#24)', () => {
+  // 1. All 7 verified audio formats (plus opus alias) and all 4 verified video formats (plus video/mov alias) pass.
+  const validAudios = [
+    ['mp3', synthMp3Id3(), 'audio/mpeg', 'mp3'],
+    ['mp3', synthMp3Raw(), 'audio/mpeg', 'mp3'],
+    ['wav', synthWav(), 'audio/wav', 'wav'],
+    ['m4a', synthFtyp('M4A '), 'audio/mp4', 'm4a'],
+    ['aac', synthAacAdts(), 'audio/aac', 'aac'],
+    ['ogg', synthOgg(), 'audio/ogg', 'ogg'],
+    ['opus', synthOgg(), 'audio/ogg', 'ogg'],
+    ['flac', synthFlac(), 'audio/flac', 'flac'],
+    ['webm', synthWebm(), 'audio/webm', 'webm'],
+  ];
+  for (const [format, bytes, expectedMime, ext] of validAudios) {
+    const body = normalizeChatRequest({
+      model: 'gemini-neon',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Listen' }, { type: 'input_audio', input_audio: { data: bytes.toString('base64'), format } }] }],
+    });
+    assert.equal(body[CANONICAL_IMAGE_COUNT], 0, `audio ${format} must not add 258-token image count`);
+    const built = buildCanonicalPrompt(body);
+    assert.equal(built.images.length, 1);
+    assert.equal(built.images[0].kind, 'audio');
+    assert.equal(built.images[0].mimeType, expectedMime);
+    assert.match(built.messages[0].content, new RegExp(`\\[Attached user audio 1: audio-1\\.${ext}\\]`));
+  }
+
+  const validVideos = [
+    ['video/mp4', synthFtyp('isom'), 'video/mp4', 'mp4'],
+    ['video/webm', synthWebm(), 'video/webm', 'webm'],
+    ['video/quicktime', synthFtyp('qt  '), 'video/quicktime', 'mov'],
+    ['video/mov', synthFtyp('qt  '), 'video/quicktime', 'mov'],
+    ['video/mpeg', synthMpegPs(), 'video/mpeg', 'mpeg'],
+  ];
+  for (const [rawMime, bytes, expectedMime, ext] of validVideos) {
+    const body = normalizeChatRequest({
+      model: 'gemini-neon',
+      messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: `data:${rawMime};base64,${bytes.toString('base64')}` } }] }],
+    });
+    assert.equal(body[CANONICAL_IMAGE_COUNT], 0, `video ${rawMime} must not add 258-token image count`);
+    assert.equal(body.messages[0].content[0].video_url.url.startsWith(`data:${expectedMime};base64,`), true);
+    const built = buildCanonicalPrompt(body);
+    assert.equal(built.images.length, 1);
+    assert.equal(built.images[0].kind, 'video');
+    assert.equal(built.images[0].mimeType, expectedMime);
+    assert.match(built.messages[0].content, new RegExp(`\\[Attached user video 1: video-1\\.${ext}\\]`));
+  }
+
+  // 2. Binary container / magic-byte validation rejects garbage and spoofed headers with 400 INVALID_MEDIA_BYTES.
+  const garbage = Buffer.from('not-a-media-file-at-all-012345678901234567890123456789');
+  for (const mime of ['audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/aac', 'audio/ogg', 'audio/flac', 'audio/webm', 'video/mp4', 'video/webm', 'video/quicktime', 'video/mpeg']) {
+    rejected(() => decodeMediaBytes(garbage, mime), 'INVALID_MEDIA_BYTES');
+  }
+  // ID3v2 header with zero audio bytes after tag fails.
+  rejected(() => decodeMediaBytes(Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), 'audio/mpeg'), 'INVALID_MEDIA_BYTES');
+  // WAV missing data chunk fails.
+  const wavNoData = Buffer.alloc(44);
+  wavNoData.write('RIFF', 0, 'latin1'); wavNoData.writeUInt32LE(36, 4); wavNoData.write('WAVE', 8, 'latin1');
+  wavNoData.write('fmt ', 12, 'latin1'); wavNoData.writeUInt32LE(16, 16);
+  rejected(() => decodeMediaBytes(wavNoData, 'audio/wav'), 'INVALID_MEDIA_BYTES');
+  // Audio-only M4A brand rejected when declared as video/mp4.
+  rejected(() => decodeMediaBytes(synthFtyp('M4A '), 'video/mp4'), 'INVALID_MEDIA_BYTES');
+
+  // 3. Strict contract boundaries: reject image_url smuggling, file part, data: in input_audio, remote video URL, extra keys, non-user roles, and oversized media.
+  const mp3B64 = synthMp3Id3().toString('base64');
+  const mp4Url = `data:video/mp4;base64,${synthFtyp('isom').toString('base64')}`;
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:audio/mpeg;base64,${mp3B64}` } }] }] }), 'INVALID_IMAGE_DATA_URL');
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: mp4Url } }] }] }), 'INVALID_IMAGE_DATA_URL');
+  // Cross-type cache isolation: valid input_audio / video_url earlier in the SAME request must NEVER let image_url smuggle the same data URI!
+  rejected(() => normalizeChatRequest({
+    messages: [{ role: 'user', content: [
+      { type: 'input_audio', input_audio: { data: mp3B64, format: 'mp3' } },
+      { type: 'image_url', image_url: { url: `data:audio/mpeg;base64,${mp3B64}` } },
+    ] }],
+  }), 'INVALID_IMAGE_DATA_URL');
+  rejected(() => normalizeChatRequest({
+    messages: [{ role: 'user', content: [
+      { type: 'video_url', video_url: { url: mp4Url } },
+      { type: 'image_url', image_url: { url: mp4Url } },
+    ] }],
+  }), 'INVALID_IMAGE_DATA_URL');
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'file', file: { file_data: mp4Url } }] }] }), 'UNSUPPORTED_PARAMETER');
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: `data:audio/mpeg;base64,${mp3B64}`, format: 'mp3' } }] }] }), 'INVALID_AUDIO_DATA');
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: mp3B64, format: ' mp3 ' } }] }] }), 'UNSUPPORTED_AUDIO_FORMAT');
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: mp3B64, format: 'wma' } }] }] }), 'UNSUPPORTED_AUDIO_FORMAT');
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: mp3B64, format: 'mp3', extra: true } }] }] }), 'UNSUPPORTED_PARAMETER');
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: 'https://example.com/clip.mp4' } }] }] }), 'UNSUPPORTED_VIDEO_URL');
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: mp4Url, detail: 'auto' } }] }] }), 'UNSUPPORTED_PARAMETER');
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'assistant', content: [{ type: 'input_audio', input_audio: { data: mp3B64, format: 'mp3' } }] }] }), 'UNSUPPORTED_MEDIA_ROLE');
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'assistant', content: [{ type: 'video_url', video_url: { url: mp4Url } }] }] }), 'UNSUPPORTED_MEDIA_ROLE');
+  // >20 MiB audio/video fails fast with 413 MEDIA_TOO_LARGE in requestBudget before decoding.
+  const oversizeB64 = 'A'.repeat(Math.ceil((MAX_IMAGE_BYTES + 4096) / 3) * 4);
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: oversizeB64, format: 'mp3' } }] }] }), 'MEDIA_TOO_LARGE', 413);
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: `data:video/mp4;base64,${oversizeB64}` } }] }] }), 'MEDIA_TOO_LARGE', 413);
+
+  // 4. native_search rejects audio, video, and mixed image+audio/video; native_youtube rejects all attachments; prefix-cache bypasses audio & video.
+  const audioReq = { model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }, { type: 'input_audio', input_audio: { data: mp3B64, format: 'mp3' } }] }] };
+  const videoReq = { model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'video_url', video_url: { url: mp4Url } }] }] };
+  const mixedAudioReq = { model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: url(PNG) } }, { type: 'input_audio', input_audio: { data: mp3B64, format: 'mp3' } }] }] };
+  const mixedVideoReq = { model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: url(PNG) } }, { type: 'video_url', video_url: { url: mp4Url } }] }] };
+  rejected(() => normalizeChatRequest({ ...audioReq, native_search: true }), 'NATIVE_SEARCH_MEDIA_UNSUPPORTED');
+  rejected(() => normalizeChatRequest({ ...videoReq, native_search: true }), 'NATIVE_SEARCH_MEDIA_UNSUPPORTED');
+  rejected(() => normalizeChatRequest({ ...mixedAudioReq, native_search: true }), 'NATIVE_SEARCH_MEDIA_UNSUPPORTED');
+  rejected(() => normalizeChatRequest({ ...mixedVideoReq, native_search: true }), 'NATIVE_SEARCH_MEDIA_UNSUPPORTED');
+  rejected(() => normalizeChatRequest({ ...audioReq, native_youtube: true }), 'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED');
+  rejected(() => normalizeChatRequest({ ...videoReq, native_youtube: true }), 'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED');
+  const normAudio = normalizeChatRequest(audioReq);
+  assert.equal(buildContinuationPlan(normAudio).eligible, false);
+  const normVideo = normalizeChatRequest({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: mp4Url } }] }] });
+  assert.equal(buildContinuationPlan(normVideo).eligible, false);
+
+  // 5. /v1/responses explicitly stays fail-closed for input_audio, video_url, and file across all 3 input positions.
+  for (const part of [
+    { type: 'input_audio', input_audio: { data: mp3B64, format: 'mp3' } },
+    { type: 'video_url', video_url: { url: mp4Url } },
+    { type: 'file', file: { file_data: mp4Url } },
+  ]) {
+    assert.throws(() => normalizeResponsesRequest({ model: 'gemini-neon', input: [part] }), err => err?.status === 400);
+    assert.throws(() => normalizeResponsesRequest({ model: 'gemini-neon', input: [{ role: 'user', content: [part] }] }), err => err?.status === 400);
+    assert.throws(() => normalizeResponsesRequest({
+      model: 'gemini-neon',
+      tools: [{ type: 'function', name: 'f', description: 'f', parameters: { type: 'object', properties: {}, additionalProperties: false } }],
+      input: [
+        { role: 'user', content: 'run' },
+        { type: 'function_call', call_id: 'call_1', name: 'f', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_1', output: [part] },
+      ],
+    }), err => err?.status === 400);
+  }
+
+  // 6. Wire protobuf encodes audio/video blobs with kind-prefixed names and Blob(type=1, source=1).
+  const wire = buildClientGenerate({
+    userText: 'check media',
+    images: [
+      { blobId: 'blob-img-1', mimeType: 'image/png' },
+      { blobId: 'blob-aud-2', mimeType: 'audio/mpeg' },
+      { blobId: 'blob-vid-3', mimeType: 'video/mp4' },
+    ],
+    temporaryChat: true,
+    disableNativeTools: true,
+  });
+  const queryFields = parse(parse(wire).find(f => f.number === 1).payload);
+  const attNames = queryFields.filter(f => f.number === 3).map(f => parse(f.payload).find(x => x.number === 2).payload.toString('utf8'));
+  assert.deepEqual(attNames, ['image-1.png', 'audio-2.mp3', 'video-3.mp4']);
+
+  // 7. Blob cache accepts all 14 verified attachment MIMEs and ignores unsupported MIMEs.
+  const cache = createImageBlobCache();
+  for (const mime of Object.keys(NATIVE_ATTACHMENT_EXTENSIONS)) {
+    const k = cache.keyOf('acc-0', mime, Buffer.from(mime));
+    cache.set(k, { blobId: `blob-${mime}`, mimeType: mime });
+    assert.equal(cache.get(k)?.blobId, `blob-${mime}`, `blob cache accepts ${mime}`);
+  }
+  cache.set('bad-key', { blobId: 'blob-pdf', mimeType: 'application/pdf' });
+  assert.equal(cache.get('bad-key'), null);
+});
+
+test('Gateway HTTP /v1/chat/completions handles mixed remote image + inline audio + video, reuses blob cache on turn 2, and enforces shared attachment count cap (#24)', async (t) => {
+  const pngBytes = png({ width: 2, height: 2 });
+  const mp3Bytes = synthMp3Id3();
+  const mp4Bytes = synthFtyp('isom');
+  const uploadedBatches = [];
+  const f = await fixture({
+    accountCount: 1,
+    allowFailover: false,
+    downloadImages: async (items) => items.map(item => (item.url ? { kind: 'image', data: pngBytes, mimeType: 'image/png', width: 2, height: 2 } : item)),
+  });
+  t.after(f.close);
+  f.app.provider.uploadImages = async (_token, items) => {
+    uploadedBatches.push(items.map(i => ({ mimeType: i.mimeType, bytes: i.data.length })));
+    return items.map((item, idx) => ({ mimeType: item.mimeType, blobId: `blob_${uploadedBatches.length}_${idx}` }));
+  };
+  await f.admin('settings', { method: 'PATCH', body: { allowRemoteImages: true, maxRequestImages: 3 } });
+
+  const mixedMessages = [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Analyze all three' },
+        { type: 'image_url', image_url: { url: 'https://example.com/photo.png' } },
+        { type: 'input_audio', input_audio: { data: mp3Bytes.toString('base64'), format: 'mp3' } },
+        { type: 'video_url', video_url: { url: `data:video/mp4;base64,${mp4Bytes.toString('base64')}` } },
+      ],
+    },
+  ];
+  const r1 = await f.api('/v1/chat/completions', { method: 'POST', body: { model: 'gemini-neon', messages: mixedMessages } });
+  assert.equal(r1.status, 200);
+  const j1 = await r1.json();
+  assert.equal(uploadedBatches.length, 1);
+  assert.deepEqual(uploadedBatches[0], [
+    { mimeType: 'image/png', bytes: pngBytes.length },
+    { mimeType: 'audio/mpeg', bytes: mp3Bytes.length },
+    { mimeType: 'video/mp4', bytes: mp4Bytes.length },
+  ]);
+  assert.deepEqual(f.seen[0].images.map(a => a.mimeType), ['image/png', 'audio/mpeg', 'video/mp4']);
+  // Usage counts only the 1 image (258 tokens) and never bills audio/video as 258 image tokens.
+  const textOnlyRes = await f.api('/v1/chat/completions', { method: 'POST', body: { model: 'gemini-neon', messages: [{ role: 'user', content: 'Analyze all three' }] } });
+  const textOnlyJson = await textOnlyRes.json();
+  assert.ok(j1.usage.prompt_tokens - textOnlyJson.usage.prompt_tokens < 400, `Expected only 1 image tile (+placeholders), got delta ${j1.usage.prompt_tokens - textOnlyJson.usage.prompt_tokens}`);
+
+  // Turn 2 replays the exact same mixed attachments -> hits SHA-256 blob cache, zero second upload!
+  const r2 = await f.api('/v1/chat/completions', {
+    method: 'POST',
+    body: {
+      model: 'gemini-neon',
+      messages: [
+        ...mixedMessages,
+        { role: 'assistant', content: 'Synthetic answer' },
+        { role: 'user', content: 'Follow-up question' },
+      ],
+    },
+  });
+  assert.equal(r2.status, 200);
+  await r2.json();
+  assert.equal(uploadedBatches.length, 1, 'Turn 2 must hit SHA-256 blobId cache for image, audio, and video');
+
+  // Shared maxRequestImages=3 rejects 4 combined attachments (2 images + 1 audio + 1 video) with 413 IMAGE_COUNT_EXCEEDED.
+  const overCap = await f.api('/v1/chat/completions', {
+    method: 'POST',
+    body: {
+      model: 'gemini-neon',
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'image_url', image_url: { url: url(pngBytes) } },
+          { type: 'image_url', image_url: { url: url(pngBytes) } },
+          { type: 'input_audio', input_audio: { data: mp3Bytes.toString('base64'), format: 'mp3' } },
+          { type: 'video_url', video_url: { url: `data:video/mp4;base64,${mp4Bytes.toString('base64')}` } },
+        ],
+      }],
+    },
+  });
+  assert.equal(overCap.status, 413);
+  assert.equal((await overCap.json()).error.code, 'IMAGE_COUNT_EXCEEDED');
 });

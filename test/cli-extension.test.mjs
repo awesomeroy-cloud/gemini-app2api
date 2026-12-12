@@ -1429,3 +1429,79 @@ test('readonly grep preserves case-insensitive matching and cursor BFS order', (
     'a/nested/deep.txt',
   ]);
 });
+
+test('CLI ask (plain and --tools) defaults confirmed Plus accounts to gemini-hydrogen while preserving explicit -m gemini-neon and unconfirmed tiers', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-cli-plus-default-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'sample.txt'), 'hello\n');
+
+  const str = (n, value) => m(n, Buffer.from(value));
+  const frameForMode = (text, mode) =>
+    m(1003, m(1, Buffer.concat([
+      m(1, Buffer.concat([str(1, 'resp-plus'), m(2, str(1, text))])),
+      v(9, 1),
+      str(30, mode === 1 ? 'Used 4 Hydrogen model' : 'Used 4 Neon High model'),
+      v(41, mode),
+      v(42, 2),
+    ])));
+
+  const runCase = async ({ argv, subscriptionRpc }) => {
+    const seenModes = [];
+    const handlers = createMcpToolHandlers({
+      authManager: {
+        getValidCredential: async () => ({
+          type: 'oauth',
+          refresh: 'r-plus',
+          access: 'tok-plus',
+          expires: Date.now() + 600_000,
+          subscriptionTier: 'plus',
+          ...(subscriptionRpc ? { subscriptionRpc } : {}),
+        }),
+      },
+      env: {},
+      clientLabel: CLI_AUTH_OWNER,
+      loginCommand: 'npx gemini-app-cli login',
+      openTurn: (_token, opts) => {
+        seenModes.push(opts.modeCategory);
+        return {
+          cancel() {},
+          getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 0, ended: true }),
+          events: (async function* () {
+            yield { type: 'frame', bytes: frameForMode(`mode:${opts.modeCategory}`, opts.modeCategory) };
+            yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+          })(),
+        };
+      },
+    });
+    const cap = makeCapture();
+    const code = await runGeminiCli(argv, {
+      env: {},
+      stdin: makeStdin('', { isTTY: true }),
+      stdout: cap.stdout,
+      stderr: cap.stderr,
+      toolHandlers: handlers,
+    });
+    assert.equal(code, 0, cap.err);
+    return { seenModes, out: cap.out.trim() };
+  };
+
+  // 1. Confirmed Plus + omitted -m -> defaults to gemini-hydrogen (mode 1) for both plain ask and --tools ask.
+  const plainPlus = await runCase({ argv: ['ask', 'hello'], subscriptionRpc: 'GetUserStatus' });
+  assert.deepEqual(plainPlus.seenModes, [1]);
+  assert.equal(plainPlus.out, 'mode:1');
+
+  const toolsPlus = await runCase({ argv: ['ask', '--tools', 'read', '--cwd', dir, 'hello'], subscriptionRpc: 'GetUserStatus' });
+  assert.deepEqual(toolsPlus.seenModes, [1]);
+  assert.equal(toolsPlus.out, 'mode:1');
+
+  // 2. Confirmed Plus + explicit -m gemini-neon -> keeps explicit gemini-neon (mode 3).
+  const explicitPlus = await runCase({ argv: ['ask', '-m', 'gemini-neon', 'hello'], subscriptionRpc: 'GetUserStatus' });
+  assert.deepEqual(explicitPlus.seenModes, [3]);
+
+  const explicitToolsPlus = await runCase({ argv: ['ask', '--tools', 'read', '--cwd', dir, '-m', 'gemini-neon', 'hello'], subscriptionRpc: 'GetUserStatus' });
+  assert.deepEqual(explicitToolsPlus.seenModes, [3]);
+
+  // 3. Unconfirmed legacy Plus (missing subscriptionRpc) -> keeps default gemini-neon (mode 3).
+  const unconfirmedPlus = await runCase({ argv: ['ask', 'hello'], subscriptionRpc: null });
+  assert.deepEqual(unconfirmedPlus.seenModes, [3]);
+});

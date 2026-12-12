@@ -505,15 +505,77 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
     assert.equal(downgraded.errorCode, "MODEL_DOWNGRADE_REJECTED");
   }
 
+  // Neon Google Search supports thinking levels 0, 1, and 2 (including 0->1 promotion),
+  // while keeping non-search baseline diagnostic exact and rejecting unexpected promotions.
+  for (const [reqLevel, obsLevel, attr] of [
+    [0, 0, "Used 4 Neon model"],
+    [0, 1, "Used 4 Neon model"],
+    [1, 1, "Used 4 Neon model"],
+    [2, 2, "Used 4 Neon High model"],
+  ]) {
+    const neonReport = await runNativeSearchDiagnostic({
+      getAccessToken: async () => "token",
+      openTurn: (_token, opts) => {
+        assert.equal(opts.modeCategory, 3);
+        assert.equal(opts.thinkingLevel, reqLevel);
+        return synthetic([
+          { type: "frame", bytes: textFrame(`neon level ${reqLevel}->${obsLevel}`, 3, obsLevel, attr) },
+          { type: "end", httpStatus: 200, grpcStatus: 0 },
+        ]);
+      },
+      query: "Synthetic neon search",
+      model: "gemini-neon",
+      thinkingLevel: reqLevel,
+      allowNativeTools: true,
+    });
+    assert.equal(neonReport.ok, true, `neon ${reqLevel}->${obsLevel}`);
+    assert.equal(neonReport.requestedModel, "gemini-neon");
+    assert.equal(neonReport.resolvedModeCategory, 3);
+    assert.equal(neonReport.requestedThinkingLevel, reqLevel);
+    assert.equal(neonReport.thinkingLevel, obsLevel);
+    assert.equal(neonReport[INTERNAL_ATTRIBUTION], attr);
+  }
+  const neonControlMismatch = await runNativeSearchDiagnostic({
+    getAccessToken: async () => "token",
+    openTurn: () => synthetic([
+      { type: "frame", bytes: textFrame("baseline promoted", 3, 1, "Used 4 Neon model") },
+      { type: "end", httpStatus: 200, grpcStatus: 0 },
+    ]),
+    query: "Synthetic neon control",
+    model: "gemini-neon",
+    thinkingLevel: 0,
+    allowNativeTools: false,
+  });
+  assert.equal(neonControlMismatch.ok, false);
+  assert.equal(neonControlMismatch.errorCode, "NATIVE_THINKING_MISMATCH");
+
+  for (const [reqLevel, obsLevel] of [[0, 2], [0, null], [1, 0], [1, 2], [2, 1]]) {
+    const mismatch = await runNativeSearchDiagnostic({
+      getAccessToken: async () => "token",
+      openTurn: () => synthetic([
+        { type: "frame", bytes: textFrame("wrong neon level", 3, obsLevel, "Used 4 Neon model") },
+        { type: "end", httpStatus: 200, grpcStatus: 0 },
+      ]),
+      query: "Synthetic neon mismatch",
+      model: "gemini-neon",
+      thinkingLevel: reqLevel,
+      allowNativeTools: true,
+    });
+    assert.equal(mismatch.ok, false, `neon mismatch ${reqLevel}->${obsLevel}`);
+    assert.equal(mismatch.errorCode, "NATIVE_THINKING_MISMATCH");
+  }
+
   // Unsupported model/level pairs and prototype keys are rejected before transport.
-  for (const [badModel, badLevel] of [
-    ["gemini-flash-lite", 2],
-    ["gemini-carbon", 2],
-    ["gemini-hydrogen", 4],
-    ["gemini-neon", 0],
-    ["gemini-neon", 1],
-    ["__proto__", 2],
-    ["constructor", 2],
+  for (const [toolMode, badModel, badLevel] of [
+    ["google", "gemini-flash-lite", 2],
+    ["google", "gemini-carbon", 2],
+    ["google", "gemini-hydrogen", 4],
+    ["google", "gemini-neon", 4],
+    ["youtube_tool", "gemini-neon", 0],
+    ["youtube_tool", "gemini-neon", 1],
+    ["youtube_tool", "gemini-neon", 4],
+    ["google", "__proto__", 2],
+    ["google", "constructor", 2],
   ]) {
     let opened = false;
     const invalid = await runNativeSearchDiagnostic({
@@ -522,9 +584,10 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
       query: "Synthetic unsupported model",
       model: badModel,
       thinkingLevel: badLevel,
+      toolMode,
       allowNativeTools: true,
     });
-    assert.equal(invalid.ok, false, `${badModel}:${badLevel}`);
+    assert.equal(invalid.ok, false, `${toolMode}:${badModel}:${badLevel}`);
     assert.equal(invalid.errorCode, "INVALID_DIAGNOSTIC_INPUT");
     assert.equal(opened, false);
   }

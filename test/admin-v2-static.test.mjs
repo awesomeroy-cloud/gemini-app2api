@@ -987,23 +987,23 @@ test('Carbon is the fourth model: demo lists it, plan-gated on Free/Plus with it
   assert.deepEqual(plain(f.S.overview.models), ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite']);
   assert.deepEqual(Object.keys(f.S.overview.modelTelemetry.byModel), plain(f.S.overview.models));
   const [primary, secondary, reserve] = f.S.accounts;
-  // Demo Pro and unknown accounts are not plan-excluded from Carbon; Plus demo account is excluded from Carbon only.
+  // Demo Pro and unknown accounts are not plan-excluded; Plus demo account is excluded from both Neon and Carbon.
   assert.equal(f.modelExcludedByPlan(primary, 'gemini-carbon'), false);
   assert.equal(f.modelExcludedByPlan(primary, 'gemini-neon'), false);
   assert.equal(f.modelExcludedByPlan(secondary, 'gemini-carbon'), false);
-  assert.deepEqual(plain(reserve.planExcludedModels), ['gemini-carbon']);
+  assert.deepEqual(plain(reserve.planExcludedModels), ['gemini-neon', 'gemini-carbon']);
   assert.equal(f.modelExcludedByPlan(reserve, 'gemini-carbon'), true);
-  assert.equal(f.modelExcludedByPlan(reserve, 'gemini-neon'), false);
-  // Carbon exclusion is not worded as a Free-plan case; Neon keeps the Free wording. Every language has both.
+  assert.equal(f.modelExcludedByPlan(reserve, 'gemini-neon'), true);
+  // Both Neon and Carbon use unified Pro/Ultra wording across every language.
   f.S.lang = 'en';
   assert.equal(f.planExcludedLabel('gemini-carbon'), 'Requires Pro / Ultra · not routed');
-  assert.equal(f.planExcludedLabel('gemini-neon'), 'Free plan · not routed');
+  assert.equal(f.planExcludedLabel('gemini-neon'), 'Requires Pro / Ultra · not routed');
   f.S.lang = 'zh-HK';
   assert.equal(f.planExcludedLabel('gemini-carbon'), '需 Pro / Ultra 方案 · 不路由');
-  assert.equal(f.planExcludedLabel('gemini-neon'), '免費方案 · 不路由');
+  assert.equal(f.planExcludedLabel('gemini-neon'), '需 Pro / Ultra 方案 · 不路由');
   f.S.lang = 'zh-CN';
   assert.equal(f.planExcludedLabel('gemini-carbon'), '需 Pro / Ultra 方案 · 不路由');
-  assert.equal(f.planExcludedLabel('gemini-neon'), '免费方案 · 不路由');
+  assert.equal(f.planExcludedLabel('gemini-neon'), '需 Pro / Ultra 方案 · 不路由');
   // Short chip label is "carbon"; model ids from outside (__proto__, constructor, prototype) never hit an inherited property.
   f.S.lang = 'en';
   f.createdTexts.length = 0;

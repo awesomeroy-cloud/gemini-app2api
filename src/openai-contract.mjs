@@ -9,8 +9,8 @@ import { TOOL_LIMITS } from '../native-wire/consumer-tool-codec.mjs';
 import { plainObject, protocolError, parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, validateToolCall, flattenMessages, buildToolInstruction } from './tool-protocol.mjs';
 import { stripSchemaAnnotations } from './prompt-tool-schema.mjs';
 import { normalizeChatResponseFormat, normalizeResponsesText, buildStructuredOutputInstruction } from './gateway/structured-output.mjs';
-import { isSafeWebUrl } from './gateway/native-search-metadata.mjs';
-import { MAX_IMAGES, MAX_IMAGE_URL_BYTES, MAX_TOTAL_IMAGE_URL_BYTES, createValidatedImageCache, normalizeImageUrl, resolveMaxImages, collectImageInputs } from './image-input.mjs';
+import { isSafeWebUrl } from './image-url.mjs';
+import { MAX_IMAGES, MAX_IMAGE_URL_BYTES, MAX_TOTAL_IMAGE_URL_BYTES, createValidatedImageCache, normalizeImageUrl, normalizeAudioInput, normalizeVideoUrl, resolveMaxImages, collectImageInputs } from './image-input.mjs';
 import { RESPONSE_TOOL_IDENTITIES, normalizeResponsesTools, responsesCallFields } from './responses-tool-namespaces.mjs';
 import { toResponsesUsage } from './openai-usage.mjs';
 
@@ -22,11 +22,24 @@ export const MODEL_ALIASES = Object.freeze({ 'gemini-argon': 'gemini-neon' });
 // Native ModeCategory wire values: PRO=3 (Gemini 4 Neon), ULTRA=8 (Gemini 4 Carbon, eligible Google AI Pro / Ultra accounts), FAST=1 (Gemini 4 Hydrogen), FLASH_LITE=6. Never auto/Plus.
 export const MODEL_MODES = Object.freeze({ 'gemini-neon': 3, 'gemini-carbon': 8, 'gemini-hydrogen': 1, 'gemini-flash-lite': 6 });
 export const NATIVE_SEARCH_THINKING_LEVELS = Object.freeze({
+  'gemini-neon': Object.freeze([0, 1, 2]),
+  'gemini-hydrogen': Object.freeze([0, 1, 2]),
+});
+export const NATIVE_YOUTUBE_THINKING_LEVELS = Object.freeze({
   'gemini-neon': Object.freeze([2]),
   'gemini-hydrogen': Object.freeze([0, 1, 2]),
 });
 export function isNativeSearchModeAllowed(model, thinkingLevel) {
   return typeof model === 'string' && Object.hasOwn(NATIVE_SEARCH_THINKING_LEVELS, model) && NATIVE_SEARCH_THINKING_LEVELS[model].includes(thinkingLevel);
+}
+export function isNativeYoutubeModeAllowed(model, thinkingLevel) {
+  return typeof model === 'string' && Object.hasOwn(NATIVE_YOUTUBE_THINKING_LEVELS, model) && NATIVE_YOUTUBE_THINKING_LEVELS[model].includes(thinkingLevel);
+}
+export function isNativeToolThinkingPromotionAllowed(toolMode, model, thinkingLevel) {
+  if (thinkingLevel !== 0) return false;
+  if (toolMode === 'youtube_tool') return model === 'gemini-hydrogen';
+  if (toolMode === 'google') return model === 'gemini-hydrogen' || model === 'gemini-neon';
+  return false;
 }
 const PUBLIC_YOUTUBE_HOSTS = new Set([
   'youtube.com',
@@ -136,8 +149,14 @@ function requestBudget(root, { maxImages = MAX_IMAGES } = {}) {
     if (!plainObject(part)) return;
     if ((responses && part.type === 'input_image') || (!responses && part.type === 'image_url')) {
       if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
-      if (responses) imageSlots.set(part, 'image_url');
-      else if (plainObject(part.image_url)) imageSlots.set(part.image_url, 'url');
+      if (responses) imageSlots.set(part, { key: 'image_url', kind: 'image' });
+      else if (plainObject(part.image_url)) imageSlots.set(part.image_url, { key: 'url', kind: 'image' });
+    } else if (!responses && part.type === 'input_audio') {
+      if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
+      if (plainObject(part.input_audio)) imageSlots.set(part.input_audio, { key: 'data', kind: 'media' });
+    } else if (!responses && part.type === 'video_url') {
+      if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
+      if (plainObject(part.video_url)) imageSlots.set(part.video_url, { key: 'url', kind: 'media' });
     }
   };
   for (const message of Array.isArray(root.messages) ? root.messages.slice(0, MAX_MESSAGES) : []) {
@@ -160,9 +179,9 @@ function requestBudget(root, { maxImages = MAX_IMAGES } = {}) {
   const visit = (value, depth, slot = null) => {
     if (++nodes > REQUEST_MAX_NODES || depth > 32) fail('REQUEST_TOO_LARGE', 413);
     if (typeof value === 'string') {
-      if (slot === 'image') {
+      if (slot === 'image' || slot === 'media') {
         const len = Buffer.byteLength(value);
-        if (len > MAX_IMAGE_URL_BYTES) fail('IMAGE_TOO_LARGE', 413);
+        if (len > MAX_IMAGE_URL_BYTES) fail(slot === 'media' ? 'MEDIA_TOO_LARGE' : 'IMAGE_TOO_LARGE', 413);
         imageBytes += len;
       } else if (slot === 'stripped') {
         strippedReasoningBytes += Buffer.byteLength(value);
@@ -185,7 +204,8 @@ function requestBudget(root, { maxImages = MAX_IMAGES } = {}) {
         if (entries.length > 4096) fail('REQUEST_TOO_LARGE', 413);
         for (const [key, child] of entries) {
           bytes += Buffer.byteLength(key);
-          const childSlot = imageSlots.get(value) === key ? 'image' : strippedSlots.get(value) === key ? 'stripped' : null;
+          const attachmentSlot = imageSlots.get(value);
+          const childSlot = attachmentSlot?.key === key ? attachmentSlot.kind : strippedSlots.get(value) === key ? 'stripped' : null;
           visit(child, depth + 1, childSlot);
         }
       }
@@ -255,6 +275,18 @@ function content(value, { assistant = false, responses = false, user = false, to
       const detail = responses ? part.detail : part.image_url.detail;
       return { type: 'image_url', image_url: { url: normalizeImageUrl(url, detail, imageCache), detail: 'auto' } };
     }
+    if (!responses && plainObject(part) && part.type === 'input_audio') {
+      if (!user) fail('UNSUPPORTED_MEDIA_ROLE');
+      keys(part, ['type', 'input_audio'], prefix);
+      keys(part.input_audio, ['data', 'format'], `${prefix}.input_audio`);
+      return { type: 'input_audio', input_audio: normalizeAudioInput(part.input_audio, imageCache) };
+    }
+    if (!responses && plainObject(part) && part.type === 'video_url') {
+      if (!user) fail('UNSUPPORTED_MEDIA_ROLE');
+      keys(part, ['type', 'video_url'], prefix);
+      keys(part.video_url, ['url'], `${prefix}.video_url`);
+      return { type: 'video_url', video_url: { url: normalizeVideoUrl(part.video_url.url, imageCache) } };
+    }
     if (toolOutput) {
       keys(part, ['type', 'text'], prefix);
       if (part.type !== 'input_text') fail('UNSUPPORTED_CONTENT_TYPE');
@@ -270,7 +302,7 @@ function content(value, { assistant = false, responses = false, user = false, to
     if (part.logprobs !== undefined && part.logprobs !== null && (!Array.isArray(part.logprobs) || part.logprobs.length)) fail('UNSUPPORTED_PARAMETER', 400, `${prefix}.logprobs`);
     return { type: 'text', text: text(part.text) };
   });
-  return parts.some(part => part.type === 'image_url') ? parts : parts.map(part => part.text).join('');
+  return parts.some(part => part.type === 'image_url' || part.type === 'input_audio' || part.type === 'video_url') ? parts : parts.map(part => part.text).join('');
 }
 function settings(body, { allowAutoModel = false } = {}) {
   const model = body.model === undefined ? 'gemini-neon' : body.model;
@@ -355,7 +387,7 @@ export function buildToolTailReminder(policy, isNativeTool) {
 export function buildCanonicalPrompt(body, resolvedImages, decodedImageCache, compiledPolicy, maxImages = MAX_IMAGES) {
   const { messages: transcript, images } = collectImageInputs(body.messages, resolvedImages, decodedImageCache, resolveMaxImages(maxImages));
   const isNativeTool = Boolean(body.native_search || body.native_youtube);
-  if (body.native_search && images.length) fail('NATIVE_SEARCH_IMAGES_UNSUPPORTED');
+  if (body.native_search && images.some(item => item?.kind !== 'image')) fail('NATIVE_SEARCH_MEDIA_UNSUPPORTED');
   if (body.native_youtube && images.length) fail('NATIVE_YOUTUBE_IMAGES_UNSUPPORTED');
   const { systemText, userText } = flattenMessages(transcript, { maxChars: MAX_CHARS });
   if (body.native_search && Buffer.byteLength(userText) > 16 * 1024) fail('NATIVE_SEARCH_PROMPT_TOO_LARGE', 413);
@@ -465,7 +497,10 @@ export function normalizeChatRequest(payload, { allowAutoModel = false, maxImage
   if (resolved.native_search && resolved.native_youtube) fail('NATIVE_TOOL_CONFLICT');
   if (resolved.native_search || resolved.native_youtube) {
     const prefix = resolved.native_youtube ? 'NATIVE_YOUTUBE' : 'NATIVE_SEARCH';
-    if (!isNativeSearchModeAllowed(resolved.model, resolved.thinking_level)) fail(`UNSUPPORTED_${prefix}_MODE`);
+    const modeAllowed = resolved.native_youtube
+      ? isNativeYoutubeModeAllowed(resolved.model, resolved.thinking_level)
+      : isNativeSearchModeAllowed(resolved.model, resolved.thinking_level);
+    if (!modeAllowed) fail(`UNSUPPORTED_${prefix}_MODE`);
     if (response_format) fail(`${prefix}_RESPONSE_FORMAT_CONFLICT`);
     if ((payload.tools !== undefined && (!Array.isArray(payload.tools) || payload.tools.length)) || (payload.tool_choice !== undefined && payload.tool_choice !== 'auto') || payload.parallel_tool_calls !== undefined) fail(`${prefix}_TOOL_CONFLICT`);
     if (Array.isArray(payload.messages) && payload.messages.some(message => message?.role === 'tool' || message?.tool_calls !== undefined || message?.tool_call_id !== undefined)) fail(`${prefix}_TOOL_HISTORY_UNSUPPORTED`);
@@ -543,7 +578,7 @@ export function normalizeChatRequest(payload, { allowAutoModel = false, maxImage
   }
   const built = buildCanonicalPrompt(body, undefined, imageCache, policy, imageLimit); // Validate budgets BEFORE any account reservation.
   body[CANONICAL_PROMPT_CHARS] = built.messages.reduce((sum, m) => sum + (typeof m?.content === 'string' ? m.content.length : 0), 0);
-  body[CANONICAL_IMAGE_COUNT] = built.images.length;
+  body[CANONICAL_IMAGE_COUNT] = built.images.filter(item => !item.kind || item.kind === 'image').length;
   Object.defineProperty(body, CANONICAL_BUILT, {
     value: Object.freeze({
       messages: built.messages,

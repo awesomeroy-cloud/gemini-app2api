@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { MODEL_SPECS, canonicalModel, isNativeSearchModeAllowed, extractPublicYouTubeVideoId } from '../openai-contract.mjs';
+import { MODEL_SPECS, canonicalModel, isNativeYoutubeModeAllowed, extractPublicYouTubeVideoId } from '../openai-contract.mjs';
 import { decodeImageDataUrl } from '../image-input.mjs';
 
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = Object.freeze([
@@ -86,7 +86,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, models =
     {
       name: 'gemini_search',
       description:
-        'Run a Google Search-grounded query through Gemini Neon (native_search) and return an answer with verified source citations.',
+        'Run a Google Search-grounded query through Gemini Hydrogen (native_search) and return an answer with verified source citations.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -237,8 +237,8 @@ export function normalizeGeminiSearchArgs(args) {
   if (system.trim()) messages.push({ role: 'system', content: system });
   messages.push({ role: 'user', content: query });
   return {
-    model: 'gemini-neon',
-    thinking_level: 2,
+    model: 'gemini-hydrogen',
+    thinking_level: 1,
     native_search: true,
     messages,
   };
@@ -273,7 +273,7 @@ export function normalizeGeminiYoutubeArgs(args) {
   const thinkingLevel = args.thinking_level === undefined || args.thinking_level === null
     ? defaultThinking
     : normalizeMcpThinkingLevel(args.thinking_level);
-  if (!isNativeSearchModeAllowed(model, thinkingLevel)) {
+  if (!isNativeYoutubeModeAllowed(model, thinkingLevel)) {
     throw Object.assign(
       new Error(`Unsupported model/thinking_level for gemini_youtube (${model}, level ${thinkingLevel}). Supported: gemini-hydrogen (0..2) or gemini-neon (2).`),
       { code: 'UNSUPPORTED_NATIVE_YOUTUBE_MODE' },

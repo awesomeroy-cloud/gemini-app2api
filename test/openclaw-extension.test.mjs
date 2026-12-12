@@ -81,7 +81,7 @@ test('model normalization, alias resolution, and Free-tier filtering work determ
 
   assert.deepEqual(filterOpenClawModels(OPENCLAW_MODELS, 'free').map((x) => x.id), ['gemini-auto']);
   assert.equal(buildOpenClawProviderConfig({ subscriptionTier: 'pro' }).models.length, 5);
-  assert.equal(buildOpenClawProviderConfig({ subscriptionTier: 'plus' }).models.length, 4);
+  assert.equal(buildOpenClawProviderConfig({ subscriptionTier: 'plus' }).models.length, 3);
   assert.equal(buildOpenClawProviderConfig({ subscriptionTier: 'free' }).models.length, 1);
 });
 
@@ -127,13 +127,13 @@ test('Gemini Carbon is cataloged with Neon-equivalent metadata, aliased, and lis
   assert.equal(resolved.maxTokens, 16384);
 
   const carbonIds = ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'];
-  const withoutCarbon = carbonIds.filter((id) => id !== 'gemini-carbon');
+  const plusIds = carbonIds.filter((id) => id !== 'gemini-neon' && id !== 'gemini-carbon');
   for (const tier of ['pro', 'ultra', 'ultra_neon', 'unknown', undefined]) {
-    assert.deepEqual(filterOpenClawModels(OPENCLAW_MODELS, tier).map((x) => x.id), carbonIds, `tier ${tier} keeps Carbon`);
+    assert.deepEqual(filterOpenClawModels(OPENCLAW_MODELS, tier).map((x) => x.id), carbonIds, `tier ${tier} keeps Neon and Carbon`);
     assert.deepEqual(buildOpenClawProviderConfig({ subscriptionTier: tier }).models.map((x) => x.id), carbonIds);
   }
-  assert.deepEqual(filterOpenClawModels(OPENCLAW_MODELS, 'plus').map((x) => x.id), withoutCarbon, 'tier plus hides Carbon');
-  assert.deepEqual(buildOpenClawProviderConfig({ subscriptionTier: 'plus' }).models.map((x) => x.id), withoutCarbon);
+  assert.deepEqual(filterOpenClawModels(OPENCLAW_MODELS, 'plus').map((x) => x.id), plusIds, 'tier plus hides Neon and Carbon');
+  assert.deepEqual(buildOpenClawProviderConfig({ subscriptionTier: 'plus' }).models.map((x) => x.id), plusIds);
   assert.deepEqual(filterOpenClawModels(OPENCLAW_MODELS, 'free').map((x) => x.id), ['gemini-auto']);
   // Tier strings are not property lookups: prototype names behave like an unknown tier.
   for (const hostile of ['__proto__', 'constructor', 'prototype']) {
@@ -233,8 +233,10 @@ test('OAuth login supports local browser flow, remote VPS callback flow, scoped 
     assertCurrent() {},
   });
   assert.equal(plusRes.profiles[0].credential.subscriptionTier, 'plus');
+  assert.equal(plusRes.defaultModel, 'gemini-app/gemini-hydrogen');
+  assert.equal(loginNotes(plusRes).includes('gemini-neon'), false);
   assert.equal(loginNotes(plusRes).includes('gemini-carbon'), false);
-  assert.equal(plusRes.configPatch.models.providers['gemini-app'].models.length, 4);
+  assert.equal(plusRes.configPatch.models.providers['gemini-app'].models.length, 3);
   const ultraProvider = buildGeminiAppOpenClawProvider({
     startLoopbackLogin: async () => ({
       authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?state=synthetic',

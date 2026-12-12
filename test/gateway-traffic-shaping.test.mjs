@@ -134,7 +134,7 @@ test("queueing ON: structural ineligibility fails immediately with 503 without w
   assert.ok(elapsed < 1000, `Expected immediate 503 without queueing, took ${elapsed}ms`);
 });
 
-test("queueing ON: cross-model non-HoL wakeup lets idle neon account bypass blocked carbon waiter", async (t) => {
+test("queueing ON: cross-model non-HoL wakeup lets idle hydrogen account bypass blocked carbon waiter", async (t) => {
   const f = await fixture({
     accountCount: 2,
     queueWaitMs: 5000,
@@ -142,7 +142,7 @@ test("queueing ON: cross-model non-HoL wakeup lets idle neon account bypass bloc
   });
   t.after(f.close);
 
-  // acc-0: Ultra (Carbon + Neon); acc-1: Plus (Neon only).
+  // acc-0: Ultra (Carbon + Neon + Hydrogen); acc-1: Plus (Hydrogen / Flash Lite only).
   f.store.data.accounts[0].subscription = {
     source: "official",
     provider: "google-robin",
@@ -177,7 +177,7 @@ test("queueing ON: cross-model non-HoL wakeup lets idle neon account bypass bloc
     return {
       events: {
         async *[Symbol.asyncIterator]() {
-          yield { type: "frame", bytes: textFrame("Neon fast", 3, 2) };
+          yield { type: "frame", bytes: textFrame("Hydrogen fast", 1, 2) };
         },
       },
       cancel() {},
@@ -196,13 +196,13 @@ test("queueing ON: cross-model non-HoL wakeup lets idle neon account bypass bloc
   assert.equal(carbonGates.length, 2);
   assert.equal(f.app.overview().metrics.queued, 1);
 
-  // Now send a gemini-neon request: must run IMMEDIATELY on idle acc-1 without waiting for Carbon!
+  // Now send a gemini-hydrogen request: must run IMMEDIATELY on idle acc-1 without waiting for Carbon!
   const t0 = Date.now();
-  const neonRes = await sendChat(f, neonBody("neon bypass"));
-  const neonElapsed = Date.now() - t0;
-  assert.equal(neonRes.status, 200);
-  assert.equal((await neonRes.json()).choices[0].message.content, "Neon fast");
-  assert.ok(neonElapsed < 1000, `Neon should not be HoL-blocked by Carbon waiter, took ${neonElapsed}ms`);
+  const hydrogenRes = await sendChat(f, { model: "gemini-hydrogen", messages: [{ role: "user", content: "hydrogen bypass" }] });
+  const hydrogenElapsed = Date.now() - t0;
+  assert.equal(hydrogenRes.status, 200);
+  assert.equal((await hydrogenRes.json()).choices[0].message.content, "Hydrogen fast");
+  assert.ok(hydrogenElapsed < 1000, `Hydrogen should not be HoL-blocked by Carbon waiter, took ${hydrogenElapsed}ms`);
 
   // Release Carbon turns cleanly.
   carbonGates[0].release();

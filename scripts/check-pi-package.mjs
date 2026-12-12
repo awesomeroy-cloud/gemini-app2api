@@ -82,7 +82,7 @@ export async function verifyPiPackageStaging({
     assert.deepEqual(
       [...packedFiles].sort(),
       expectedFiles,
-      'Packed file list must exactly match expected 40 files',
+      `Packed file list must exactly match expected ${expectedFiles.length} files`,
     );
 
     const extractRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-extract-tgz-'));

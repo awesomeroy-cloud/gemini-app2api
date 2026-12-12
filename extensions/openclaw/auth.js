@@ -4,7 +4,7 @@ import {
 } from '../../native-wire/oauth-loopback.mjs';
 import { acceptGoogleMainTerms as defaultAcceptGoogleMainTerms } from '../../src/gateway/terms.mjs';
 import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
-import { decodeSubscription as defaultDecodeSubscription, isCarbonExcludedTier } from '../../src/gateway/subscription.mjs';
+import { decodeSubscription as defaultDecodeSubscription, isNeonExcludedTier, isCarbonExcludedTier } from '../../src/gateway/subscription.mjs';
 import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src/gateway/oauth-identity.mjs';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.mjs';
 import { createGeminiOAuthAuth, resolveOAuthConfig, computeExpiresAtMs } from '../pi/auth.js';
@@ -147,15 +147,19 @@ export function createOpenClawAuthHandlers({
         const defaultModel =
           subscriptionTier === 'free'
             ? `${PROVIDER_ID}/gemini-auto`
-            : `${PROVIDER_ID}/gemini-neon`;
+            : isNeonExcludedTier(subscriptionTier)
+              ? `${PROVIDER_ID}/gemini-hydrogen`
+              : `${PROVIDER_ID}/gemini-neon`;
         const tierLabel = SUBSCRIPTION_LABELS[subscriptionTier] || subscriptionTier;
         const notes = [
           `Signed in to Google Gemini (${tierLabel}${email ? ` · ${email}` : ''}).`,
           subscriptionTier === 'free'
             ? 'Free tier detected: configured gemini-auto.'
-            : isCarbonExcludedTier(subscriptionTier)
-              ? 'Configured gemini-neon (512k), gemini-hydrogen (512k), gemini-flash-lite (128k), and gemini-auto.'
-              : 'Configured gemini-neon (512k), gemini-carbon (512k, Google AI Pro / Ultra), gemini-hydrogen (512k), gemini-flash-lite (128k), and gemini-auto.',
+            : isNeonExcludedTier(subscriptionTier)
+              ? 'Configured gemini-hydrogen (512k), gemini-flash-lite (128k), and gemini-auto.'
+              : isCarbonExcludedTier(subscriptionTier)
+                ? 'Configured gemini-neon (512k), gemini-hydrogen (512k), gemini-flash-lite (128k), and gemini-auto.'
+                : 'Configured gemini-neon (512k), gemini-carbon (512k, Google AI Pro / Ultra), gemini-hydrogen (512k), gemini-flash-lite (128k), and gemini-auto.',
         ];
 
         progress?.stop?.('Google Gemini sign-in complete.');

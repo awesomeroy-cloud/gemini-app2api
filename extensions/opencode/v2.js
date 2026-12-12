@@ -11,7 +11,7 @@ import { decodeSubscription as defaultDecodeSubscription } from '../../src/gatew
 import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src/gateway/oauth-identity.mjs';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.mjs';
 import { resolveOAuthConfig } from '../pi/auth.js';
-import { PROVIDER_ID, PROVIDER_NAME, buildOpenCodeV2Models, isCarbonExcludedTier } from './models.js';
+import { PROVIDER_ID, PROVIDER_NAME, buildOpenCodeV2Models, isModelExcludedForTier } from './models.js';
 import { createOpenCodeFetch } from './fetch.js';
 
 export const OPENCODE_V2_PLUGIN_ID = 'opencode-gemini-app';
@@ -963,10 +963,10 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
           const modelReg = await ctx.model.transform((editor) => {
             appliedModelTier = activeTier;
             const freeTier = activeTier === 'free';
-            // Carbon is excluded on Free and Plus plans; Pro and Ultra keep it alongside their other models.
-            if (!freeTier && !isCarbonExcludedTier(activeTier)) return;
+            // Neon and Carbon are excluded on Free and Plus plans; Pro and Ultra keep them alongside their other models.
+            if (!freeTier && !isModelExcludedForTier('gemini-neon', activeTier) && !isModelExcludedForTier('gemini-carbon', activeTier)) return;
             for (const model of editor.list(PROVIDER_ID)) {
-              if (freeTier ? model.id !== 'gemini-auto' : model.id === 'gemini-carbon') {
+              if (freeTier ? model.id !== 'gemini-auto' : isModelExcludedForTier(model.id, activeTier)) {
                 editor.update(model.providerID, model.id, (draft) => {
                   draft.enabled = false;
                 });

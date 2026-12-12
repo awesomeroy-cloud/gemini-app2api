@@ -133,16 +133,6 @@ try {
     callbackHost,
   });
   const origin = await app.listen(settings);
-  console.log(
-    JSON.stringify({
-      event: "gateway.started",
-      mode: "native-direct",
-      origin,
-      ready: app.overview().ready,
-      toolProtocol: "prompt",
-      nativeYoutubeEnabled: store.settings().nativeYoutubeEnabled,
-    }),
-  );
   let stopping = false;
   const shutdown = async () => {
     if (stopping) return;
@@ -181,6 +171,16 @@ try {
   process.on("SIGTERM", onSignal);
   process.on("SIGHUP", onSignal);
   if (process.platform === "win32") process.on("SIGBREAK", onSignal);
+  console.log(
+    JSON.stringify({
+      event: "gateway.started",
+      mode: "native-direct",
+      origin,
+      ready: app.overview().ready,
+      toolProtocol: "prompt",
+      nativeYoutubeEnabled: store.settings().nativeYoutubeEnabled,
+    }),
+  );
 } catch (error) {
   const startupClose = await closeBounded(app, 7000);
   let startupUnlockFailed = false;

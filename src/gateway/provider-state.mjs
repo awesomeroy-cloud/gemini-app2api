@@ -1,6 +1,6 @@
 import { MODEL_MODES, NATIVE_MODELS } from "../openai-contract.mjs";
 import { safeAccountError } from "./native-evidence.mjs";
-import { safeSubscription, isCarbonExcludedTier } from "./subscription.mjs";
+import { safeSubscription, isNeonExcludedTier, isCarbonExcludedTier } from "./subscription.mjs";
 export { NATIVE_MODELS as ACCOUNT_MODELS };
 export const hasHydrogenAttribution = (value) =>
   typeof value === "string" && /\bhydrogen\b/i.test(value);
@@ -17,6 +17,15 @@ export function isConfirmedFreeSubscription(account) {
     sub.tier === "free"
   );
 }
+export function isConfirmedNeonExcludedSubscription(account) {
+  const sub = safeSubscription(account?.subscription);
+  return (
+    sub.source === "official" &&
+    sub.rpc === "GetUserStatus" &&
+    sub.status === "ok" &&
+    isNeonExcludedTier(sub.tier)
+  );
+}
 export function isConfirmedCarbonExcludedSubscription(account) {
   const sub = safeSubscription(account?.subscription);
   return (
@@ -28,7 +37,7 @@ export function isConfirmedCarbonExcludedSubscription(account) {
 }
 // Plan-gated models: routed only after a verified turn newer than the confirmed plan snapshot.
 const isPlanGatedModel = (account, model) =>
-  (model === "gemini-neon" && isConfirmedFreeSubscription(account)) ||
+  (model === "gemini-neon" && isConfirmedNeonExcludedSubscription(account)) ||
   (model === "gemini-carbon" && isConfirmedCarbonExcludedSubscription(account));
 export function modelRoutingAllowed(account, model) {
   if (isPlanGatedModel(account, model)) {

@@ -1,5 +1,6 @@
 import { MODEL_SPECS } from '../../src/openai-contract.mjs';
-import { isCarbonExcludedTier } from '../../src/gateway/subscription.mjs';
+import { isCarbonExcludedTier, isNeonExcludedTier, isModelExcludedForTier } from '../../src/gateway/subscription.mjs';
+export { isCarbonExcludedTier, isNeonExcludedTier, isModelExcludedForTier };
 
 export const PROVIDER_ID = 'gemini-app';
 export const BASE_URL = 'https://robinfrontend-pa.googleapis.com';
@@ -55,10 +56,7 @@ export function filterOpenClawModels(models = OPENCLAW_MODELS, subscriptionTier)
   if (subscriptionTier === 'free') {
     return models.filter((m) => m.id === 'gemini-auto');
   }
-  if (isCarbonExcludedTier(subscriptionTier)) {
-    return models.filter((m) => m.id !== 'gemini-carbon');
-  }
-  return [...models];
+  return models.filter((m) => !isModelExcludedForTier(m.id, subscriptionTier));
 }
 
 export function cloneModelDefinition(model) {

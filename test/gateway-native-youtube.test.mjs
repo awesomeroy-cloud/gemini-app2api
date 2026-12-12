@@ -20,6 +20,7 @@ import { StateStore, parseNativeYoutubeEnv } from "../src/gateway/state.mjs";
 import { Accounts } from "../src/gateway/accounts.mjs";
 import { createGateway } from "../src/gateway/app.mjs";
 import { createMcpToolHandlers, parseMcpNativeYoutubeEnv } from "../extensions/mcp/tools.js";
+import { normalizeGeminiYoutubeArgs } from "../src/gateway/mcp-core.mjs";
 import { runMcpCli } from "../extensions/mcp/cli.js";
 import { runGeminiCli } from "../extensions/cli/cli.js";
 
@@ -185,7 +186,15 @@ test("YouTube URL validation and native_youtube contract guards reject invalid U
   assert.throws(() => normalizeChatRequest({ model: "gemini-hydrogen", native_search: true, native_youtube: true, messages: [{ role: "user", content: YT_URL }] }), { code: "NATIVE_TOOL_CONFLICT" });
   assert.throws(() => normalizeChatRequest({ model: "gemini-carbon", native_youtube: true, messages: [{ role: "user", content: YT_URL }] }), { code: "UNSUPPORTED_NATIVE_YOUTUBE_MODE" });
   assert.throws(() => normalizeChatRequest({ model: "gemini-hydrogen", thinking_level: 4, native_youtube: true, messages: [{ role: "user", content: YT_URL }] }), { code: "UNSUPPORTED_NATIVE_YOUTUBE_MODE" });
+  assert.throws(() => normalizeChatRequest({ model: "gemini-neon", thinking_level: 0, native_youtube: true, messages: [{ role: "user", content: YT_URL }] }), { code: "UNSUPPORTED_NATIVE_YOUTUBE_MODE" });
   assert.throws(() => normalizeChatRequest({ model: "gemini-neon", thinking_level: 1, native_youtube: true, messages: [{ role: "user", content: YT_URL }] }), { code: "UNSUPPORTED_NATIVE_YOUTUBE_MODE" });
+  assert.throws(() => normalizeChatRequest({ model: "gemini-neon", thinking_level: 4, native_youtube: true, messages: [{ role: "user", content: YT_URL }] }), { code: "UNSUPPORTED_NATIVE_YOUTUBE_MODE" });
+  assert.throws(() => normalizeResponsesRequest({ model: "gemini-neon", thinking_level: 0, native_youtube: true, input: YT_URL }), { code: "UNSUPPORTED_NATIVE_YOUTUBE_MODE" });
+  assert.throws(() => normalizeResponsesRequest({ model: "gemini-neon", thinking_level: 1, native_youtube: true, input: YT_URL }), { code: "UNSUPPORTED_NATIVE_YOUTUBE_MODE" });
+  assert.throws(() => normalizeGeminiYoutubeArgs({ url: YT_URL, model: "gemini-neon", thinking_level: 0 }), { code: "UNSUPPORTED_NATIVE_YOUTUBE_MODE" });
+  assert.throws(() => normalizeGeminiYoutubeArgs({ url: YT_URL, model: "gemini-neon", thinking_level: 1 }), { code: "UNSUPPORTED_NATIVE_YOUTUBE_MODE" });
+  assert.throws(() => normalizeGeminiYoutubeArgs({ url: YT_URL, model: "gemini-argon", thinking_level: 1 }), { code: "UNSUPPORTED_NATIVE_YOUTUBE_MODE" });
+  assert.equal(normalizeGeminiYoutubeArgs({ url: YT_URL, model: "gemini-neon", thinking_level: 2 }).thinking_level, 2);
   assert.throws(() => normalizeChatRequest({ model: "gemini-hydrogen", native_youtube: true, response_format: { type: "json_object" }, messages: [{ role: "user", content: YT_URL }] }), { code: "NATIVE_YOUTUBE_RESPONSE_FORMAT_CONFLICT" });
   assert.throws(() => normalizeChatRequest({ model: "gemini-hydrogen", native_youtube: true, tools: [{ type: "function", function: { name: "x" } }], messages: [{ role: "user", content: YT_URL }] }), { code: "NATIVE_YOUTUBE_TOOL_CONFLICT" });
   assert.throws(() => normalizeChatRequest({ model: "gemini-hydrogen", native_youtube: true, messages: [{ role: "user", content: "Check my Gmail inbox" }] }), { code: "NATIVE_YOUTUBE_URL_REQUIRED" });

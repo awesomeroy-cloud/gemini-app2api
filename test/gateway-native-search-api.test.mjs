@@ -9,7 +9,9 @@ import { Accounts } from "../src/gateway/accounts.mjs";
 import {
   lengthDelimited as m,
   varintField as v,
+  parse,
 } from "../native-wire/protobuf.mjs";
+import { buildConsumerToolInitial } from "../native-wire/consumer-tool-codec.mjs";
 import {
   normalizeChatRequest,
   normalizeResponsesRequest,
@@ -235,7 +237,7 @@ test("native opt-in rejects mixed tools/history, invalid modes/types and oversiz
     { model: "gemini-flash-lite" },
     { model: "gemini-carbon" },
     { model: "gemini-hydrogen", thinking_level: 4 },
-    { thinking_level: 1 },
+    { thinking_level: 4 },
     { tool_choice: "none" },
     { parallel_tool_calls: false },
     { tools: [{ type: "function", function: { name: "x" } }] },
@@ -320,7 +322,7 @@ test("missing Google evidence, other tools and reset/permission failures withhol
     }
 });
 
-test("native search medium effort keeps requested echo and level2 restriction", async (t) => {
+test("native search medium effort keeps requested echo and resolved level 2", async (t) => {
   for (const api of ["chat", "responses"]) {
     const f = await setup(t);
     const request = body(api);
@@ -816,6 +818,88 @@ test("gemini-hydrogen native_search works across Chat and Responses (JSON + SSE)
   }
 });
 
+test("gemini-neon (and gemini-argon alias) native_search works across Chat and Responses (JSON + SSE) for thinking levels 0/1/2, 0->1 promotion, and citations", async (t) => {
+  const answer = "Neon docs answer";
+  const citeMeta = [
+    citationMsg({ url: "https://docs.example.org/neon", start: 0, end: 9, title: "Neon Docs" }),
+    webSourceMsg({ url: "https://docs.example.org/neon", sourceTitle: "Neon Docs", forceAccount: false }),
+  ];
+  for (const [requestedModel, effort, reqLevel, resolvedLevel, attribution] of [
+    ["gemini-neon", "medium", 2, 2, "Used 4 Neon High model"],
+    ["gemini-neon", "low", 1, 1, "Used 4 Neon model"],
+    ["gemini-neon", "none", 0, 1, "Used 4 Neon model"],
+    ["gemini-neon", "minimal", 0, 0, "Used 4 Neon model"],
+    ["gemini-argon", "low", 1, 1, "Used 4 Neon model"],
+    ["gemini-argon", "none", 0, 1, "Used 4 Neon model"],
+  ]) {
+    for (const kind of ["chat", "responses"]) {
+      for (const stream of [false, true]) {
+        const f = await setup(t, [
+          frame({ text: answer, mode: 3, thinking: resolvedLevel, attribution, modelExtra: citeMeta }),
+          end,
+        ]);
+        const payload = kind === "chat"
+          ? { model: requestedModel, native_search: true, stream, reasoning_effort: effort, messages: [{ role: "user", content: "Latest release?" }] }
+          : { model: requestedModel, native_search: true, stream, reasoning: { effort }, input: "Latest release?" };
+        const res = await f.request(kind, payload);
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get("x-native-mode"), "3");
+        assert.equal(res.headers.get("x-requested-thinking-level"), String(reqLevel));
+        assert.equal(res.headers.get("x-thinking-level"), String(resolvedLevel));
+        assert.equal(res.headers.get("x-reasoning-effort"), effort);
+        const raw = await res.text();
+        assert.doesNotMatch(raw, /Used 4 Neon(?: High)? model|"attribution"/);
+        if (!stream) {
+          const data = JSON.parse(raw);
+          assert.equal(data.model, "gemini-neon");
+          assert.equal(data.native_search.googleToolReported, true);
+          assert.equal(data.native_search.mappedAnnotationCount, 1);
+          const annotations = kind === "chat"
+            ? data.choices[0].message.annotations
+            : data.output[0].content[0].annotations;
+          assert.equal(annotations.length, 1);
+          assert.equal(annotations[0].url_citation?.url ?? annotations[0].url, "https://docs.example.org/neon");
+        } else if (kind === "chat") {
+          const chunks = raw.split("\n").filter((x) => x.startsWith("data: ") && x !== "data: [DONE]").map((x) => JSON.parse(x.slice(6)));
+          const annotatedDelta = chunks.find((x) => Array.isArray(x.choices[0]?.delta?.annotations) && x.choices[0].delta.annotations.length > 0);
+          assert.ok(annotatedDelta, "Chat SSE must emit delta.annotations");
+          assert.equal(annotatedDelta.choices[0].delta.annotations[0].url_citation.url, "https://docs.example.org/neon");
+          const finishChunk = chunks.find((x) => x.choices[0]?.finish_reason === "stop");
+          assert.equal(finishChunk.model, "gemini-neon");
+          assert.equal(finishChunk.native_search.googleToolReported, true);
+        } else {
+          const eventsOut = raw.split("\n").filter((x) => x.startsWith("data: ")).map((x) => JSON.parse(x.slice(6)));
+          assert.ok(eventsOut.some((ev) => ev.type === "response.output_text.annotation.added" && ev.annotation?.url === "https://docs.example.org/neon"));
+          const completed = eventsOut.at(-1);
+          assert.equal(completed.response.model, "gemini-neon");
+          assert.equal(completed.response.native_search.googleToolReported, true);
+        }
+        assert.equal(f.seen.at(-1).modeCategory, 3);
+        assert.equal(f.seen.at(-1).thinkingLevel, reqLevel);
+        assert.equal(f.seen.at(-1).allowNativeTools, true);
+      }
+    }
+  }
+
+  // Unexpected thinking promotion (e.g. requested 0 -> resolved 2, or requested 1 -> resolved 2) fails closed with 502.
+  for (const [reqLevel, resolvedLevel] of [[0, 2], [1, 2], [1, 0]]) {
+    const f = await setup(t, [
+      frame({ text: "Leaked neon mismatch", mode: 3, thinking: resolvedLevel, attribution: "Used 4 Neon model" }),
+      end,
+    ]);
+    const res = await f.request("chat", {
+      model: "gemini-neon",
+      native_search: true,
+      thinking_level: reqLevel,
+      messages: [{ role: "user", content: "Check level mismatch" }],
+    });
+    assert.equal(res.status, 502, `neon ${reqLevel}->${resolvedLevel}`);
+    const raw = await res.text();
+    assert.equal(JSON.parse(raw).error.code, "NATIVE_THINKING_MISMATCH");
+    assert.doesNotMatch(raw, /Leaked neon mismatch/);
+  }
+});
+
 test("gemini-hydrogen native_search fails closed on wrong mode, wrong attribution, or missing attribution across JSON and SSE", async (t) => {
   const cases = [
     { label: "wrong mode 3", frameOpts: { mode: 3, thinking: 2, attribution: "Used 4 Neon High model" } },
@@ -978,4 +1062,278 @@ test("native_search propagates internal attribution and passive quota without ex
     assert.equal(attempts, expectAttempts);
     await res.text();
   }
+});
+
+test("native_search supports static user images across Chat/Responses JSON/SSE with real wire encoding, blobCache reuse, remote opt-in, 16 KiB post-download cap, stale-blob retry, and fail-closed evidence", async (t) => {
+  const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082", "hex");
+  const JPEG = Buffer.from("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z", "base64");
+  const WEBP = Buffer.from("UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoBAAEAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA=", "base64");
+  const pngUrl = `data:image/png;base64,${PNG.toString("base64")}`;
+  const jpegUrl = `data:image/jpeg;base64,${JPEG.toString("base64")}`;
+  const fieldOf = (bytes, n) => parse(bytes).find((x) => x.number === n)?.payload;
+
+  const dir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || fs.realpathSync(os.tmpdir()), "native-search-img-"));
+  const store = new StateStore({ directory: dir, adminPassword: "synthetic-search-img-pw" });
+  store.data.profile = { clientId: "synthetic-client", clientSecret: "synthetic-secret", scopes: [] };
+  store.data.accounts = [{ id: "acc-img-1", enabled: true, status: "ready", refreshToken: "r1" }];
+  store.save();
+
+  let uploadCalls = 0;
+  let downloadCalls = 0;
+  let openCalls = 0;
+  const seenOpen = [];
+  let nextOpenHandler = null;
+  let nextDownloadImage = { data: PNG, mimeType: "image/png", width: 1, height: 1 };
+
+  const app = createGateway({
+    store,
+    allowFailover: false,
+    accounts: new Accounts(store, { refresh: async () => ({ accessToken: "synthetic-access", expiresInSeconds: 3600 }) }),
+    downloadImages: async (imgs) => {
+      downloadCalls++;
+      return imgs.map((img) => (img.url ? { ...nextDownloadImage } : img));
+    },
+    uploadImages: async (_token, imgs) =>
+      imgs.map((img) => ({ blobId: `search_blob_${++uploadCalls}`, mimeType: img.mimeType })),
+    openTurn: (_token, options) => {
+      openCalls++;
+      seenOpen.push(options);
+      // Verify real wire codec accepts these exact options and encodes blobs + allowNativeTools together.
+      const wire = buildConsumerToolInitial({
+        userText: options.messages[0].content,
+        images: options.images,
+        modeCategory: options.modeCategory,
+        thinkingLevel: options.thinkingLevel,
+        temporaryChat: options.temporaryChat,
+        allowNativeTools: options.allowNativeTools,
+        nativeToolMode: options.nativeToolMode,
+      });
+      const template = fieldOf(fieldOf(fieldOf(wire, 1000), 1001), 1);
+      assert.deepEqual(fieldOf(template, 15), Buffer.from([0]), "native tools must encode disableNativeTools=0 on wire");
+      const encodedAtts = parse(fieldOf(template, 1)).filter((x) => x.number === 3);
+      assert.equal(encodedAtts.length, options.images.length);
+      encodedAtts.forEach((att, idx) => {
+        const blob = fieldOf(att.payload, 1);
+        assert.equal(fieldOf(blob, 1).toString(), options.images[idx].blobId);
+        assert.equal(fieldOf(blob, 3).toString(), options.images[idx].mimeType);
+      });
+      if (nextOpenHandler) return nextOpenHandler(options);
+      const citeMeta = [
+        citationMsg({ url: "https://docs.example.org/img-search", start: 0, end: 11, title: "Image Search Doc" }),
+        webSourceMsg({ url: "https://docs.example.org/img-search", sourceTitle: "Image Search Doc", forceAccount: false }),
+      ];
+      return {
+        cancel() {},
+        events: (async function* () {
+          yield frame({
+            text: "Found match from image search.",
+            mode: options.modeCategory,
+            thinking: options.thinkingLevel,
+            attribution: options.modeCategory === 3 ? "Used 4 Neon model" : "Used 4 Hydrogen model",
+            modelExtra: citeMeta,
+          });
+          yield end;
+        })(),
+      };
+    },
+  });
+  const base = await app.listen({ host: "127.0.0.1", port: 0 });
+  const key = store.createKey("synthetic");
+  t.after(async () => { await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const callApi = (api, payload) =>
+    fetch(base + (api === "chat" ? "/v1/chat/completions" : "/v1/responses"), {
+      method: "POST",
+      headers: { Authorization: "Bearer " + key.key, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+  // 1. Chat JSON with 2 static images (PNG + JPEG) uploads both in order and returns citations + image token usage.
+  const r1 = await callApi("chat", {
+    model: "gemini-neon",
+    reasoning_effort: "low",
+    native_search: true,
+    messages: [{
+      role: "user",
+      content: [
+        { type: "text", text: "Identify these two images via search" },
+        { type: "image_url", image_url: { url: pngUrl } },
+        { type: "image_url", image_url: { url: jpegUrl } },
+      ],
+    }],
+  });
+  assert.equal(r1.status, 200);
+  const d1 = await r1.json();
+  assert.equal(d1.native_search.googleToolReported, true);
+  assert.equal(d1.native_search.mappedAnnotationCount, 1);
+  assert.equal(d1.choices[0].message.annotations[0].url_citation.url, "https://docs.example.org/img-search");
+  assert.ok(d1.usage.prompt_tokens >= 2 * 258, "prompt_tokens must include 258 per image");
+  assert.equal(uploadCalls, 2);
+  assert.equal(seenOpen.at(-1).allowNativeTools, true);
+  assert.equal(seenOpen.at(-1).nativeToolMode, "google");
+  assert.equal(seenOpen.at(-1).temporaryChat, true);
+  assert.deepEqual(seenOpen.at(-1).images, [
+    { blobId: "search_blob_1", mimeType: "image/png" },
+    { blobId: "search_blob_2", mimeType: "image/jpeg" },
+  ]);
+  assert.match(seenOpen.at(-1).messages[0].content, /Google Search[\s\S]*image-1\.png[\s\S]*image-2\.jpg/);
+
+  // 2. Responses SSE with same PNG reuses provider's per-account blobCache (0 new uploads!).
+  const r2 = await callApi("responses", {
+    model: "gemini-hydrogen",
+    reasoning: { effort: "low" },
+    native_search: true,
+    stream: true,
+    input: [{
+      role: "user",
+      content: [
+        { type: "input_text", text: "Search for this PNG" },
+        { type: "input_image", image_url: pngUrl },
+      ],
+    }],
+  });
+  assert.equal(r2.status, 200);
+  const raw2 = await r2.text();
+  assert.match(raw2, /response\.output_text\.annotation\.added/);
+  assert.equal(uploadCalls, 2, "must reuse cached blob on same account instead of re-uploading");
+  assert.deepEqual(seenOpen.at(-1).images, [{ blobId: "search_blob_1", mimeType: "image/png" }]);
+
+  // 3. Stale cached blob retries ONCE with fresh upload and resets diagnosticTransport counters cleanly.
+  let staleAttempts = 0;
+  nextOpenHandler = (options) => {
+    staleAttempts++;
+    if (staleAttempts === 1) {
+      return {
+        cancel() {},
+        events: (async function* () {
+          yield { type: "end", httpStatus: 400, grpcStatus: 3 };
+        })(),
+      };
+    }
+    return {
+      cancel() {},
+      events: (async function* () {
+        yield frame({ text: "Recovered after stale blob.", mode: 3, thinking: 1, attribution: "Used 4 Neon model" });
+        yield end;
+      })(),
+    };
+  };
+  const rStale = await callApi("chat", {
+    model: "gemini-neon",
+    thinking_level: 1,
+    native_search: true,
+    messages: [{ role: "user", content: [{ type: "text", text: "Retry stale blob" }, { type: "image_url", image_url: { url: pngUrl } }] }],
+  });
+  nextOpenHandler = null;
+  assert.equal(rStale.status, 200);
+  const dStale = await rStale.json();
+  assert.equal(staleAttempts, 2);
+  assert.equal(uploadCalls, 3, "evicted stale blob must be re-uploaded once");
+  assert.equal(dStale.native_search.googleFinalInvocationCount, 1, "diagnostic counters must reset cleanly between retries");
+  assert.deepEqual(seenOpen.at(-1).images, [{ blobId: "search_blob_3", mimeType: "image/png" }]);
+
+  // 4. Missing Google evidence with image fails closed (502) in JSON & SSE without triggering stale-blob retry or leaking output.
+  for (const stream of [false, true]) {
+    const uploadsBefore = uploadCalls;
+    const opensBefore = openCalls;
+    nextOpenHandler = () => ({
+      cancel() {},
+      events: (async function* () {
+        yield frame({ text: "Unverified search leak", tool: null, mode: 3, thinking: 1, attribution: "Used 4 Neon model" });
+        yield end;
+      })(),
+    });
+    const rNoGoogle = await callApi("chat", {
+      model: "gemini-neon",
+      thinking_level: 1,
+      native_search: true,
+      stream,
+      messages: [{ role: "user", content: [{ type: "text", text: "No evidence" }, { type: "image_url", image_url: { url: pngUrl } }] }],
+    });
+    nextOpenHandler = null;
+    assert.equal(rNoGoogle.status, 502);
+    const errRaw = await rNoGoogle.text();
+    assert.equal(JSON.parse(errRaw).error.code, "NATIVE_SEARCH_NOT_OBSERVED");
+    assert.doesNotMatch(errRaw, /Unverified search leak/);
+    assert.equal(uploadCalls, uploadsBefore, "missing Google evidence is NOT a stale blob");
+    assert.equal(openCalls, opensBefore + 1);
+  }
+
+  // 4b. Frame 1 rejected by diagnostic observer (e.g. foreign tool + malformed metadata) on a cached blob
+  //     must NEVER be misclassified as a stale blob or retried with wiped foreign-tool evidence (JSON & SSE).
+  for (const stream of [false, true]) {
+    const uploadsBefore = uploadCalls;
+    const opensBefore = openCalls;
+    nextOpenHandler = () => ({
+      cancel() {},
+      events: (async function* () {
+        // Frame 1 has foreign tool ("gmail") + malformed citation field (wire type 0 instead of 2 on field 6 -> INVALID_NATIVE_RESPONSE).
+        yield frame({
+          text: "Foreign tool frame leak",
+          tool: "gmail",
+          mode: 3,
+          thinking: 1,
+          attribution: "Used 4 Neon model",
+          modelExtra: [v(6, 1)],
+        });
+        yield end;
+      })(),
+    });
+    const rForeignFrame = await callApi("chat", {
+      model: "gemini-neon",
+      thinking_level: 1,
+      native_search: true,
+      stream,
+      messages: [{ role: "user", content: [{ type: "text", text: "Foreign frame on cached blob" }, { type: "image_url", image_url: { url: pngUrl } }] }],
+    });
+    nextOpenHandler = null;
+    assert.equal(rForeignFrame.status, 502);
+    const foreignRaw = await rForeignFrame.text();
+    assert.equal(JSON.parse(foreignRaw).error.code, "UNSUPPORTED_NATIVE_TOOL_REPORT");
+    assert.doesNotMatch(foreignRaw, /Foreign tool frame leak/);
+    assert.equal(uploadCalls, uploadsBefore, "diagnostic frame rejection must NOT trigger blob re-upload");
+    assert.equal(openCalls, opensBefore + 1, "diagnostic frame rejection must NOT retry a second turn");
+  }
+
+  // 5. Remote image URL stays blocked with 403 REMOTE_IMAGES_DISABLED when allowRemoteImages is false (0 downloads/uploads/opens).
+  const dlBefore = downloadCalls, ulBefore = uploadCalls, opBefore = openCalls;
+  const rRemoteOff = await callApi("chat", {
+    model: "gemini-neon",
+    thinking_level: 1,
+    native_search: true,
+    messages: [{ role: "user", content: [{ type: "text", text: "Check remote" }, { type: "image_url", image_url: { url: "https://example.org/pic" } }] }],
+  });
+  assert.equal(rRemoteOff.status, 403);
+  assert.equal((await rRemoteOff.json()).error.code, "REMOTE_IMAGES_DISABLED");
+  assert.equal(downloadCalls, dlBefore);
+  assert.equal(uploadCalls, ulBefore);
+  assert.equal(openCalls, opBefore);
+
+  // 6. With allowRemoteImages enabled, remote image downloads, updates .image -> .webp, preserves Google Search instruction,
+  //    and re-checks final 16 KiB UTF-8 text cap post-download.
+  store.updateSettings({ allowRemoteImages: true });
+  nextDownloadImage = { data: WEBP, mimeType: "image/webp", width: 1, height: 1 };
+  const rRemoteOn = await callApi("chat", {
+    model: "gemini-neon",
+    thinking_level: 1,
+    native_search: true,
+    messages: [{ role: "user", content: [{ type: "text", text: "Check remote webp" }, { type: "image_url", image_url: { url: "https://example.org/pic" } }] }],
+  });
+  assert.equal(rRemoteOn.status, 200);
+  assert.equal(downloadCalls, dlBefore + 1);
+  assert.match(seenOpen.at(-1).messages[0].content, /Google Search[\s\S]*image-1\.webp/);
+  assert.equal(seenOpen.at(-1).messages[0].content.includes("https://example.org/pic"), false, "never leak source URL into query");
+  assert.equal(seenOpen.at(-1).images[0].mimeType, "image/webp");
+
+  // Multi-byte UTF-8 prompt right above 16 KiB with image rejects 413 before transport.
+  const oversizeUtf8 = "中".repeat(5462); // 16,386 UTF-8 bytes > 16 KiB
+  const opBeforeOver = openCalls;
+  const rOver = await callApi("chat", {
+    model: "gemini-neon",
+    thinking_level: 1,
+    native_search: true,
+    messages: [{ role: "user", content: [{ type: "text", text: oversizeUtf8 }, { type: "image_url", image_url: { url: pngUrl } }] }],
+  });
+  assert.equal(rOver.status, 413);
+  assert.equal((await rOver.json()).error.code, "NATIVE_SEARCH_PROMPT_TOO_LARGE");
+  assert.equal(openCalls, opBeforeOver);
 });
