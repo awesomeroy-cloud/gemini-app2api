@@ -7,7 +7,8 @@ import * as protocol from "../native-provider.mjs";
 import { CANONICAL_BUILT, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from "../openai-contract.mjs";
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
 import { Security } from "./security.mjs";
-import { openDirectTurn } from "./native-transport.mjs";
+import { openDirectTurn, NATIVE_ORIGIN } from "./native-transport.mjs";
+import { resolveOutboundProxy } from "./outbound-proxy.mjs";
 import { runNativeToolTurn } from "./native-search-diagnostic.mjs";
 import { Accounts } from "./accounts.mjs";
 import { AccountPool, DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS } from "./pool.mjs";
@@ -641,9 +642,13 @@ export function createGateway({
     let capturedRenderedPrompt = "";
     let capturedAnnotations = null;
     let capturedNativeSearch = null;
+    let capturedNativeYoutube = null;
     let resolvedThinkingLevel = null;
     let framesCount = 0;
     let servedModel = "";
+    let prefixCacheHeader = null;
+    let winningUsedDelta = false;
+    let winningSavedWireBytes = 0;
     const providerFailures = [];
     let diagnostic = null;
     let lease = null;
@@ -672,9 +677,6 @@ export function createGateway({
       const continuationPlan = prefixCacheActive
         ? (preContinuationPlan ?? buildContinuationPlan(canonical))
         : null;
-      let prefixCacheHeader = null;
-      let winningUsedDelta = false;
-      let winningSavedWireBytes = 0;
       let winningSeedGuard = null;
       let winningShouldSeed = false;
       if (prefixCacheActive) {
@@ -792,7 +794,7 @@ export function createGateway({
               prefixCacheHeader = "fallback";
               delivery.discard();
               if (!res.headersSent) res.setHeader("X-Gemini-Prefix-Cache", "fallback");
-              const fallbackResult = await provider.runTurn(acc, canonical, event => delivery.accept(event), {
+              const fallbackResult = await provider.runTurn(acc, canonical, onTurnEvent, {
                 ...baseTurnOptions,
                 captureContinuation: shouldCaptureSeed,
               });
@@ -853,6 +855,7 @@ export function createGateway({
       capturedRenderedPrompt = typeof result.renderedPrompt === "string" ? result.renderedPrompt : "";
       capturedAnnotations = Array.isArray(result.annotations) && result.annotations.length ? result.annotations : null;
       capturedNativeSearch = result.nativeSearch || null;
+      capturedNativeYoutube = result.nativeYoutube || null;
       resolvedThinkingLevel = Number.isSafeInteger(result.thinkingLevel) ? result.thinkingLevel : null;
       framesCount = Number.isSafeInteger(result.frames) ? result.frames : (Number.isSafeInteger(result.nativeEvidence?.frameCount) ? result.nativeEvidence.frameCount : 0);
       servedModel = result.attribution || (Number.isSafeInteger(result.resolvedModeCategory) ? `mode:${result.resolvedModeCategory}` : "");
@@ -992,6 +995,10 @@ export function createGateway({
       res.off("close", disconnect);
       delivery.close();
       const timings = requestTimings.snapshot();
+      const cancellationSource = controller.signal.aborted
+        ? (controller.signal.reason?.code === 'REQUEST_DEADLINE' ? 'request_deadline'
+          : controller.signal.reason?.code === 'SERVER_SHUTDOWN' ? 'server_shutdown' : 'client_disconnect')
+        : null;
       requests.unshift({
         id,
         at,
@@ -1006,8 +1013,7 @@ export function createGateway({
         ...(queueWaitMsValue > 0 ? { queueWaitMs: queueWaitMsValue } : {}),
         timings,
         errorCode,
-        ...(controller.signal.aborted ? { cancellationSource: controller.signal.reason?.code === 'REQUEST_DEADLINE' ? 'request_deadline'
-          : controller.signal.reason?.code === 'SERVER_SHUTDOWN' ? 'server_shutdown' : 'client_disconnect' } : {}),
+        ...(cancellationSource ? { cancellationSource } : {}),
         ...(previousRequestId ? { previousRequestId } : {}),
         toolCalls,
         continued,
@@ -1031,14 +1037,20 @@ export function createGateway({
           : mcp ? "/mcp"
           : `/v1/${route === "responses" ? "responses" : "chat/completions"}`;
         const accountLabel = accountId ? (accounts.list().find((a) => a.id === accountId)?.label || accountId) : "";
+        const toolCallBytes = capturedToolCalls.reduce((total, call) => total + Buffer.byteLength(JSON.stringify(call), "utf8"), 0);
+        const cachedPromptChars = delivery.cachedPromptChars ?? 0;
         const usage = estimateUsage({
           promptChars: canonical[CANONICAL_PROMPT_CHARS] ?? 0,
           imageCount: canonical[CANONICAL_IMAGE_COUNT] ?? 0,
-          outputBytes: Buffer.byteLength(capturedReply, "utf8"),
+          outputBytes: Buffer.byteLength(capturedReply, "utf8") + toolCallBytes,
+          cachedPromptChars,
         });
+        const cachedTokens = usage.prompt_tokens_details?.cached_tokens ?? 0;
         const finishReason = status >= 400 ? "error" : outputIncomplete ? "incomplete" : capturedToolCalls.length ? "tool_calls" : "stop";
         let resHeaders = null;
         try { resHeaders = res.getHeaders?.() ?? null; } catch {}
+        const proxyUrl = resolveOutboundProxy(NATIVE_ORIGIN);
+        const outboundProxy = proxyUrl ? `${proxyUrl.protocol}//${proxyUrl.host}` : "direct";
         const annotationsPayload = (capturedNativeSearch || capturedAnnotations)
           ? { ...(capturedNativeSearch ? { nativeSearch: capturedNativeSearch } : {}), ...(capturedAnnotations ? { annotations: capturedAnnotations } : {}) }
           : null;
@@ -1079,9 +1091,19 @@ export function createGateway({
             thinking_level: canonical.thinking_level,
             reasoning_effort: canonical.reasoning_effort ?? canonical.reasoning?.effort ?? null,
             native_search: Boolean(canonical.native_search),
+            native_youtube: Boolean(canonical.native_youtube),
+            ...(capturedNativeYoutube ? { nativeYoutube: capturedNativeYoutube } : {}),
             stream: outputStreaming,
             route,
             sessionSource: identity.source,
+            proxy: outboundProxy,
+            ...(prefixCacheHeader ? { prefixCache: prefixCacheHeader } : {}),
+            ...(winningUsedDelta ? { continued: true, renderedPromptIsDelta: true } : {}),
+            ...(winningSavedWireBytes > 0 ? { savedWireBytes: winningSavedWireBytes } : {}),
+            ...(cachedTokens > 0 ? { cachedTokens } : {}),
+            ...(queueWaitMsValue > 0 ? { queueWaitMs: queueWaitMsValue } : {}),
+            ...(timings ? { timings } : {}),
+            ...(cancellationSource ? { cancellationSource } : {}),
             providerAttempts,
             ...(providerFailures.length ? { providerFailures } : {}),
             ...(outputIncomplete ? { outputIncomplete: true } : {}),
@@ -1707,6 +1729,7 @@ export function createGateway({
           throw fault("ORIGIN_REJECTED", 403);
         }
         const owner = security.apiOwner(req);
+        apiOwner = owner;
         if (store.settings().mcpEnabled === false) {
           throw fault("MCP_DISABLED", 403);
         }
@@ -1724,6 +1747,7 @@ export function createGateway({
         let rpcMessage;
         try {
           rpcMessage = await readJson(req, store.settings().maxBodyBytes, { distinguishNonObject: true, budget: bodyBudget });
+          parsedBody = rpcMessage;
         } catch (err) {
           if (err?.code === "INVALID_JSON") {
             return json(res, jsonRpcError(null, -32700, "Parse error"), 200);
@@ -1768,7 +1792,7 @@ export function createGateway({
                 maxWaitMs: store.settings().timeoutMs,
               });
             }
-            await execute(req, capture, payloadWithBytes, { owner, route: "chat", mcp: true, admissionGrant });
+            await execute(req, capture, payloadWithBytes, { owner, route: "chat", mcp: true, admissionGrant, onEnterExecute: () => { enteredExecute = true; } });
             admissionGrant = null;
           } finally {
             admissionGrant?.release();
@@ -1935,7 +1959,7 @@ export function createGateway({
           : null);
       if (!res.headersSent) json(res, errBody, status, extraHeaders);
       else res.end();
-      if (!enteredExecute && typeof req.url === "string" && req.url.startsWith("/v1/")) {
+      if (!enteredExecute && typeof req.url === "string" && (req.url.startsWith("/v1/") || req.url === "/mcp" || req.url.startsWith("/mcp?"))) {
         try {
           let reqPath = req.url;
           try { reqPath = new URL(req.url, origin || "http://localhost").pathname; } catch {}

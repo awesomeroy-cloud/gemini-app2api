@@ -516,6 +516,7 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
     get publishedBytes() { return publishedBytes; },
     get firstDataAt() { return firstDataAt; },
     get chunkCount() { return chunkCount; },
+    get cachedPromptChars() { return cachedPromptChars; },
     // A fragment, not an empty or quota failure: some text arrived but the
     // caller has seen nothing usable, so replacing it splices nothing.
     get retryableShortfall() { return !isSettled() && calls.length === 0 && publishedBytes === 0 && bytes > 0 && bytes < PREFIX_BYTES; } };

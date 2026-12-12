@@ -133,7 +133,10 @@ export class RequestResumption {
       entry = { settled: false, attachments: new Set(), bytes: 0, timer: null, promise: null, response, delivered: false, bodyKey };
       this.#entries.set(key, entry);
       this.#bodyCounts.set(bodyKey, (this.#bodyCounts.get(bodyKey) ?? 0) + 1);
-      const request = new EventEmitter(); request.headers = { ...req.headers };
+      const request = new EventEmitter();
+      request.headers = { ...req.headers };
+      request.method = req.method || 'POST';
+      if (req.socket?.remoteAddress) request.socket = { remoteAddress: req.socket.remoteAddress };
       // Run execute's synchronous prefix immediately (e.g. body-budget ownership transfer)
       // before awaiting Promise.race so a same-tick leader disconnect cannot release early.
       entry.promise = (async () => execute(request, response))().then(() => {

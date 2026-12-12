@@ -17,7 +17,7 @@ const S = {
   settings: null, draft: null, diagnostics: null, lastLoaded: null, error: '', loading: false,
   route: 'accounts', auto: pref('gemini_quota_auto') !== 'false', timer: null, nextAuto: 0, bulkJob: null, bulkBusy: false, bulkError: '', bulkPoll: null, accountQuery: '', accountStatus: '', accountAttention: false, sessionQuery: '',
   filters: { query: '', status: '', model: '', account: '', page: 1, size: 10 },
-  audits: { items: [], total: 0, hasMore: false, facets: null, loading: false, error: '', q: '', status: '', model: '', account: '', issue: '', tools: '', limit: 50, beforeId: '', afterId: '', loadedOnce: false, selectedId: null, detail: null, detailLoading: false, detailTab: 'blocks' },
+  audits: { items: [], total: 0, hasMore: false, hasNewer: false, facets: null, loading: false, error: '', q: '', status: '', model: '', account: '', issue: '', tools: '', path: '', limit: 50, beforeId: '', afterId: '', loadedOnce: false, selectedId: null, detail: null, detailLoading: false, detailTab: 'blocks' },
   clientModel: '', testModel: '', snippet: 'curl', prompt: '', output: '', testBusy: false, testError: '', testResult: null,
   settingsBusy: false, settingsError: '', settingsSaved: false, loginError: '',
   configCopied: false, lastInspectedRequestId: '', accountNotice: '', loginAcceptTerms: false,
@@ -222,11 +222,11 @@ function routeHash(route, params = {}) { const query = new URLSearchParams(); fo
 function readRouteHash() { const [name, query = ''] = location.hash.slice(1).split('?'); return { route: Object.hasOwn(descriptions, name) ? name : 'accounts', params: new URLSearchParams(query) }; }
 function toast(message) { const target = $('toast'); target.textContent = message; target.hidden = false; clearTimeout(toast.timer); toast.timer = setTimeout(() => { target.hidden = true; }, 5000); }
 async function copy(value, message = t('copied')) { try { await navigator.clipboard.writeText(value); toast(message); return true; } catch { toast(t('copyFailed')); return false; } }
-function download(name, data) {
+function download(name, data, message = null) {
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob); const a = el('a', { href: url, download: `admin-${DEMO ? 'demo-' : ''}${name}.json` });
   document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
-  toast(L('JSON exported locally. No secrets or model content included.', '已在本機匯出 JSON，不包含秘密或模型內容。'));
+  toast(message || L('JSON exported locally. No secrets or model content included.', '已在本機匯出 JSON，不包含秘密或模型內容。', '已在本地导出 JSON，不包含秘密或模型内容。'));
 }
 function applyPreferences() { document.documentElement.lang = S.lang; document.documentElement.dataset.theme = S.theme; document.title = `Gemini App2API · ${L('Operations', '營運管理')}`; $('skip-link').textContent = L('Skip to content', '跳至內容'); }
 function preferenceControls() {
@@ -266,6 +266,7 @@ function safeError(error) {
     INVALID_RESPONSE: L('The server returned an unexpected response. No success was assumed.', '伺服器回傳非預期的回應，未有當作成功。'),
     KEY_SECRET_UNAVAILABLE: L('This key was created in an earlier version that stored only a hash. Create a new key to enable copying.', '此金鑰由只儲存雜湊值的舊版建立。請建立新金鑰以支援隨時複製。'),
     KEY_NOT_FOUND: L('This API key is no longer active.', '此 API 金鑰已失效或已被撤銷。'),
+    AUDIT_NOT_FOUND: L('This audit record no longer exists.', '此審計紀錄已不存在或已被清除。', '此审计记录已不存在或已被清除。'),
     MCP_DISABLED: L('The MCP endpoint (POST /mcp) is disabled in Settings.', 'MCP 端點（POST /mcp）已在設定中停用。'),
     NATIVE_YOUTUBE_DISABLED: L('Native YouTube analysis (native_youtube) is disabled in Settings.', '原生 YouTube 影片分析（native_youtube）已在設定中停用。'),
     OAUTH_ACCOUNT_MISMATCH: L('Signed into a different Google account than the one selected. No account was modified; try again with the matching Google account.', '登入咗同所選目標唔同嘅 Google 帳戶，系統未作任何改動；請用對應嘅 Google 帳戶再試。', '登录了与所选目标不同的 Google 账号，系统未作任何改动；请使用对应的 Google 账号重试。'),
@@ -311,6 +312,9 @@ function expireSession() {
   quotaRefreshErrors.clear(); subscriptionRefreshErrors.clear(); accountDisclosures.clear();
   S.epoch++; S.routeEpoch++; S.authenticated = false; S.csrf = ''; S.overview = null; S.accounts = null; S.keys = null; S.settings = null; S.draft = null; S.diagnostics = null; S.configCopied = false; S.lastInspectedRequestId = ''; S.folds = {}; S.deepLink = {}; S.accountNotice = '';
   S.accountQuery = ''; S.accountStatus = ''; S.accountAttention = false; S.accountCategory = ''; S.accountQuickFilter = ''; S.selectedAccountId = ''; S.pendingAccountLookup = ''; closeAccountDrawer(false);
+  clearTimeout(auditsSearchTimer); auditsSearchTimer = null; auditLoadSeq++;
+  Object.assign(S.audits, { items: [], total: 0, hasMore: false, hasNewer: false, facets: null, loading: false, error: '', q: '', status: '', model: '', account: '', issue: '', tools: '', path: '', beforeId: '', afterId: '', loadedOnce: false, selectedId: null, detail: null, detailLoading: false, detailTab: 'blocks' });
+  closeAuditDrawer();
   S.loginAcceptTerms = false;
   S.lastLoaded = null; S.error = ''; S.settingsError = ''; S.settingsSaved = false; S.diagnosticsError = ''; S.testError = '';
   S.prompt = ''; S.output = ''; S.testResult = null; S.loginError = L('Your session has expired. Sign in again.', '登入階段已過期，請重新登入。');
@@ -379,12 +383,14 @@ function routeActions() {
 }
 function captureFocus() {
   const node = document.activeElement;
-  const drawer = $('account-drawer'), inDrawer = Boolean(drawer?.contains(node));
+  const accountDrawer = $('account-drawer'), auditDrawer = $('audit-drawer');
+  const drawerKind = accountDrawer?.contains(node) ? 'account' : auditDrawer?.contains(node) ? 'audit' : '';
+  const inDrawer = Boolean(drawerKind);
   if (!$('app')?.contains(node) && !inDrawer) return null;
   const inAccountsResults = !inDrawer && Boolean($('accounts-results')?.contains(node));
   const accountId = node.dataset?.id || node.dataset?.accountCard || node.closest?.('[data-account-card]')?.dataset?.accountCard || '';
   const selector = node.id ? `#${CSS.escape(node.id)}` : node.dataset?.action && node.dataset?.id ? `[data-action="${CSS.escape(node.dataset.action)}"][data-id="${CSS.escape(node.dataset.id)}"]${node.dataset.model ? `[data-model="${CSS.escape(node.dataset.model)}"]` : ''}` : node.dataset?.snippet ? `[data-snippet="${CSS.escape(node.dataset.snippet)}"]` : node.dataset?.requestId ? `[data-request-id="${CSS.escape(node.dataset.requestId)}"]` : node.dataset?.route ? `[data-route="${CSS.escape(node.dataset.route)}"]` : null;
-  return (selector || inAccountsResults) ? { selector, inDrawer, inAccountsResults, accountId, action: node.dataset?.action || '', start: node.selectionStart, end: node.selectionEnd } : null;
+  return (selector || inAccountsResults) ? { selector, inDrawer, drawerKind, inAccountsResults, accountId, action: node.dataset?.action || '', start: node.selectionStart, end: node.selectionEnd } : null;
 }
 function ensureVisibleInDrawer(target) {
   const body = $('drawer-body');
@@ -400,12 +406,13 @@ function ensureVisibleInDrawer(target) {
 }
 function restoreFocus(saved) {
   if (!saved || !saved.selector || $('action-dialog').open) return;
-  const drawer = $('account-drawer');
-  const candidates = [...document.querySelectorAll(saved.selector)].filter(node => saved.inDrawer ? Boolean(drawer?.contains(node)) : !drawer?.contains(node));
+  const accountDrawer = $('account-drawer'), auditDrawer = $('audit-drawer');
+  const activeDrawer = saved.drawerKind === 'audit' ? auditDrawer : saved.drawerKind === 'account' ? accountDrawer : null;
+  const candidates = [...document.querySelectorAll(saved.selector)].filter(node => saved.inDrawer ? Boolean(activeDrawer?.contains(node)) : (!accountDrawer?.contains(node) && !auditDrawer?.contains(node)));
   const target = candidates.find(node => node.getClientRects().length);
   if (!target || target.disabled) return;
   target.focus({ preventScroll: true });
-  if (saved.inDrawer) ensureVisibleInDrawer(target);
+  if (saved.drawerKind === 'account') ensureVisibleInDrawer(target);
   if (typeof saved.start === 'number' && typeof target.setSelectionRange === 'function') try { target.setSelectionRange(saved.start, saved.end); } catch { /* Number inputs do not support text selection. */ }
 }
 function restoreDisplacedAccountFocus(saved) {
@@ -432,7 +439,13 @@ function restoreDisplacedAccountFocus(saved) {
   candidates.find(visible)?.focus({ preventScroll: true });
 }
 function keepDrawerFocus(saved) {
-  if (!saved?.inDrawer || !S.selectedAccountId || $('action-dialog')?.open) return;
+  if (!saved?.inDrawer || $('action-dialog')?.open) return;
+  if (saved.drawerKind === 'audit' && S.audits.selectedId !== null) {
+    const auditDrawer = $('audit-drawer');
+    if (auditDrawer && !auditDrawer.hidden && !auditDrawer.contains(document.activeElement)) auditDrawer.focus({ preventScroll: true });
+    return;
+  }
+  if (!S.selectedAccountId) return;
   const drawer = $('account-drawer');
   if (drawer && !drawer.hidden && !drawer.contains(document.activeElement)) {
     drawer.focus({ preventScroll: true });
@@ -1638,13 +1651,22 @@ function prettyJsonText(raw) {
 }
 let auditsSearchTimer = null;
 let auditInspectSeq = 0;
+let auditLoadSeq = 0;
+function syncAuditRouteActions() {
+  const refreshBtn = $('refresh-audits');
+  if (refreshBtn) refreshBtn.disabled = S.audits.loading;
+  const clearBtn = $('clear-audits');
+  if (clearBtn) clearBtn.disabled = S.audits.loading || !S.audits.total;
+}
 async function loadAudits({ reset = false, loadFacets = false, beforeId = '', afterId = '' } = {}) {
   if (!S.authenticated || DEMO) return;
   const a = S.audits;
+  const seq = ++auditLoadSeq;
+  const epoch = S.epoch;
   if (reset) { a.beforeId = ''; a.afterId = ''; }
   else { a.beforeId = beforeId; a.afterId = afterId; }
   a.loading = true; a.error = ''; a.loadedOnce = true;
-  if (S.route === 'audits') updateContent();
+  if (S.route === 'audits') { updateContent(); syncAuditRouteActions(); }
   try {
     const params = new URLSearchParams();
     params.set('limit', String(a.limit || 50));
@@ -1654,23 +1676,30 @@ async function loadAudits({ reset = false, loadFacets = false, beforeId = '', af
     if (a.account) params.set('account', a.account);
     if (a.issue) params.set('issue', a.issue);
     if (a.tools) params.set('tools', a.tools);
+    if (a.path) params.set('path', a.path);
     if (a.beforeId) params.set('before_id', String(a.beforeId));
     if (a.afterId) params.set('after_id', String(a.afterId));
     const reqs = [api(`/audits?${params.toString()}`)];
     if (loadFacets || !a.facets) reqs.push(api('/audits?models=1'));
     const [listRes, facetsRes] = await Promise.all(reqs);
+    if (seq !== auditLoadSeq || epoch !== S.epoch || !S.authenticated) return;
     a.items = Array.isArray(listRes.items) ? listRes.items : [];
     a.total = Number(listRes.total || 0);
-    a.hasMore = Boolean(listRes.has_more);
+    a.hasMore = Boolean(listRes.has_older ?? listRes.has_more);
+    a.hasNewer = Boolean(listRes.has_newer);
     if (facetsRes) a.facets = facetsRes;
   } catch (error) {
+    if (seq !== auditLoadSeq || epoch !== S.epoch) return;
     a.error = safeError(error);
   } finally {
-    a.loading = false;
-    if (S.route === 'audits') render();
+    if (seq === auditLoadSeq && epoch === S.epoch) {
+      a.loading = false;
+      if (S.route === 'audits') { updateContent(); syncAuditRouteActions(); }
+    }
   }
 }
 function closeAuditDrawer() {
+  auditInspectSeq++;
   const a = S.audits;
   a.selectedId = null; a.detail = null; a.detailLoading = false;
   const drawer = $('audit-drawer'), backdrop = $('audit-drawer-backdrop');
@@ -1858,11 +1887,32 @@ function extractAuditBlocks(d) {
       if (Array.isArray(body.messages)) {
         for (const m of body.messages) {
           const role = m?.role || 'user';
-          const text = typeof m?.content === 'string' ? m.content
-            : Array.isArray(m?.content) ? m.content.map(p => typeof p === 'string' ? p : p?.text || JSON.stringify(p)).join('\n')
-            : m?.tool_calls ? JSON.stringify(m.tool_calls, null, 2)
-            : JSON.stringify(m, null, 2);
-          reqBlocks.push({ type: role === 'tool' ? 'tool_result' : 'text', role, name: m?.name || '', text });
+          const hasCalls = Array.isArray(m?.tool_calls) && m.tool_calls.length > 0;
+          let text = '';
+          if (typeof m?.content === 'string') {
+            text = m.content;
+          } else if (Array.isArray(m?.content)) {
+            text = m.content.map(p => {
+              if (typeof p === 'string') return p;
+              if (typeof p?.text === 'string') return p.text;
+              if (p?.type === 'image_url' || p?.type === 'input_image') return '[image]';
+              if (p?.type === 'input_audio' || p?.type === 'audio') return `[audio${p?.input_audio?.format ? `:${p.input_audio.format}` : ''}]`;
+              if (p?.type === 'video_url' || p?.type === 'input_video' || p?.type === 'video') return '[video]';
+              return JSON.stringify(p);
+            }).join('\n');
+          } else if (m?.content != null && !hasCalls) {
+            text = JSON.stringify(m.content, null, 2);
+          }
+          if (text || !hasCalls) {
+            reqBlocks.push({ type: role === 'tool' ? 'tool_result' : 'text', role, name: m?.name || '', text });
+          }
+          if (hasCalls) {
+            for (const c of m.tool_calls) {
+              const name = c?.name || c?.function?.name || 'tool_call';
+              const args = c?.arguments ?? c?.function?.arguments ?? JSON.stringify(c, null, 2);
+              reqBlocks.push({ type: 'tool_call', role: 'assistant', name, args: typeof args === 'string' ? args : JSON.stringify(args, null, 2) });
+            }
+          }
         }
       } else if (typeof body.input === 'string') {
         reqBlocks.push({ type: 'text', role: 'user', text: body.input });
@@ -1960,6 +2010,8 @@ function renderAuditDrawer() {
   const failoverChainFormatted = prettyJsonText(d.failover_chain);
   const nativeEvidenceFormatted = prettyJsonText(d.native_evidence);
   const renderedPromptText = typeof d.rendered_prompt === 'string' ? d.rendered_prompt : '';
+  let parsedParams = {};
+  if (d.params) { try { parsedParams = JSON.parse(d.params) || {}; } catch {} }
   const citations = extractAuditCitations(d.annotations);
   const failoverChain = extractAuditFailoverChain(d.failover_chain);
 
@@ -2060,8 +2112,8 @@ function renderAuditDrawer() {
         el('p', { class: 'muted mono', style: 'font-size:11.5px;margin-top:3px' }, `${date(d.ts)} · ${d.client_ip || '-'} · ${modelText}`),
       ),
       el('div', { class: 'row', style: 'flex-shrink:0' },
-        btn(L('Export JSON', '匯出 JSON'), () => download(`audit-${d.id}`, d), { class: 'compact' }),
-        btn(L('Delete Record', '刪除紀錄'), () => void deleteAudit(d.id), { class: 'compact danger' }),
+        btn(L('Export JSON', '匯出 JSON', '导出 JSON'), () => download(`audit-${d.id}`, d, L('Audit record exported locally. Contains full prompt, reply, and headers — handle carefully.', '已在本機匯出審計紀錄 JSON。內含完整提示詞、回覆與標頭，請妥善保管。', '已在本地导出审计记录 JSON。内含完整提示词、回复与请求头，请妥善保管。')), { class: 'compact' }),
+        btn(L('Delete Record', '刪除紀錄', '删除记录'), () => void deleteAudit(d.id), { class: 'compact danger' }),
         btn('×', closeAuditDrawer, { class: 'compact quiet', 'aria-label': t('close') }),
       ),
     ),
@@ -2069,12 +2121,13 @@ function renderAuditDrawer() {
       auditKvGrid([
         ['Status', String(d.status ?? 0)],
         ['Model', modelText],
-        ['Account / Proxy', `${d.account || '-'} / direct`],
-        ['TTFB / 1st / Total', `${duration(d.ttfb_ms)} / ${duration(d.first_data_ms)} / ${duration(d.total_ms)}`],
-        ['Tokens (P/O/Total)', `${num(d.prompt_tokens)} / ${num(d.output_tokens)} / ${num(d.total_tokens)}`],
+        ['Account / Proxy', `${d.account || '-'} / ${parsedParams.proxy || 'direct'}`],
+        ['TTFB / 1st / Total', `${duration(d.ttfb_ms)} / ${duration(d.first_data_ms)} / ${duration(d.total_ms)}${finite(parsedParams.queueWaitMs) && parsedParams.queueWaitMs > 0 ? ` (queue ${duration(parsedParams.queueWaitMs)})` : ''}`],
+        ['Tokens (P/O/Total)', `${num(d.prompt_tokens)}${finite(parsedParams.cachedTokens) && parsedParams.cachedTokens > 0 ? ` (${num(parsedParams.cachedTokens)} cached)` : ''} / ${num(d.output_tokens)} / ${num(d.total_tokens)}`],
         ['Attempts / Frames / Chunks', `${num(d.attempts)} / ${num(d.frames)} / ${num(d.chunks)}`],
         ['Thinking / Tools', `${finite(d.thinking_level) && d.thinking_level >= 0 ? d.thinking_level : '-'} / ${num(d.tool_call_count)}`],
         ['Issue / Finish', `${d.issue || '-'} / ${d.finish_reason || '-'}`],
+        ['Cache / Session', `${parsedParams.prefixCache || '-'} / ${parsedParams.sessionSource || '-'}`],
         ['Resp ID / Key FP', `${d.req_id || '-'} / ${d.key_fp || '-'}`],
         ['User-Agent', d.user_agent || '-'],
       ]),
@@ -2132,9 +2185,9 @@ async function clearAllAudits() {
 function auditsPage() {
   const a = S.audits;
   if (!a.loadedOnce && !a.loading && !DEMO) { void loadAudits({ reset: true, loadFacets: true }); }
-  const f = a.facets || { models: [], accounts: [], issues: [], retention_days: 30, size_bytes: 0, total_count: 0 };
+  const f = a.facets || { models: [], accounts: [], issues: [], paths: [], retention_days: 30, size_bytes: 0, total_count: 0 };
   const setFilter = (key, val) => { a[key] = val; void loadAudits({ reset: true }); };
-  const clearFilters = () => { a.q = ''; a.status = ''; a.model = ''; a.account = ''; a.issue = ''; a.tools = ''; void loadAudits({ reset: true }); };
+  const clearFilters = () => { a.q = ''; a.status = ''; a.model = ''; a.account = ''; a.issue = ''; a.tools = ''; a.path = ''; void loadAudits({ reset: true }); };
   const firstId = a.items.length ? a.items[0].id : null;
   const lastId = a.items.length ? a.items[a.items.length - 1].id : null;
   const headers = [
@@ -2179,6 +2232,7 @@ function auditsPage() {
     `符合 ${num(a.total)} 筆 · 資料庫 ${humanBytes(f.size_bytes)} · 保留 ${f.retention_days} 天 · 點擊列開啟右側抽屜`,
   );
   return [
+    f.enabled === false && notice(L('Persistent audit logging is disabled (GATEWAY_AUDIT_ENABLED=0 or GATEWAY_AUDIT_RETENTION_DAYS=0).', '持久化審計日誌已停用（GATEWAY_AUDIT_ENABLED=0 或 GATEWAY_AUDIT_RETENTION_DAYS=0）。', '持久化审计日志已停用（GATEWAY_AUDIT_ENABLED=0 或 GATEWAY_AUDIT_RETENTION_DAYS=0）。'), 'amber'),
     a.error && notice(a.error, 'rose'),
     panel(L('Full audit log', '全量審計日誌'), sub, [
       el('div', { class: 'filterbar' },
@@ -2191,8 +2245,9 @@ function auditsPage() {
         el('label', {}, t('model'), select('audit-model', [['', L('All models', '所有模型')], ...(f.models || []).map(m => [m, m])], a.model, v => setFilter('model', v))),
         el('label', {}, t('account'), select('audit-account', [['', L('All accounts', '所有帳戶')], ...(f.accounts || []).map(acc => [acc, acc])], a.account, v => setFilter('account', v))),
         el('label', {}, L('Issue', '診斷問題'), select('audit-issue', [['', L('All', '全部')], ['any', L('Any issue', '有異常')], ['none', L('No issue', '無異常')], ...(f.issues || []).map(i => [i, i])], a.issue, v => setFilter('issue', v))),
-        el('label', {}, L('Tools', '工具'), select('audit-tools', [['', L('All', '全部')], ['1', L('With tools', '含工具呼叫')], ['0', L('No tools', '無工具呼叫')]], a.tools, v => setFilter('tools', v))),
-        btn(L('Reset', '重設'), clearFilters, { id: 'audit-reset', class: 'quiet' }),
+        el('label', {}, L('Path', '路徑', '路径'), select('audit-path', [['', L('All paths', '所有路徑', '所有路径')], ...(f.paths || []).map(p => [p, p])], a.path, v => setFilter('path', v))),
+        el('label', {}, L('Tools', '工具', '工具'), select('audit-tools', [['', L('All', '全部', '全部')], ['1', L('With tools', '含工具呼叫', '含工具调用')], ['0', L('No tools', '無工具呼叫', '无工具调用')]], a.tools, v => setFilter('tools', v))),
+        btn(L('Reset', '重設', '重置'), clearFilters, { id: 'audit-reset', class: 'quiet' }),
       ),
       a.loading && !a.items.length ? el('div', { class: 'panel-body muted' }, t('loading')) : tableEl,
       el('div', { class: 'table-foot' },
@@ -2201,7 +2256,7 @@ function auditsPage() {
           : L(`0 of ${num(a.total)}`, `0／共 ${num(a.total)} 筆`)),
         el('div', { class: 'actions' },
           el('label', { class: 'row' }, L('Rows', '每頁'), select('audit-limit', [20, 50, 100].map(n => [n, n]), a.limit, v => { a.limit = Number(v); void loadAudits({ reset: true }); })),
-          btn(t('previous'), () => firstId && loadAudits({ afterId: firstId }), { id: 'audit-prev', disabled: a.loading || (!a.beforeId && !a.afterId) || !firstId }),
+          btn(t('previous'), () => firstId && loadAudits({ afterId: firstId }), { id: 'audit-prev', disabled: a.loading || !a.hasNewer || !firstId }),
           btn(t('next'), () => lastId && loadAudits({ beforeId: lastId }), { id: 'audit-next', disabled: a.loading || !a.hasMore || !lastId }),
         ),
       ),
@@ -2436,7 +2491,7 @@ function closeDialog() {
   const dialog = $('action-dialog'); const focus = D.returnFocus;
   D.generation++; D.busy = false; D.cleanup?.(); D.cleanup = null;
   if (dialog.open) dialog.close(); dialog.replaceChildren();
-  if (focus && focus !== document.body && focus.isConnected && !focus.disabled && focus.getClientRects?.().length) focus.focus({ preventScroll: true }); else if (D.returnSelector && [...document.querySelectorAll(D.returnSelector.selector)].some(node => node.getClientRects().length)) restoreFocus(D.returnSelector); else (S.selectedAccountId && !$('account-drawer')?.hidden ? $('account-drawer') : $('main'))?.focus({ preventScroll: true });
+  if (focus && focus !== document.body && focus.isConnected && !focus.disabled && focus.getClientRects?.().length) focus.focus({ preventScroll: true }); else if (D.returnSelector && [...document.querySelectorAll(D.returnSelector.selector)].some(node => node.getClientRects().length)) restoreFocus(D.returnSelector); else (S.selectedAccountId && !$('account-drawer')?.hidden ? $('account-drawer') : S.audits.selectedId !== null && !$('audit-drawer')?.hidden ? $('audit-drawer') : $('main'))?.focus({ preventScroll: true });
 }
 $('action-dialog').addEventListener('cancel', event => { event.preventDefault(); if (!D.busy) closeDialog(); });
 function openDialog(title, description, content, onSubmit, submitText = t('confirm'), danger = false) {

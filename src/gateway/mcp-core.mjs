@@ -434,6 +434,7 @@ export function createCaptureResponse() {
   res.writableNeedDrain = false;
   res.setHeader = (k, v) => { headers.set(String(k).toLowerCase(), v); };
   res.getHeader = (k) => headers.get(String(k).toLowerCase());
+  res.getHeaders = () => Object.fromEntries(headers);
   res.writeHead = (code, hdrs = {}) => {
     res.statusCode = code;
     res.headersSent = true;

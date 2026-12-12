@@ -22,6 +22,22 @@ const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
 const DATA_URI_RE = /data:((?:image|audio|video)\/[a-zA-Z0-9.+_-]+)(?:;[a-zA-Z0-9=_-]+)*;base64,[A-Za-z0-9+/=_\r\n-]+/g;
 const SENSITIVE_HEADERS = new Set(["authorization", "cookie", "set-cookie", "x-csrf-token", "x-api-key", "proxy-authorization"]);
+const LIKE_ESCAPE_RE = /[\\%_]/g;
+
+function escapeLike(str) {
+  return str.replace(LIKE_ESCAPE_RE, (ch) => "\\" + ch);
+}
+
+function parseAuditEnabled(retentionDays) {
+  const rawEnabled = process.env.GATEWAY_AUDIT_ENABLED;
+  if (typeof rawEnabled === "string") {
+    const norm = rawEnabled.trim().toLowerCase();
+    if (norm === "0" || norm === "false" || norm === "off" || norm === "no") return false;
+  }
+  const rawRetention = retentionDays ?? process.env.GATEWAY_AUDIT_RETENTION_DAYS;
+  if (rawRetention === 0 || (typeof rawRetention === "string" && rawRetention.trim() === "0")) return false;
+  return true;
+}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS audit_meta (
@@ -85,7 +101,9 @@ function truncateUtf8(str, maxBytes) {
   if (typeof str !== "string" || !str) return { text: "", truncated: false, bytes: 0 };
   const buf = Buffer.from(str, "utf8");
   if (buf.length <= maxBytes) return { text: str, truncated: false, bytes: buf.length };
-  return { text: buf.subarray(0, maxBytes).toString("utf8"), truncated: true, bytes: buf.length };
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+  return { text: buf.subarray(0, end).toString("utf8"), truncated: true, bytes: buf.length };
 }
 
 function previewText(str, maxChars = PREVIEW_MAX_CHARS) {
@@ -97,6 +115,29 @@ function previewText(str, maxChars = PREVIEW_MAX_CHARS) {
 export function sanitizeBase64(str) {
   if (typeof str !== "string" || !str) return "";
   return str.replace(DATA_URI_RE, (match, mime) => `[media:${mime} ${match.length} chars redacted]`);
+}
+
+function stringifySanitizedBody(body) {
+  if (!body) return "";
+  return JSON.stringify(body, function replacer(key, value) {
+    if (typeof value !== "string") return value;
+    if (
+      key === "data" &&
+      value.length > 64 &&
+      this &&
+      typeof this === "object" &&
+      (typeof this.format === "string" || typeof this.mime_type === "string" || typeof this.mimeType === "string" || this.type === "input_audio" || this.type === "audio")
+    ) {
+      if (value.includes("data:") && value.includes(";base64,")) return sanitizeBase64(value);
+      const fmt = (this.format || this.mime_type || this.mimeType || "binary").toLowerCase();
+      const mime = fmt.includes("/") ? fmt : `audio/${fmt}`;
+      return `[media:${mime} ${value.length} chars redacted]`;
+    }
+    if (value.length > 64 && value.includes("data:") && value.includes(";base64,")) {
+      return sanitizeBase64(value);
+    }
+    return value;
+  });
 }
 
 export function sanitizeHeaders(headers) {
@@ -120,6 +161,12 @@ function textFromContent(content) {
     if (typeof item === "string") parts.push(item);
     else if (typeof item?.text === "string") parts.push(item.text);
     else if (item?.type === "image_url" || item?.type === "input_image") parts.push("[image]");
+    else if (item?.type === "input_audio" || item?.type === "audio") {
+      const fmt = item?.input_audio?.format || item?.format || "";
+      parts.push(fmt ? `[audio:${String(fmt).toLowerCase()}]` : "[audio]");
+    } else if (item?.type === "video_url" || item?.type === "input_video" || item?.type === "video") {
+      parts.push("[video]");
+    }
   }
   return parts.join(" ");
 }
@@ -155,30 +202,65 @@ export function extractRequestPreview(body) {
   return "";
 }
 
+function isTrustedProxyPeer(remoteAddress) {
+  const rawTrust = process.env.GATEWAY_TRUST_PROXY;
+  if (typeof rawTrust === "string" && rawTrust.trim()) {
+    const norm = rawTrust.trim().toLowerCase();
+    if (norm === "0" || norm === "false" || norm === "off" || norm === "no") return false;
+    if (norm === "1" || norm === "true" || norm === "on" || norm === "yes") return true;
+  }
+  if (!remoteAddress) return true;
+  const ip = remoteAddress.replace(/^::ffff:/, "");
+  if (ip === "127.0.0.1" || ip === "::1" || ip === "localhost") return true;
+  if (ip.startsWith("10.") || ip.startsWith("192.168.") || ip.startsWith("169.254.")) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip)) return true;
+  if (/^(fc|fd|fe80:)/i.test(ip)) return true;
+  return false;
+}
+
 export function extractClientIp(req) {
-  const real = req?.headers?.["x-real-ip"];
-  if (typeof real === "string" && real.trim()) return real.trim().slice(0, 64);
-  const fwd = req?.headers?.["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.trim()) return fwd.split(",")[0].trim().slice(0, 64);
-  const addr = req?.socket?.remoteAddress;
-  return typeof addr === "string" ? addr.replace(/^::ffff:/, "").slice(0, 64) : "";
+  const addr = typeof req?.socket?.remoteAddress === "string" ? req.socket.remoteAddress : "";
+  if (isTrustedProxyPeer(addr)) {
+    const real = req?.headers?.["x-real-ip"];
+    if (typeof real === "string" && real.trim()) return real.trim().slice(0, 64);
+    const fwd = req?.headers?.["x-forwarded-for"];
+    if (typeof fwd === "string" && fwd.trim()) return fwd.split(",")[0].trim().slice(0, 64);
+  }
+  return addr ? addr.replace(/^::ffff:/, "").slice(0, 64) : "";
 }
 
 export class AuditStore {
-  constructor(directory, { retentionDays, maxRows = MAX_ROWS } = {}) {
+  constructor(directory, { retentionDays, maxRows = MAX_ROWS, enabled } = {}) {
+    this.enabled = typeof enabled === "boolean" ? enabled : parseAuditEnabled(retentionDays);
     const parsedRetention = Number(retentionDays ?? process.env.GATEWAY_AUDIT_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS);
-    this.retentionDays = Number.isFinite(parsedRetention) && parsedRetention > 0 ? Math.min(365, Math.floor(parsedRetention)) : DEFAULT_RETENTION_DAYS;
+    this.retentionDays = !this.enabled
+      ? 0
+      : (Number.isFinite(parsedRetention) && parsedRetention > 0 ? Math.min(365, Math.floor(parsedRetention)) : DEFAULT_RETENTION_DAYS);
     this.maxRows = maxRows;
     this.directory = directory;
     this.dbPath = directory ? path.join(directory, "audit.db") : ":memory:";
     this.db = null;
+    this._stmts = null;
+    this._openWarned = false;
     this.pruneTimer = null;
-    if (!directory || fs.existsSync(this.dbPath)) {
+    if (this.enabled && (!directory || fs.existsSync(this.dbPath))) {
       this._open();
     }
   }
 
+  _chmodDbFiles() {
+    if (!this.directory) return;
+    for (const suffix of ["", "-wal", "-shm"]) {
+      const target = this.dbPath + suffix;
+      if (fs.existsSync(target)) {
+        try { fs.chmodSync(target, 0o600); } catch {}
+      }
+    }
+  }
+
   _open() {
+    if (!this.enabled) return null;
     if (this.db) return this.db;
     try {
       if (this.directory) fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
@@ -187,18 +269,55 @@ export class AuditStore {
       this.db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
       this.db.exec(SCHEMA);
       this._migrate();
-      if (this.directory && fs.existsSync(this.dbPath)) {
-        try { fs.chmodSync(this.dbPath, 0o600); } catch {}
-      }
+      this._prepareStatements();
+      this._chmodDbFiles();
       this.prune();
       if (!this.pruneTimer) {
         this.pruneTimer = setInterval(() => this.prune(), PRUNE_INTERVAL_MS);
         this.pruneTimer.unref();
       }
-    } catch {
+    } catch (err) {
       this.db = null;
+      this._stmts = null;
+      if (!this._openWarned) {
+        this._openWarned = true;
+        console.warn(`[audit-store] failed to open SQLite database (${this.dbPath}): ${err?.message || err}`);
+      }
     }
     return this.db;
+  }
+
+  _prepareStatements() {
+    if (!this.db) return;
+    this._stmts = {
+      insertMeta: this.db.prepare(`
+        INSERT INTO audit_meta (
+          req_id, ts, client_ip, method, path, model, served_model, stream, status, failed,
+          ttfb_ms, total_ms, prompt_tokens, output_tokens, total_tokens, tool_call_count,
+          attempts, account, key_fp, issue, finish_reason, request_preview, reply_preview,
+          error_preview, user_agent, raw_bytes, raw_truncated,
+          first_data_ms, chunks, frames, thinking_level
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?, ?
+        )
+      `),
+      insertBody: this.db.prepare(`
+        INSERT INTO audit_body (
+          id, request_body, reply, tool_calls, error, params, req_headers,
+          res_headers, rendered_prompt, annotations, failover_chain, native_evidence
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+      getMeta: this.db.prepare("SELECT * FROM audit_meta WHERE id = ?"),
+      getBody: this.db.prepare("SELECT * FROM audit_body WHERE id = ?"),
+      deleteBody: this.db.prepare("DELETE FROM audit_body WHERE id = ?"),
+      deleteMeta: this.db.prepare("DELETE FROM audit_meta WHERE id = ?"),
+      countAll: this.db.prepare("SELECT COUNT(*) AS c FROM audit_meta"),
+    };
   }
 
   _migrate() {
@@ -231,7 +350,7 @@ export class AuditStore {
     try {
       const ts = Number.isFinite(entry.ts) ? Math.floor(entry.ts) : Date.now();
       let reqJson = "";
-      try { reqJson = entry.requestBody ? sanitizeBase64(JSON.stringify(entry.requestBody)) : ""; } catch { reqJson = ""; }
+      try { reqJson = entry.requestBody ? stringifySanitizedBody(entry.requestBody) : ""; } catch { reqJson = ""; }
       const reqCap = truncateUtf8(reqJson, MAX_REQUEST_BODY_BYTES);
       const replyStr = typeof entry.reply === "string" ? entry.reply : "";
       const replyCap = truncateUtf8(replyStr, MAX_REPLY_BYTES);
@@ -273,22 +392,7 @@ export class AuditStore {
 
       this.db.exec("BEGIN");
       try {
-        const metaStmt = this.db.prepare(`
-          INSERT INTO audit_meta (
-            req_id, ts, client_ip, method, path, model, served_model, stream, status, failed,
-            ttfb_ms, total_ms, prompt_tokens, output_tokens, total_tokens, tool_call_count,
-            attempts, account, key_fp, issue, finish_reason, request_preview, reply_preview,
-            error_preview, user_agent, raw_bytes, raw_truncated,
-            first_data_ms, chunks, frames, thinking_level
-          ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?, ?, ?,
-            ?, ?, ?, ?,
-            ?, ?, ?, ?
-          )
-        `);
-        const info = metaStmt.run(
+        const info = this._stmts.insertMeta.run(
           String(entry.reqId || ""),
           ts,
           String(entry.clientIp || ""),
@@ -322,13 +426,7 @@ export class AuditStore {
           thinkingLevel,
         );
         const id = Number(info.lastInsertRowid);
-        this.db.prepare(`
-          INSERT INTO audit_body (
-            id, request_body, reply, tool_calls, error, params, req_headers,
-            res_headers, rendered_prompt, annotations, failover_chain, native_evidence
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
+        this._stmts.insertBody.run(
           id, reqCap.text, replyCap.text, toolsCap.text, errCap.text, paramsJson, headersJson,
           resHeadersCap.text, renderedPromptCap.text, annotationsCap.text, failoverChainCap.text, nativeEvidenceCap.text,
         );
@@ -353,10 +451,11 @@ export class AuditStore {
   }
 
   facets() {
-    if (!this.db) return { models: [], accounts: [], issues: [], finishes: [], paths: [], total_count: 0, retention_days: this.retentionDays, size_bytes: 0 };
+    if (!this.db) return { enabled: this.enabled, models: [], accounts: [], issues: [], finishes: [], paths: [], total_count: 0, retention_days: this.retentionDays, size_bytes: 0 };
     const distinct = (col) => this.db.prepare(`SELECT DISTINCT ${col} AS v FROM audit_meta WHERE ${col} != '' ORDER BY ${col}`).all().map((r) => r.v);
-    const totalCount = this.db.prepare("SELECT COUNT(*) AS c FROM audit_meta").get()?.c ?? 0;
+    const totalCount = this._stmts.countAll.get()?.c ?? 0;
     return {
+      enabled: this.enabled,
       models: distinct("model"),
       accounts: distinct("account"),
       issues: distinct("issue"),
@@ -369,7 +468,7 @@ export class AuditStore {
   }
 
   list(query = {}) {
-    if (!this.db) return { items: [], total: 0, has_more: false };
+    if (!this.db) return { items: [], total: 0, has_more: false, has_older: false, has_newer: false };
     const rawLimit = Number(query.limit);
     const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(200, rawLimit) : 50;
     const where = [];
@@ -399,48 +498,60 @@ export class AuditStore {
     if (tools === "1" || tools === "true") where.push("tool_call_count > 0");
     else if (tools === "0" || tools === "false") where.push("tool_call_count = 0");
     const reqPath = String(query.path || "").trim();
-    if (reqPath) { where.push("path LIKE ?"); args.push(reqPath + "%"); }
+    if (reqPath) { where.push("path LIKE ? ESCAPE '\\'"); args.push(escapeLike(reqPath) + "%"); }
     const q = String(query.q || "").trim();
     if (q) {
-      const like = `%${q}%`;
-      where.push("(request_preview LIKE ? OR reply_preview LIKE ? OR error_preview LIKE ? OR model LIKE ? OR path LIKE ? OR req_id LIKE ? OR client_ip LIKE ? OR account LIKE ?)");
-      args.push(like, like, like, like, like, like, like, like);
+      const like = `%${escapeLike(q)}%`;
+      where.push("(request_preview LIKE ? ESCAPE '\\' OR reply_preview LIKE ? ESCAPE '\\' OR error_preview LIKE ? ESCAPE '\\' OR model LIKE ? ESCAPE '\\' OR served_model LIKE ? ESCAPE '\\' OR issue LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR req_id LIKE ? ESCAPE '\\' OR client_ip LIKE ? ESCAPE '\\' OR account LIKE ? ESCAPE '\\')");
+      args.push(like, like, like, like, like, like, like, like, like, like);
     }
 
     const whereClause = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const total = Number(this.db.prepare(`SELECT COUNT(*) AS c FROM audit_meta ${whereClause}`).get(...args)?.c ?? 0);
 
+    const hasSide = (op, boundaryId) => {
+      const sideWhere = [...where, `id ${op} ?`];
+      const row = this.db.prepare(`SELECT 1 AS ok FROM audit_meta WHERE ${sideWhere.join(" AND ")} LIMIT 1`).get(...args, boundaryId);
+      return Boolean(row);
+    };
+
     const beforeId = Number(query.before_id);
     const afterId = Number(query.after_id);
-    const pageWhere = [...where];
-    const pageArgs = [...args];
-    let orderBy = "ORDER BY id DESC";
-    let reverse = false;
     if (Number.isInteger(beforeId) && beforeId > 0) {
-      pageWhere.push("id < ?");
-      pageArgs.push(beforeId);
-    } else if (Number.isInteger(afterId) && afterId > 0) {
-      pageWhere.push("id > ?");
-      pageArgs.push(afterId);
-      orderBy = "ORDER BY id ASC";
-      reverse = true;
+      const pageWhere = [...where, "id < ?"];
+      const rows = this.db.prepare(`SELECT * FROM audit_meta WHERE ${pageWhere.join(" AND ")} ORDER BY id DESC LIMIT ?`).all(...args, beforeId, limit + 1);
+      const hasOlder = rows.length > limit;
+      const sliced = hasOlder ? rows.slice(0, limit) : rows;
+      const hasNewer = sliced.length ? hasSide(">", sliced[0].id) : hasSide(">=", beforeId);
+      return { items: sliced, total, has_more: hasOlder, has_older: hasOlder, has_newer: hasNewer };
     }
-    const pageWhereClause = pageWhere.length ? `WHERE ${pageWhere.join(" AND ")}` : "";
-    pageArgs.push(limit + 1);
-    const rows = this.db.prepare(`SELECT * FROM audit_meta ${pageWhereClause} ${orderBy} LIMIT ?`).all(...pageArgs);
-    const hasMore = rows.length > limit;
-    const sliced = hasMore ? rows.slice(0, limit) : rows;
-    if (reverse) sliced.reverse();
-    return { items: sliced, total, has_more: hasMore };
+    if (Number.isInteger(afterId) && afterId > 0) {
+      const pageWhere = [...where, "id > ?"];
+      const rows = this.db.prepare(`SELECT * FROM audit_meta WHERE ${pageWhere.join(" AND ")} ORDER BY id ASC LIMIT ?`).all(...args, afterId, limit + 1);
+      const hasNewer = rows.length > limit;
+      const sliced = hasNewer ? rows.slice(0, limit) : rows;
+      sliced.reverse();
+      if (!hasNewer && sliced.length < limit && total > sliced.length) {
+        const topRows = this.db.prepare(`SELECT * FROM audit_meta ${whereClause} ORDER BY id DESC LIMIT ?`).all(...args, limit + 1);
+        const hasOlder = topRows.length > limit;
+        return { items: hasOlder ? topRows.slice(0, limit) : topRows, total, has_more: hasOlder, has_older: hasOlder, has_newer: false };
+      }
+      const hasOlder = sliced.length ? hasSide("<", sliced[sliced.length - 1].id) : hasSide("<=", afterId);
+      return { items: sliced, total, has_more: hasOlder, has_older: hasOlder, has_newer: hasNewer };
+    }
+    const rows = this.db.prepare(`SELECT * FROM audit_meta ${whereClause} ORDER BY id DESC LIMIT ?`).all(...args, limit + 1);
+    const hasOlder = rows.length > limit;
+    const sliced = hasOlder ? rows.slice(0, limit) : rows;
+    return { items: sliced, total, has_more: hasOlder, has_older: hasOlder, has_newer: false };
   }
 
   get(id) {
     if (!this.db) return null;
     const numId = Number(id);
     if (!Number.isInteger(numId) || numId <= 0) return null;
-    const meta = this.db.prepare("SELECT * FROM audit_meta WHERE id = ?").get(numId);
+    const meta = this._stmts.getMeta.get(numId);
     if (!meta) return null;
-    const body = this.db.prepare("SELECT * FROM audit_body WHERE id = ?").get(numId) || {};
+    const body = this._stmts.getBody.get(numId) || {};
     return { ...meta, ...body };
   }
 
@@ -450,8 +561,8 @@ export class AuditStore {
     if (!Number.isInteger(numId) || numId <= 0) return false;
     this.db.exec("BEGIN");
     try {
-      this.db.prepare("DELETE FROM audit_body WHERE id = ?").run(numId);
-      const res = this.db.prepare("DELETE FROM audit_meta WHERE id = ?").run(numId);
+      this._stmts.deleteBody.run(numId);
+      const res = this._stmts.deleteMeta.run(numId);
       this.db.exec("COMMIT");
       return Number(res.changes) > 0;
     } catch {
@@ -467,6 +578,10 @@ export class AuditStore {
       this.db.prepare("DELETE FROM audit_body").run();
       const res = this.db.prepare("DELETE FROM audit_meta").run();
       this.db.exec("COMMIT");
+      try {
+        this.db.exec("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+        this._chmodDbFiles();
+      } catch {}
       return Number(res.changes);
     } catch {
       try { this.db.exec("ROLLBACK"); } catch {}
@@ -480,14 +595,20 @@ export class AuditStore {
       const cutoff = Date.now() - this.retentionDays * 24 * 60 * 60 * 1000;
       this.db.exec("BEGIN");
       this.db.prepare("DELETE FROM audit_body WHERE id IN (SELECT id FROM audit_meta WHERE ts < ?)").run(cutoff);
-      this.db.prepare("DELETE FROM audit_meta WHERE ts < ?").run(cutoff);
-      const count = Number(this.db.prepare("SELECT COUNT(*) AS c FROM audit_meta").get()?.c ?? 0);
+      const byAge = this.db.prepare("DELETE FROM audit_meta WHERE ts < ?").run(cutoff);
+      let deleted = Number(byAge.changes || 0);
+      const count = Number(this._stmts.countAll.get()?.c ?? 0);
       if (count > this.maxRows) {
         const excess = count - this.maxRows;
         this.db.prepare("DELETE FROM audit_body WHERE id IN (SELECT id FROM audit_meta ORDER BY id ASC LIMIT ?)").run(excess);
-        this.db.prepare("DELETE FROM audit_meta WHERE id IN (SELECT id FROM audit_meta ORDER BY id ASC LIMIT ?)").run(excess);
+        const byCount = this.db.prepare("DELETE FROM audit_meta WHERE id IN (SELECT id FROM audit_meta ORDER BY id ASC LIMIT ?)").run(excess);
+        deleted += Number(byCount.changes || 0);
       }
       this.db.exec("COMMIT");
+      if (deleted > 0) {
+        try { this.db.exec("PRAGMA wal_checkpoint(PASSIVE);"); } catch {}
+      }
+      this._chmodDbFiles();
     } catch {
       try { this.db.exec("ROLLBACK"); } catch {}
     }
@@ -495,6 +616,7 @@ export class AuditStore {
 
   close() {
     if (this.pruneTimer) { clearInterval(this.pruneTimer); this.pruneTimer = null; }
+    this._stmts = null;
     if (this.db) { try { this.db.close(); } catch {} this.db = null; }
   }
 }

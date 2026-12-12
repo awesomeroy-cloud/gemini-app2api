@@ -390,6 +390,8 @@ export async function runNativeSearchDiagnostic({
           0,
         ),
         quotaObservation: result.quotaObservation,
+        frameCount,
+        ...(result.nativeEvidence ? { nativeEvidence: result.nativeEvidence } : {}),
       };
     }
   } catch (error) {
@@ -500,11 +502,16 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
     if (messages[0]?.content) error.renderedPrompt = messages[0].content;
     throw error;
   }
-  if (report.otherToolStatusCount) throw protocolError("UNSUPPORTED_NATIVE_TOOL_REPORT", 502);
+  const attachToolTurnDiag = (err) => {
+    if (report.nativeEvidence) err.nativeEvidence = report.nativeEvidence;
+    if (messages[0]?.content) err.renderedPrompt = messages[0].content;
+    return err;
+  };
+  if (report.otherToolStatusCount) throw attachToolTurnDiag(protocolError("UNSUPPORTED_NATIVE_TOOL_REPORT", 502));
   if (isYoutube) {
-    if (!report.youtubeToolReported) throw protocolError("NATIVE_YOUTUBE_NOT_OBSERVED", 502);
+    if (!report.youtubeToolReported) throw attachToolTurnDiag(protocolError("NATIVE_YOUTUBE_NOT_OBSERVED", 502));
   } else if (!report.googleToolReported) {
-    throw protocolError("NATIVE_SEARCH_NOT_OBSERVED", 502);
+    throw attachToolTurnDiag(protocolError("NATIVE_SEARCH_NOT_OBSERVED", 502));
   }
   const annotations = isYoutube ? [] : mapNativeSearchAnnotations(report.answer, report);
   const sources = isYoutube ? [] : extractNativeSearchSources(report);
@@ -521,6 +528,8 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
     requestedThinkingLevel: body.thinking_level,
     continued: false,
     renderedPrompt: report.query ?? messages[0]?.content ?? "",
+    ...(Number.isSafeInteger(report.frameCount) ? { frames: report.frameCount } : {}),
+    ...(report.nativeEvidence ? { nativeEvidence: report.nativeEvidence } : {}),
     ...(isYoutube
       ? {
           nativeYoutube: {
