@@ -71,11 +71,18 @@ function detectImageMime(bytes, filePath) {
   ) {
     return 'image/webp';
   }
+  if (
+    bytes.length >= 6 &&
+    (bytes.toString('latin1', 0, 6) === 'GIF87a' || bytes.toString('latin1', 0, 6) === 'GIF89a')
+  ) {
+    return 'image/gif';
+  }
   const ext = path.extname(filePath || '').toLowerCase();
   if (ext === '.png') return 'image/png';
   if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
   if (ext === '.webp') return 'image/webp';
-  throw Object.assign(new Error('Unsupported image format; only static PNG, JPEG, and WebP are supported.'), {
+  if (ext === '.gif') return 'image/gif';
+  throw Object.assign(new Error('Unsupported image format; only PNG, JPEG, WebP, and GIF are supported.'), {
     code: 'UNSUPPORTED_IMAGE_FORMAT',
   });
 }

@@ -5,7 +5,7 @@ import http2 from 'node:http2';
 import { deflateSync } from 'node:zlib';
 import { normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, PROMPT_MAX_BYTES, CANONICAL_IMAGE_COUNT } from '../src/openai-contract.mjs';
 import { measurePromptImagePayload } from '../src/openai-usage.mjs';
-import { decodeImageDataUrl, decodeMediaBytes, createValidatedImageCache, collectImageInputs, createCrc32, jsCrc32, hasCanonicalBase64Tail, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES } from '../src/image-input.mjs';
+import { decodeImageDataUrl, decodeImageBytes, decodeMediaBytes, createValidatedImageCache, collectImageInputs, createCrc32, jsCrc32, hasCanonicalBase64Tail, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES, MAX_GIF_BLOCKS, MAX_GIF_SUBBLOCKS } from '../src/image-input.mjs';
 import { buildConsumerToolInitial } from '../native-wire/consumer-tool-codec.mjs';
 import { buildClientGenerate, GrpcMessageReader, frameGrpcMessage, NATIVE_ATTACHMENT_EXTENSIONS } from '../native-wire/robin-current.mjs';
 import { parse } from '../native-wire/protobuf.mjs';
@@ -36,23 +36,57 @@ const PNG = png();
 // Independent 1x1 red JPEG/WebP encoded once with Pillow; no runtime image dependency.
 const JPEG = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z', 'base64');
 const WEBP = Buffer.from('UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoBAAEAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA=', 'base64');
+// Independent Pillow-encoded 1x1 red GIF87a and 4x4 2-frame animated GIF89a (NETSCAPE2.0 + GCE + cropped LCT frame).
+const GIF = Buffer.from('R0lGODdhAQABAIEAAP8AAAAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw==', 'base64');
+const GIF_ANIM = Buffer.from('R0lGODlhBAAEAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAABAAEAAAICQABCBxIsCCAgAAh+QQBCgADACwCAAIAAgACAIEA/wD/AAAAAP8AAAAIBwABDBggICAAOw==', 'base64');
+function makeGif({ version = 'GIF89a', width = 1, height = 1, gct = true, frames = [{ w: 1, h: 1, minCodeSize: 2, lzw: [0x44, 0x01] }], extensions = [], trailer = true, trailing = null } = {}) {
+  const parts = [Buffer.from(version, 'latin1')];
+  const lsd = Buffer.alloc(7);
+  lsd.writeUInt16LE(width, 0);
+  lsd.writeUInt16LE(height, 2);
+  lsd[4] = gct ? 0x80 : 0x00;
+  parts.push(lsd);
+  if (gct) parts.push(Buffer.from([0, 0, 0, 255, 255, 255]));
+  for (const ext of extensions) parts.push(ext);
+  for (const frame of frames) {
+    if (frame.gce) parts.push(Buffer.from([0x21, 0xf9, 0x04, 0x04, 0x0a, 0x00, 0x00, 0x00]));
+    const desc = Buffer.alloc(10);
+    desc[0] = 0x2c;
+    desc.writeUInt16LE(frame.left ?? 0, 1);
+    desc.writeUInt16LE(frame.top ?? 0, 3);
+    desc.writeUInt16LE(frame.w, 5);
+    desc.writeUInt16LE(frame.h, 7);
+    desc[9] = frame.lct ? 0x80 : 0x00;
+    parts.push(desc);
+    if (frame.lct) parts.push(Buffer.from([255, 0, 0, 0, 255, 0]));
+    parts.push(Buffer.from([frame.minCodeSize ?? 2]));
+    const lzw = Buffer.from(frame.lzw ?? [0x44, 0x01]);
+    if (lzw.length) parts.push(Buffer.from([lzw.length]), lzw);
+    parts.push(Buffer.from([0x00]));
+  }
+  if (trailer) parts.push(Buffer.from([0x3b]));
+  if (trailing) parts.push(Buffer.from(trailing));
+  return Buffer.concat(parts);
+}
 const image = (value = url(PNG), detail) => ({ type: 'image_url', image_url: { url: value, ...(detail === undefined ? {} : { detail }) } });
 const user = (parts = [image()]) => ({ role: 'user', content: parts });
 const rejected = (fn, code, status = 400) => assert.throws(fn, e => e.code === code && e.status === status && !e.message.includes('data:') && !e.message.includes('127.0.0.1'));
 const field = (bytes, n) => parse(bytes).find(f => f.number === n)?.payload;
 const scalar = bytes => bytes?.reduce((n, b, i) => n + (b & 127) * 2 ** (7 * i), 0);
 
-test('static PNG/JPEG/WebP bytes, MIME and dimensions are validated without rendering', () => {
-  for (const [bytes, mime] of [[PNG, 'image/png'], [JPEG, 'image/jpeg'], [WEBP, 'image/webp']]) {
+test('PNG/JPEG/WebP/GIF bytes, MIME and dimensions are validated without rendering', () => {
+  for (const [bytes, mime] of [[PNG, 'image/png'], [JPEG, 'image/jpeg'], [WEBP, 'image/webp'], [GIF, 'image/gif']]) {
     const decoded = decodeImageDataUrl(url(bytes, mime));
     assert.equal(decoded.mimeType, mime); assert.equal(decoded.width, 1); assert.equal(decoded.height, 1); assert.deepEqual(decoded.data, bytes);
   }
   assert.equal(decodeImageDataUrl(url(PNG, 'IMAGE/PNG')).mimeType, 'image/png');
+  assert.equal(decodeImageDataUrl(url(GIF, 'IMAGE/GIF')).mimeType, 'image/gif');
 });
 
 test('remote/file URLs, noncanonical base64, MIME mismatch, truncation and animation fail safely', () => {
   for (const value of ['https://127.0.0.1/private', 'http://example.invalid/a.png', 'file:///tmp/a.png', 'blob:fixture']) rejected(() => decodeImageDataUrl(value), 'UNSUPPORTED_IMAGE_URL');
-  for (const value of ['data:image/png;base64,', 'data:image/png;base64,AAAA\n', 'data:image/png;base64,AB==', 'data:image/svg+xml;base64,PHN2Zz4=', 'data:image/gif;base64,R0lGODlh']) rejected(() => decodeImageDataUrl(value), 'INVALID_IMAGE_DATA_URL');
+  for (const value of ['data:image/png;base64,', 'data:image/png;base64,AAAA\n', 'data:image/png;base64,AB==', 'data:image/svg+xml;base64,PHN2Zz4=', 'data:image/bmp;base64,Qk0=']) rejected(() => decodeImageDataUrl(value), 'INVALID_IMAGE_DATA_URL');
+  rejected(() => decodeImageDataUrl('data:image/gif;base64,R0lGODlh'), 'INVALID_IMAGE_BYTES');
   rejected(() => decodeImageDataUrl(url(PNG, 'image/jpeg')), 'INVALID_IMAGE_BYTES');
   const corrupt = Buffer.from(PNG); corrupt[29] ^= 1;
   for (const bytes of [corrupt, PNG.subarray(0, -1), Buffer.concat([PNG, Buffer.from([0])])]) rejected(() => decodeImageDataUrl(url(bytes)), 'INVALID_IMAGE_BYTES');
@@ -1067,4 +1101,130 @@ test('Gateway HTTP /v1/chat/completions handles mixed remote image + inline audi
   });
   assert.equal(overCap.status, 413);
   assert.equal((await overCap.json()).error.code, 'IMAGE_COUNT_EXCEEDED');
+});
+
+test('image/gif native pass-through validates GIF87a/GIF89a structure, rejects malformed/bomb payloads, and flows through Chat, Responses, and native_search', () => {
+  // Real Pillow-encoded static GIF87a and 2-frame animated GIF89a (NETSCAPE2.0 + GCE + cropped 2x2 LCT frame)
+  const d87 = decodeImageDataUrl(url(GIF, 'image/gif'));
+  assert.equal(d87.mimeType, 'image/gif');
+  assert.equal(d87.width, 1);
+  assert.equal(d87.height, 1);
+  assert.deepEqual(d87.data, GIF);
+
+  const dAnim = decodeImageDataUrl(`data:IMAGE/GIF;BASE64,${GIF_ANIM.toString('base64')}`);
+  assert.equal(dAnim.mimeType, 'image/gif');
+  assert.equal(dAnim.width, 4);
+  assert.equal(dAnim.height, 4);
+  assert.deepEqual(dAnim.data, GIF_ANIM);
+
+  // Structural builder: valid flush-edge cropped frame, comment extension, and multiple sub-blocks
+  const commentExt = Buffer.concat([Buffer.from([0x21, 0xfe, 0x05]), Buffer.from('hello', 'latin1'), Buffer.from([0x00])]);
+  const flushCropGif = makeGif({
+    width: 16,
+    height: 12,
+    extensions: [commentExt],
+    frames: [
+      { w: 16, h: 12, gce: true },
+      { left: 8, top: 6, w: 8, h: 6, gce: true, lct: true, minCodeSize: 8 },
+    ],
+  });
+  const dFlush = decodeImageBytes(flushCropGif, 'image/gif');
+  assert.equal(dFlush.width, 16);
+  assert.equal(dFlush.height, 12);
+
+  // Structural rejections: MIME mismatch, truncation, trailing bytes, 0-frame, empty LZW, bad minCodeSize, garbage
+  rejected(() => decodeImageDataUrl(url(PNG, 'image/gif')), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageDataUrl(url(GIF, 'image/png')), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageDataUrl(url(makeGif({ trailer: false }), 'image/gif')), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageDataUrl(url(makeGif({ trailing: [0x00] }), 'image/gif')), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageDataUrl(url(makeGif({ trailing: Buffer.from('<script>') }), 'image/gif')), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageDataUrl(url(makeGif({ frames: [] }), 'image/gif')), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageDataUrl(url(makeGif({ frames: [], extensions: [commentExt] }), 'image/gif')), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageDataUrl(url(makeGif({ frames: [{ w: 1, h: 1, lzw: [] }] }), 'image/gif')), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageDataUrl(url(makeGif({ frames: [{ w: 1, h: 1, minCodeSize: 1 }] }), 'image/gif')), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageDataUrl(url(makeGif({ frames: [{ w: 1, h: 1, minCodeSize: 9 }] }), 'image/gif')), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageDataUrl(url(Buffer.from('GIF89a<html>not a real gif payload</html>'), 'image/gif')), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageDataUrl(url(makeGif({ width: 0, height: 1 }), 'image/gif')), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageDataUrl(url(makeGif({ frames: [{ w: 0, h: 1 }] }), 'image/gif')), 'INVALID_IMAGE_BYTES');
+
+  // Frame offset / extent containment checks (P2-1)
+  rejected(() => decodeImageBytes(makeGif({ width: 1, height: 1, frames: [{ left: 65535, top: 65535, w: 1, h: 1 }] }), 'image/gif'), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageBytes(makeGif({ width: 4, height: 4, frames: [{ left: 3, top: 0, w: 2, h: 4 }] }), 'image/gif'), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageBytes(makeGif({ width: 4, height: 4, frames: [{ left: 0, top: 3, w: 4, h: 2 }] }), 'image/gif'), 'INVALID_IMAGE_BYTES');
+
+  // Malformed Graphic Control Extension (wrong payload size or missing terminator)
+  rejected(() => decodeImageBytes(makeGif({ extensions: [Buffer.from([0x21, 0xf9, 0x03, 0x00, 0x00, 0x00, 0x00])] }), 'image/gif'), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageBytes(makeGif({ extensions: [Buffer.from([0x21, 0xf9, 0x04, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00])] }), 'image/gif'), 'INVALID_IMAGE_BYTES');
+
+  // Truncated GCT, truncated LCT, and truncated extension sub-block
+  const truncGct = Buffer.concat([Buffer.from('GIF89a', 'latin1'), Buffer.from([1, 0, 1, 0, 0x87, 0, 0]), Buffer.alloc(32)]);
+  rejected(() => decodeImageBytes(truncGct, 'image/gif'), 'INVALID_IMAGE_BYTES');
+  const truncLct = Buffer.concat([Buffer.from('GIF89a', 'latin1'), Buffer.from([1, 0, 1, 0, 0x00, 0, 0]), Buffer.from([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0x87]), Buffer.alloc(32)]);
+  rejected(() => decodeImageBytes(truncLct, 'image/gif'), 'INVALID_IMAGE_BYTES');
+  const truncExt = Buffer.concat([Buffer.from('GIF89a', 'latin1'), Buffer.from([1, 0, 1, 0, 0x00, 0, 0]), Buffer.from([0x21, 0xfe, 0x20]), Buffer.alloc(10)]);
+  rejected(() => decodeImageBytes(truncExt, 'image/gif'), 'INVALID_IMAGE_BYTES');
+
+  // Exact block and sub-block safety boundary regressions (MAX_GIF_BLOCKS / MAX_GIF_SUBBLOCKS)
+  const tinyComment = Buffer.from([0x21, 0xfe, 0x00]); // 1 block, 1 sub-block terminator
+  const exactBlocksGif = makeGif({ extensions: Array(MAX_GIF_BLOCKS - 2).fill(tinyComment) }); // -2 for frame + trailer
+  assert.equal(decodeImageBytes(exactBlocksGif, 'image/gif').width, 1);
+  const overBlocksGif = makeGif({ extensions: Array(MAX_GIF_BLOCKS - 1).fill(tinyComment) });
+  rejected(() => decodeImageBytes(overBlocksGif, 'image/gif'), 'INVALID_IMAGE_BYTES');
+
+  // One frame consumes 2 sub-block reads (data + terminator), so a comment with (MAX_GIF_SUBBLOCKS - 3) 1-byte sub-blocks + terminator hits exact cap.
+  const makeSubBlockPayload = (count) => {
+    const out = Buffer.alloc(2 + count * 2 + 1);
+    out[0] = 0x21; out[1] = 0xfe;
+    for (let i = 0; i < count; i++) { out[2 + i * 2] = 1; out[3 + i * 2] = 65; }
+    out[2 + count * 2] = 0;
+    return out;
+  };
+  const exactSubBlocksGif = makeGif({ extensions: [makeSubBlockPayload(MAX_GIF_SUBBLOCKS - 3)] });
+  assert.equal(decodeImageBytes(exactSubBlocksGif, 'image/gif').width, 1);
+  const overSubBlocksGif = makeGif({ extensions: [makeSubBlockPayload(MAX_GIF_SUBBLOCKS - 2)] });
+  rejected(() => decodeImageBytes(overSubBlocksGif, 'image/gif'), 'INVALID_IMAGE_BYTES');
+
+  // Oversized logical screen (413) and out-of-bounds sub-frame inside a 1x1 logical screen (400)
+  rejected(() => decodeImageDataUrl(url(makeGif({ width: 32769, height: 1 }), 'image/gif')), 'IMAGE_DIMENSIONS_TOO_LARGE', 413);
+  rejected(() => decodeImageDataUrl(url(makeGif({ width: 10000, height: 10000 }), 'image/gif')), 'IMAGE_DIMENSIONS_TOO_LARGE', 413);
+  rejected(() => decodeImageDataUrl(url(makeGif({ width: 1, height: 1, frames: [{ w: 32769, h: 1 }] }), 'image/gif')), 'INVALID_IMAGE_BYTES', 400);
+  rejected(() => decodeImageDataUrl(url(makeGif({ width: 1, height: 1, frames: [{ w: 10000, h: 10000 }] }), 'image/gif')), 'INVALID_IMAGE_BYTES', 400);
+
+  // Chat, Responses, native_search canonicalization + wire attachment name, and native_youtube rejection
+  assert.equal(NATIVE_ATTACHMENT_EXTENSIONS['image/gif'], 'gif');
+  const chatBody = normalizeChatRequest({
+    model: 'gemini-hydrogen',
+    native_search: true,
+    messages: [user([{ type: 'text', text: 'Identify this GIF' }, image(url(GIF_ANIM, 'image/gif'))])],
+  });
+  const chatPrompt = buildCanonicalPrompt(chatBody);
+  assert.equal(chatPrompt.images.length, 1);
+  assert.equal(chatPrompt.images[0].mimeType, 'image/gif');
+  assert.deepEqual(chatPrompt.images[0].data, GIF_ANIM);
+  assert.match(chatPrompt.messages[0].content, /Google Search[\s\S]*image-1\.gif/);
+
+  const respBody = normalizeResponsesRequest({
+    input: [{ role: 'user', content: [{ type: 'input_text', text: 'Check GIF' }, { type: 'input_image', image_url: url(GIF, 'image/gif') }] }],
+  });
+  assert.match(respBody.userPrompt, /image-1\.gif/);
+
+  const gifInitial = buildConsumerToolInitial({
+    userText: 'Identify this GIF',
+    images: [{ blobId: 'blob-gif-1', mimeType: 'image/gif' }],
+    allowNativeTools: true,
+    nativeToolMode: 'google',
+  });
+  const gifAtt = parse(field(field(field(field(gifInitial, 1000), 1001), 1), 1)).filter(x => x.number === 3);
+  assert.equal(gifAtt.length, 1);
+  assert.equal(field(field(gifAtt[0].payload, 1), 1).toString(), 'blob-gif-1');
+  assert.equal(field(field(gifAtt[0].payload, 1), 3).toString(), 'image/gif');
+  assert.equal(field(gifAtt[0].payload, 2).toString(), 'image-1.gif');
+
+  rejected(
+    () => normalizeChatRequest({
+      messages: [user([{ type: 'text', text: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }, image(url(GIF, 'image/gif'))])],
+      native_youtube: true,
+    }),
+    'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED',
+  );
 });

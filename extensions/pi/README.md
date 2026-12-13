@@ -70,11 +70,13 @@ Optional environment overrides if using your own OAuth desktop client:
 
 | Model ID | Display Name | Context Window | Max Output | Capabilities |
 | :--- | :--- | ---: | ---: | :--- |
-| `gemini-neon` | Gemini Neon | 512,000 | 16,384 | Text, static images (PNG/JPEG/WebP), tools, thinking (`minimal`–`xhigh`); `gemini-argon` temporarily aliases here |
-| `gemini-carbon` | Gemini Carbon | 512,000 | 16,384 | Gemini 4 Carbon (eligible AI Pro / Ultra accounts); text, static images (PNG/JPEG/WebP), tools, thinking (`minimal`–`xhigh`); 512,000 is Neon's advisory value (not needle-tested for Carbon) |
-| `gemini-hydrogen` | Gemini Hydrogen | 512,000 | 16,384 | Text, static images (PNG/JPEG/WebP), tools, thinking (`minimal`–`xhigh`) |
-| `gemini-flash-lite` | Gemini Flash Lite | 128,000 | 8,192 | Text, static images (PNG/JPEG/WebP), tools, thinking (`minimal`–`xhigh`) |
-| `gemini-auto` | Gemini Auto | 128,000 | 8,192 | Smart Model Selection for Free & paid Google accounts (text, static images, tools) |
+| `gemini-neon` | Gemini Neon | 512,000 | 16,384 | Text, images (PNG/JPEG/WebP/GIF), tools, thinking (`minimal`–`xhigh`); `gemini-argon` temporarily aliases here |
+| `gemini-carbon` | Gemini Carbon | 512,000 | 16,384 | Gemini 4 Carbon (eligible AI Pro / Ultra accounts); text, images (PNG/JPEG/WebP/GIF), tools, thinking (`minimal`–`xhigh`); 512,000 is Neon's advisory value (not needle-tested for Carbon) |
+| `gemini-hydrogen` | Gemini Hydrogen | 512,000 | 16,384 | Text, images (PNG/JPEG/WebP/GIF), tools, thinking (`minimal`–`xhigh`) |
+| `gemini-flash-lite` | Gemini Flash Lite | 128,000 | 8,192 | Text, images (PNG/JPEG/WebP/GIF), tools, thinking (`minimal`–`xhigh`) |
+| `gemini-auto` | Gemini Auto | 128,000 | 8,192 | Smart Model Selection for Free & paid Google accounts (text, images (PNG/JPEG/WebP/GIF), tools) |
+
+> **Image Input Note**: PNG, JPEG, WebP (static), and GIF (`GIF87a`/`GIF89a`) are supported. GIFs are passed through unchanged (animated GIFs rely on upstream first-frame handling; APNG and animated WebP remain unsupported).
 
 > **Subscription Tier Detection**: `/login gemini-app` automatically detects your account's Google AI subscription tier via `GetUserStatus`. **Free** accounts filter to `gemini-auto`, **AI Plus** accounts expose `gemini-hydrogen`, `gemini-flash-lite`, and `gemini-auto` (hiding `gemini-neon` and `gemini-carbon`), and **AI Pro** / **AI Ultra** accounts expose all models (Carbon access on Pro is account-dependent). Run `/gemini-quota` anytime to inspect your tier and rolling usage windows.
 >

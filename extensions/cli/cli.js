@@ -54,7 +54,7 @@ function readCliVersion() {
       // Try fallback manifest path.
     }
   }
-  return '0.1.9';
+  return '0.1.10';
 }
 
 export const CLI_VERSION = readCliVersion();
@@ -80,7 +80,7 @@ Options for \`ask\`:
       --system-file <path> Read system instructions from a local file (max 512 KiB)
   -t, --thinking <level>   0..2 or off|none|minimal|low|medium|high|xhigh (default: 2)
   -f, --file <path>        Attach local UTF-8 text file(s) to prompt (repeatable, max 16)
-  -i, --image <path|url>   Attach local PNG/JPEG/WebP image or data: URL (repeatable, max 16)
+  -i, --image <path|url>   Attach local PNG/JPEG/WebP/GIF image or data: URL (repeatable, max 16)
       --schema <path|json> Enforce validated JSON Schema Structured Output (file path or JSON)
       --tools <list>       Enable read-only workspace harness loop: readonly or read,grep,find,ls
       --cwd <dir>          Workspace root directory for --tools (default: current directory)

@@ -2,6 +2,14 @@
 
 Release notes for Gemini App2API.
 
+## 1.14.3 — 2026-12-13
+
+### Native `image/gif` Pass-Through with Bounded GIF87a/GIF89a Structural Validation (Fixes #28) (`pi-gemini-app@0.1.25`, `openclaw-gemini-app@0.1.21`, `opencode-gemini-app@0.1.17`, `mcp-gemini-app@0.1.16`, `gemini-app-cli@0.1.10`)
+- **Native `image/gif` Pass-Through Across Gateway & All Extensions (Fixes #28)** (`native-wire/robin-current.mjs`, `src/image-input.mjs`, `src/gateway/image-download.mjs`, `src/gateway/mcp-core.mjs`, `extensions/pi/transcript.js`, `extensions/mcp/tools.js`, `extensions/cli/cli.js`, `docs/API_SUPPORT.md`, `docs/LOCKS_AND_LIMITS.md`, `extensions/*/README.md`, tests):
+  - Added `'image/gif': 'gif'` to `NATIVE_ATTACHMENT_EXTENSIONS` and derived a shared single-source-of-truth `SUPPORTED_IMAGE_MIMES` list used by inline `data:image/...;base64,...` decoding, opt-in remote image downloading (`Accept` + `Content-Type`), and Pi/OpenClaw transcript validation, while adding `GIF87a`/`GIF89a` magic-byte and `.gif` detection in MCP and CLI local file loading.
+  - Added zero-dependency, bounded `GIF87a`/`GIF89a` structural validation in `src/image-input.mjs` without LZW pixel decoding, PNG transcoding, or frame stitching: enforces header, Logical Screen Descriptor, Global/Local Color Table bounds, per-frame containment (`left + imgW <= width`, `top + imgH <= height`), LZW minimum code size (`2..8`), fixed 4-byte Graphic Control Extension (`0xF9`) structure, `MAX_GIF_BLOCKS` (`16,384`) / `MAX_GIF_SUBBLOCKS` (`262,144`) DoS caps, non-empty frame count, exact `0x3B` trailer with zero trailing smuggled bytes, and the existing `20 MiB` / `32,768 px` / `40,000,000` pixel limits.
+  - Passes static and animated GIFs unchanged through Chat `image_url`, Responses `input_image`, `native_search: true`, parallel HTTP/2 `bard-storage` uploads, and per-account `blobId` caching (animated GIFs rely on upstream Google native first-frame handling; APNG, animated WebP, SVG, and `native_youtube: true` attachments remain strictly rejected).
+
 ## 1.14.2 — 2026-12-10
 
 ### Google AI Plus `gemini-neon` Plan-Gating Alignment, Confirmed `GetUserStatus` Provenance in Extensions, and `gemini-hydrogen` Search Default (`pi-gemini-app@0.1.24`, `openclaw-gemini-app@0.1.20`, `opencode-gemini-app@0.1.16`, `mcp-gemini-app@0.1.15`, `gemini-app-cli@0.1.9`)

@@ -100,7 +100,7 @@ test('empty batch avoids token/network work; invalid count, size, MIME and pre-a
   let connects = 0; const connect = () => { connects++; throw Error(); };
   assert.deepEqual(await uploadNativeImages('', [], {}, { connect }), []); assert.equal(connects, 0);
   await code(uploadNativeImages(TOKEN, Array(MAX_IMAGES + 1).fill(images[0]), {}, { connect }), 'INVALID_RESPONSE');
-  await code(uploadNativeImages(TOKEN, [{ mimeType: 'image/gif', data: Buffer.from('x') }], {}, { connect }), 'INVALID_RESPONSE');
+  await code(uploadNativeImages(TOKEN, [{ mimeType: 'image/svg+xml', data: Buffer.from('x') }], {}, { connect }), 'INVALID_RESPONSE');
   await code(uploadNativeImages(TOKEN, [{ mimeType: 'image/png', data: Buffer.alloc(MAX_IMAGE_BYTES + 1) }], {}, { connect }), 'INVALID_RESPONSE');
   for (const token of ['has space', 'has\ttab', 'x'.repeat(65537)]) await code(uploadNativeImages(token, images.slice(0, 1), {}, { connect }), 'INVALID_RESPONSE');
   await code(uploadNativeImages(TOKEN, images.slice(0, 1), { timeoutMs: 0.5 }, { connect }), 'INVALID_RESPONSE');
@@ -110,6 +110,10 @@ test('empty batch avoids token/network work; invalid count, size, MIME and pre-a
   const exact = harness();
   await uploadNativeImages(TOKEN, [{ mimeType: 'image/webp', data: Buffer.alloc(2 * 1024 * 1024) }], {}, { connect: exact.connect });
   assert.equal(exact.calls.length, 2);
+  const gifUpload = harness();
+  const gifResult = await uploadNativeImages(TOKEN, [{ mimeType: 'image/gif', data: Buffer.from('GIF89a') }], {}, { connect: gifUpload.connect });
+  assert.equal(gifResult[0].mimeType, 'image/gif');
+  assert.equal(gifUpload.calls[0].headers['x-goog-upload-content-type'], 'image/gif');
 });
 
 test('rejects unsafe locations, missing URL, redirects and bad statuses without a PUT', async t => {

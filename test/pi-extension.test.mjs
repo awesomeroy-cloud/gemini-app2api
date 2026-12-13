@@ -562,9 +562,10 @@ test('image budget keeps large E2E screenshot batches and degrades >256-image, >
         role: 'user',
         content: [
           { type: 'image', data: VALID_PNG_BASE64, mimeType: 'image/png' }, // 257th newest -> degraded
-          { type: 'image', data: 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', mimeType: 'image/gif' }, // unsupported -> degraded
+          { type: 'image', data: 'PHN2Zy8+', mimeType: 'image/svg+xml' }, // unsupported -> degraded
           { type: 'image', data: oversizedBase64, mimeType: 'image/png' }, // >20MB -> degraded
-          ...Array.from({ length: 254 }, () => ({ type: 'image', data: VALID_PNG_BASE64, mimeType: 'image/png' })),
+          { type: 'image', data: 'R0lGODdhAQABAIEAAP8AAAAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw==', mimeType: 'image/gif' }, // supported GIF
+          ...Array.from({ length: 253 }, () => ({ type: 'image', data: VALID_PNG_BASE64, mimeType: 'image/png' })),
         ],
         timestamp: 1,
       },
@@ -584,10 +585,11 @@ test('image budget keeps large E2E screenshot batches and degrades >256-image, >
   assert.equal(msg1[0].type, 'text');
   assert.match(msg1[0].text, /256-image limit/);
   assert.equal(msg1[1].type, 'text');
-  assert.match(msg1[1].text, /unsupported format image\/gif/);
+  assert.match(msg1[1].text, /unsupported format image\/svg\+xml/);
   assert.equal(msg1[2].type, 'text');
   assert.match(msg1[2].text, /exceeded 20MB limit/);
   assert.equal(msg1[3].type, 'image_url');
+  assert.match(msg1[3].image_url.url, /^data:image\/gif;base64,/);
   assert.equal(msg1[256].type, 'image_url');
 
   const msg2 = payload.messages[1].content;

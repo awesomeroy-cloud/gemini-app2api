@@ -5,9 +5,10 @@ import {
   MAX_IMAGE_BYTES,
   MAX_TOTAL_IMAGE_BYTES,
   MAX_IMAGE_URL_BYTES,
+  SUPPORTED_IMAGE_MIMES,
 } from '../../src/image-input.mjs';
 
-const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const ALLOWED_IMAGE_MIMES = new Set(SUPPORTED_IMAGE_MIMES);
 
 function sanitizeText(value) {
   if (typeof value !== 'string') return '';

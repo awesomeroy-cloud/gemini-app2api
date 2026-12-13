@@ -58,7 +58,7 @@ gemini-app ask --tools readonly --cwd . --verbose "Trace how OAuth token refresh
 # Combine read-only workspace tools + validated JSON Schema output
 gemini-app ask --tools read,grep,find --cwd . --schema audit.schema.json --json "Audit error handling in src/"
 
-# Multimodal image inspection (up to 16 PNG/JPEG/WebP images)
+# Multimodal image inspection (up to 16 PNG/JPEG/WebP/GIF images; GIFs pass through unchanged with upstream first-frame handling)
 gemini-app ask -i screenshot.png "What is broken in this layout?"
 
 # Save output directly to a file (atomic, symlink/hard-link safe)

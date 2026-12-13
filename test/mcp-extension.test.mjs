@@ -40,6 +40,8 @@ function makeTinyPng() {
 
 const TINY_PNG = makeTinyPng();
 const TINY_PNG_URL = `data:image/png;base64,${TINY_PNG.toString('base64')}`;
+const TINY_GIF = Buffer.from('R0lGODdhAQABAIEAAP8AAAAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw==', 'base64');
+const TINY_GIF_URL = `data:image/gif;base64,${TINY_GIF.toString('base64')}`;
 
 test('MCP stdio server handles initialize, ping, tools/list, invalid JSON, unknown method, and cancellation', async () => {
   let aborted = false;
@@ -274,6 +276,19 @@ test('ask_gemini, gemini_search, and gemini_quota work in direct mode and free-t
   assert.equal(seenTurns[1].accessToken, 'tok-refreshed');
   assert.equal(seenTurns[1].opts.thinkingLevel, 1);
   assert.equal(seenTurns[1].opts.images.length, 2);
+
+  // 1b. ask_gemini accepts local .gif files (magic-byte detected) and inline data:image/gif URLs
+  const gifPath = path.join(tmpDir, 'sample.gif');
+  fs.writeFileSync(gifPath, TINY_GIF);
+  const gifAskRes = await handlers.callTool('ask_gemini', {
+    prompt: 'Inspect these GIFs',
+    images: [{ path: gifPath }, { url: TINY_GIF_URL }],
+  });
+  assert.equal(gifAskRes.isError, undefined, gifAskRes.content?.[0]?.text);
+  assert.deepEqual(
+    seenTurns.at(-1).opts.images.map((img) => img.mimeType),
+    ['image/gif', 'image/gif'],
+  );
 
   // 2. Symlinked image path is rejected safely
   const symRes = await handlers.callTool('ask_gemini', { prompt: 'x', images: [{ path: symImgPath }] });

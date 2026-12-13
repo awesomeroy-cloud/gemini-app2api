@@ -24,13 +24,13 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, models =
   const imageItemProperties = {
     url: {
       type: 'string',
-      description: 'Inline data:image/(png|jpeg|webp);base64,... URL.',
+      description: 'Inline data:image/(png|jpeg|webp|gif);base64,... URL.',
     },
     ...(allowLocalImagePaths
       ? {
           path: {
             type: 'string',
-            description: 'Local file path to a static PNG, JPEG, or WebP image (up to 20 MiB).',
+            description: 'Local file path to a PNG, JPEG, WebP, or GIF image (up to 20 MiB).',
           },
         }
       : {}),
@@ -72,8 +72,8 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, models =
             type: 'array',
             maxItems: MAX_MCP_TOOL_IMAGES,
             description: allowLocalImagePaths
-              ? 'Optional images (up to 16 static PNG/JPEG/WebP files or data:image/... URLs).'
-              : 'Optional inline images (up to 16 static PNG/JPEG/WebP data:image/... URLs).',
+              ? 'Optional images (up to 16 PNG/JPEG/WebP/GIF files or data:image/... URLs).'
+              : 'Optional inline images (up to 16 PNG/JPEG/WebP/GIF data:image/... URLs).',
             items: {
               type: 'object',
               additionalProperties: false,

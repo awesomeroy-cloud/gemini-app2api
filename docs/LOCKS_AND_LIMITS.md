@@ -56,7 +56,7 @@
 | 請求主體與 Prompt 大小 | 原始 HTTP JSON 預設上限 `128 MiB`（最高 `256 MiB`）；非圖片正規化資料與完整渲染 UTF-8 prompt 各上限 `4 MiB`（`native_search: true` 為 `16 KiB`）；最多 `1,024` 則訊息／input items | 超限回 `400` / `413`；另支援可選 `maxPromptBytes`（預設 `0` 關閉），啟用時按原始 UTF-8 HTTP body bytes 檢查並回 `413 PROMPT_SIZE_LIMIT` |
 | 模型建議 Context Metadata | `/v1/models` 為 `gemini-neon`、`gemini-carbon` 與 `gemini-hydrogen` 公布 `context_window: 512000` | 屬客戶端建議預算（非閘道硬性上限或計費 token 數）；`gemini-carbon` 沿用 Neon 嘅建議值，未對 Carbon 做過大海撈針測試 |
 | 函數工具（Function Tools） | 最多 `256` 個工具宣告（含 Responses `type: "namespace"` 純函數分組；合計宣告上限 `512 KiB`、`16,384` 個 JSON 節點）、單一工具參數 Schema 或單次呼叫參數上限 `256 KiB` / `4,096` 節點、單輪最多 `32` 個呼叫、語義 Schema 深度 `16` | 超出宣告邊界回 `400 TOOL_SIZE_LIMIT` 並於 `error.param` 標明超限維度（`tools.count` / `tools.bytes` / `tools.nodes` / `tools.depth`）；輸出不符則於交付前明確拒絕 |
-| 靜態圖片輸入 | 安全護欄：整份重播請求最多 `256` 張圖片、單張解碼上限 `20 MiB`、合計 `256 MiB`、單邊 `32,768 px`、總像素 `4,000 萬`；僅限靜態 PNG / JPEG / WebP；單條 HTTP/2 連線並行上載（`concurrency = 8`）搭配同帳號純記憶體 `blobId` LRU 快取（TTL `15 分鐘`，不落磁碟、不跨帳號） | 格式／大小／動畫圖片直接拒絕；公開遠端圖片 URL 預設關閉（未開啟回 `403 REMOTE_IMAGES_DISABLED`）；快取 `blobId` 若於首幀前失效則自動清快取重傳一次 |
+| 圖片輸入 | 安全護欄：整份重播請求最多 `256` 張圖片、單張解碼上限 `20 MiB`、合計 `256 MiB`、單邊 `32,768 px`、總像素 `4,000 萬`；支援靜態 PNG / JPEG / WebP 與原生透傳 GIF（GIF87a / GIF89a 結構驗證，不解碼像素；動態 GIF 由上游按首幀處理）；單條 HTTP/2 連線並行上載（`concurrency = 8`）搭配同帳號純記憶體 `blobId` LRU 快取（TTL `15 分鐘`，不落磁碟、不跨帳號） | 格式不符／超限／APNG／動態 WebP 直接拒絕；公開遠端圖片 URL 預設關閉（未開啟回 `403 REMOTE_IMAGES_DISABLED`）；快取 `blobId` 若於首幀前失效則自動清快取重傳一次 |
 | 原生 HTTP/2 接收緩衝 | 單一 frame `1 MiB`、未讀佇列 `8 MiB`、單輪最多 `4,096` frames、累計 `256 MiB` | `502 NATIVE_RECEIVE_LIMIT` / `NATIVE_RESPONSE_LIMIT`，絕不釋出未驗證殘缺結構 |
 | 管理台設定 `PATCH` | 請求主體上限 `4,096 bytes`；未知欄位或超範圍數值拒絕；`continuation: true` 回 `UNSUPPORTED_CONTINUATION` | `400` / `413` |
 

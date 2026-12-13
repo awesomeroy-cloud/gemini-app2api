@@ -299,3 +299,18 @@ test('bounded parallel remote downloads preserve order, enforce per-chunk shared
   );
   assert.equal(openedOnInvalidBatch, 0);
 });
+
+test('remote image/gif download advertises image/gif Accept header and validates GIF structure', async t => {
+  const GIF = Buffer.from('R0lGODlhBAAEAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAABAAEAAAICQABCBxIsCCAgAAh+QQBCgADACwCAAIAAgACAIEA/wD/AAAAAP8AAAAIBwABDBggICAAOw==', 'base64');
+  let body = GIF;
+  const h = await harness(t, (_req, res) => {
+    res.writeHead(200, { 'content-type': 'image/gif', 'content-length': body.length });
+    res.end(body);
+  });
+  const ok = await downloadRemoteImages([{ url: 'https://images.example.com/a.gif' }], {}, h);
+  assert.deepEqual(ok, [decodeImageBytes(GIF, 'image/gif')]);
+  assert.match(h.seen[0].options.headers.accept, /\bimage\/gif\b/);
+
+  body = Buffer.from('GIF89a-broken');
+  await rejected(downloadRemoteImages([{ url: 'https://images.example.com/bad.gif' }], {}, h), 'INVALID_IMAGE_BYTES', 400);
+});
