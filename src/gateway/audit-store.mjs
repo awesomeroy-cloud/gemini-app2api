@@ -824,18 +824,18 @@ export class AuditStore {
 
     const status = String(query.status || "").trim().toLowerCase();
     if (status) {
-      if (status === "ok") where.push("status >= 200 AND status < 300 AND finish_reason != 'incomplete' AND issue = ''");
+      if (status === "ok") where.push("status >= 200 AND status < 300 AND ((finish_reason != 'incomplete' AND issue = '') OR issue = 'NATIVE_TURN_TIMEOUT')");
       else if (status === "2xx") where.push("status >= 200 AND status < 300");
-      else if (status === "incomplete" || status === "warn" || status === "warning") where.push("status >= 200 AND status < 300 AND (finish_reason = 'incomplete' OR issue != '' OR failed = 1)");
+      else if (status === "incomplete" || status === "warn" || status === "warning") where.push("status >= 200 AND status < 300 AND issue != 'NATIVE_TURN_TIMEOUT' AND (finish_reason = 'incomplete' OR issue != '' OR failed = 1)");
       else if (status === "4xx") where.push("status >= 400 AND status < 500");
       else if (status === "5xx") where.push("status >= 500");
-      else if (status === "failed" || status === "err" || status === "error") where.push("(status >= 400 OR (failed = 1 AND finish_reason != 'incomplete'))");
+      else if (status === "failed" || status === "err" || status === "error") where.push("(status >= 400 OR (failed = 1 AND (status < 200 OR status >= 300)))");
       else if (/^\d{3}$/.test(status)) { where.push("status = ?"); args.push(Number(status)); }
     }
     const issue = String(query.issue || "").trim();
     if (issue) {
-      if (issue === "any") where.push("issue != ''");
-      else if (issue === "none") where.push("issue = ''");
+      if (issue === "any") where.push("issue != '' AND NOT (status >= 200 AND status < 300 AND issue = 'NATIVE_TURN_TIMEOUT')");
+      else if (issue === "none") where.push("(issue = '' OR (status >= 200 AND status < 300 AND issue = 'NATIVE_TURN_TIMEOUT'))");
       else { where.push("issue = ?"); args.push(issue); }
     }
     const model = String(query.model || "").trim();

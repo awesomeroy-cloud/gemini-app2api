@@ -1063,7 +1063,8 @@ export function createGateway({
           cachedPromptChars,
         });
         const cachedTokens = usage.prompt_tokens_details?.cached_tokens ?? 0;
-        const finishReason = status >= 400 ? "error" : outputIncomplete ? "incomplete" : capturedToolCalls.length ? "tool_calls" : "stop";
+        const isSoftIdleTimeout = status >= 200 && status < 300 && errorCode === "NATIVE_TURN_TIMEOUT";
+        const finishReason = status >= 400 ? "error" : (outputIncomplete && !isSoftIdleTimeout) ? "incomplete" : capturedToolCalls.length ? "tool_calls" : "stop";
         let resHeaders = null;
         try { resHeaders = res.getHeaders?.() ?? null; } catch {}
         const proxyUrl = resolveOutboundProxy(NATIVE_ORIGIN);
@@ -1081,7 +1082,7 @@ export function createGateway({
           servedModel,
           stream: outputStreaming,
           status,
-          failed: status >= 400 || (Boolean(errorCode) && !outputIncomplete),
+          failed: status >= 400 || (Boolean(errorCode) && !outputIncomplete && !isSoftIdleTimeout),
           ttfbMs,
           firstDataMs,
           totalMs,
@@ -1095,15 +1096,15 @@ export function createGateway({
           thinkingLevel: resolvedThinkingLevel,
           account: accountLabel,
           keyFp: owner || "",
-          issue: errorCode || (outputIncomplete ? "incomplete" : ""),
+          issue: isSoftIdleTimeout ? "" : (errorCode || (outputIncomplete ? "incomplete" : "")),
           finishReason,
           userAgent: req.headers?.["user-agent"] || "",
           requestBody: body,
           reply: capturedReply,
           renderedPrompt: capturedRenderedPrompt,
           toolCalls: capturedToolCalls,
-          error: capturedError || (nativeEvidence && status >= 400 ? { nativeEvidence } : null),
-          errorCode,
+          error: isSoftIdleTimeout ? null : (capturedError || (nativeEvidence && status >= 400 ? { nativeEvidence } : null)),
+          errorCode: isSoftIdleTimeout ? null : errorCode,
           params: {
             thinking_level: canonical.thinking_level,
             reasoning_effort: canonical.reasoning_effort ?? canonical.reasoning?.effort ?? null,
@@ -1123,7 +1124,8 @@ export function createGateway({
             ...(timings ? { timings } : {}),
             ...(cancellationSource ? { cancellationSource } : {}),
             providerAttempts,
-            ...(outputIncomplete ? { outputIncomplete: true } : {}),
+            ...(outputIncomplete && !isSoftIdleTimeout ? { outputIncomplete: true } : {}),
+            ...(isSoftIdleTimeout ? { softIdleTimeout: true } : {}),
             ...(idleStallKind ? { idleStall: idleStallKind } : {}),
             ...(nativeResponseRevisions !== null ? { nativeResponseRevisions } : {}),
           },

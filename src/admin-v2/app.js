@@ -2158,7 +2158,9 @@ function renderAuditDrawer() {
     );
   }
 
-  const isHardFailed = Number(d.status) >= 400 || (Boolean(d.failed) && d.finish_reason !== 'incomplete' && (Number(d.status) < 200 || Number(d.status) >= 300));
+  const dStatusNum = Number(d.status);
+  const isSoftIdleTimeoutDetail = dStatusNum >= 200 && dStatusNum < 300 && d.issue === 'NATIVE_TURN_TIMEOUT';
+  const isHardFailed = dStatusNum >= 400 || (Boolean(d.failed) && d.finish_reason !== 'incomplete' && (dStatusNum < 200 || dStatusNum >= 300));
   const errNoticeTone = isHardFailed ? 'rose' : 'amber';
   const errNoticeSuffix = parsedParams.idleStall === 'post_tool'
     ? L(' — post-tool idle close (delivered with HTTP 200)', ' — 工具呼叫完成後上游閒置收口（已以 HTTP 200 交付）', ' — 工具调用完成后上游空闲收口（已以 HTTP 200 交付）')
@@ -2189,12 +2191,12 @@ function renderAuditDrawer() {
         ['Tokens (P/O/Total)', `${num(d.prompt_tokens)}${finite(parsedParams.cachedTokens) && parsedParams.cachedTokens > 0 ? ` (${num(parsedParams.cachedTokens)} cached)` : ''} / ${num(d.output_tokens)} / ${num(d.total_tokens)}`],
         ['Attempts / Frames / Chunks', `${num(d.attempts)} / ${num(d.frames)} / ${num(d.chunks)}`],
         ['Thinking / Tools', `${finite(d.thinking_level) && d.thinking_level >= 0 ? d.thinking_level : '-'} / ${num(d.tool_call_count)}`],
-        ['Issue / Finish', `${d.issue || '-'} / ${d.finish_reason || '-'}`],
+        ['Issue / Finish', `${isSoftIdleTimeoutDetail ? '-' : (d.issue || '-')} / ${isSoftIdleTimeoutDetail ? (d.tool_call_count > 0 ? 'tool_calls' : 'stop') : (d.finish_reason || '-')}`],
         ['Cache / Session', `${parsedParams.prefixCache || '-'} / ${parsedParams.sessionSource || '-'}`],
         ['Resp ID / Key FP', `${d.req_id || '-'} / ${d.key_fp || '-'}`],
         ['User-Agent', d.user_agent || '-'],
       ]),
-      errFormatted && notice(`${d.error_preview || d.issue || errFormatted}${errNoticeSuffix}`, errNoticeTone),
+      !isSoftIdleTimeoutDetail && errFormatted && notice(`${d.error_preview || d.issue || errFormatted}${errNoticeSuffix}`, errNoticeTone),
       tabBar,
       ...tabContent,
     ),
@@ -2270,11 +2272,14 @@ function auditsPage() {
         el('thead', {}, el('tr', {}, headers.map(h => el('th', { scope: 'col' }, h)))),
         el('tbody', {}, a.items.map(it => {
           const statusNum = Number(it.status);
-          const hardFailed = statusNum >= 400 || (Boolean(it.failed) && it.finish_reason !== 'incomplete' && (statusNum < 200 || statusNum >= 300));
-          const softWarn = !hardFailed && (it.finish_reason === 'incomplete' || Boolean(it.issue) || Boolean(it.failed));
+          const isSoftIdleTimeout = statusNum >= 200 && statusNum < 300 && it.issue === 'NATIVE_TURN_TIMEOUT';
+          const displayIssue = isSoftIdleTimeout ? '' : (it.issue || '');
+          const displayFinish = isSoftIdleTimeout ? (it.tool_call_count > 0 ? 'tool_calls' : 'stop') : (it.finish_reason || '');
+          const hardFailed = statusNum >= 400 || (Boolean(it.failed) && !isSoftIdleTimeout && it.finish_reason !== 'incomplete' && (statusNum < 200 || statusNum >= 300));
+          const softWarn = !hardFailed && !isSoftIdleTimeout && (it.finish_reason === 'incomplete' || Boolean(displayIssue) || Boolean(it.failed));
           const ok = statusNum >= 200 && statusNum < 300 && !hardFailed && !softWarn;
           const statusTone = hardFailed ? 'rose' : softWarn ? 'amber' : ok ? 'teal' : '';
-          const finishTone = it.finish_reason === 'incomplete' ? 'amber' : it.finish_reason === 'error' ? 'rose' : '';
+          const finishTone = displayFinish === 'incomplete' ? 'amber' : displayFinish === 'error' ? 'rose' : '';
           const modelLabel = it.served_model && it.served_model !== it.model ? `${it.model} → ${it.served_model}` : (it.model || '-');
           return el('tr', {
             'data-audit-id': String(it.id),
@@ -2285,9 +2290,9 @@ function auditsPage() {
             el('td', {}, el('span', { class: 'mono', style: 'white-space:nowrap' }, date(it.ts))),
             el('td', {}, el('div', { class: 'row', style: 'gap:5px;justify-content:flex-start;flex-wrap:nowrap' }, badge(it.method || 'POST'), el('span', { class: 'mono cell-trunc', title: it.path || '' }, it.path || '/'))),
             el('td', {}, el('span', { class: 'mono cell-trunc', title: modelLabel }, modelLabel)),
-            el('td', {}, el('div', { class: 'row', style: 'gap:4px;justify-content:flex-start;flex-wrap:nowrap' }, badge(String(it.status ?? 0), statusTone), it.finish_reason ? badge(it.finish_reason, finishTone) : null)),
+            el('td', {}, el('div', { class: 'row', style: 'gap:4px;justify-content:flex-start;flex-wrap:nowrap' }, badge(String(it.status ?? 0), statusTone), displayFinish ? badge(displayFinish, finishTone) : null)),
             el('td', {}, el('span', { class: 'mono cell-trunc', title: it.account || '-' }, it.account || '-')),
-            el('td', {}, it.issue ? badge(it.issue, hardFailed ? 'rose' : 'amber', false, { title: it.error_preview || it.issue }) : el('span', { class: 'muted' }, '-')),
+            el('td', {}, displayIssue ? badge(displayIssue, hardFailed ? 'rose' : 'amber', false, { title: it.error_preview || displayIssue }) : el('span', { class: 'muted' }, '-')),
             el('td', {}, el('span', { class: 'mono', style: 'white-space:nowrap' }, `${duration(it.ttfb_ms)} / ${duration(it.total_ms)}`)),
             el('td', {}, el('div', { class: 'row', style: 'gap:4px;justify-content:flex-end;flex-wrap:nowrap' }, el('span', { class: 'mono' }, `${num(it.prompt_tokens)} / ${num(it.output_tokens)}`), it.tool_call_count > 0 ? badge(`T:${it.tool_call_count}`) : null)),
           );
