@@ -18,7 +18,32 @@ const MAX_ERROR_BYTES = 64 * 1024;
 const PREVIEW_MAX_CHARS = 200;
 const DEFAULT_RETENTION_DAYS = 30;
 const MAX_ROWS = 10000;
+const DEFAULT_MAX_MEDIA_BYTES = 200 * 1024 * 1024;
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+
+const MIME_TO_EXT = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
+const EXT_TO_MIME = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  gif: "image/gif",
+};
+
+function parseMaxMediaBytes(overrideBytes) {
+  if (Number.isFinite(overrideBytes) && overrideBytes >= 0) return Math.floor(overrideBytes);
+  const rawMb = process.env.GATEWAY_AUDIT_MEDIA_MAX_MB;
+  if (typeof rawMb === "string" && rawMb.trim() !== "") {
+    const mb = Number(rawMb.trim());
+    if (Number.isFinite(mb) && mb >= 0) return Math.min(2048, Math.floor(mb)) * 1024 * 1024;
+  }
+  return DEFAULT_MAX_MEDIA_BYTES;
+}
 
 const DATA_URI_RE = /data:((?:image|audio|video)\/[a-zA-Z0-9.+_-]+)(?:;[a-zA-Z0-9=_-]+)*;base64,[A-Za-z0-9+/=_\r\n-]+/g;
 const SENSITIVE_HEADERS = new Set(["authorization", "cookie", "set-cookie", "x-csrf-token", "x-api-key", "proxy-authorization"]);
@@ -405,15 +430,18 @@ export function extractClientIp(req) {
 }
 
 export class AuditStore {
-  constructor(directory, { retentionDays, maxRows = MAX_ROWS, enabled } = {}) {
+  constructor(directory, { retentionDays, maxRows = MAX_ROWS, maxMediaBytes, enabled } = {}) {
     this.enabled = typeof enabled === "boolean" ? enabled : parseAuditEnabled(retentionDays);
     const parsedRetention = Number(retentionDays ?? process.env.GATEWAY_AUDIT_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS);
     this.retentionDays = !this.enabled
       ? 0
       : (Number.isFinite(parsedRetention) && parsedRetention > 0 ? Math.min(365, Math.floor(parsedRetention)) : DEFAULT_RETENTION_DAYS);
     this.maxRows = maxRows;
+    this.maxMediaBytes = parseMaxMediaBytes(maxMediaBytes);
     this.directory = directory;
     this.dbPath = directory ? path.join(directory, "audit.db") : ":memory:";
+    this.mediaDir = directory ? path.join(directory, "audit-media") : null;
+    this._memMedia = directory ? null : new Map();
     this.db = null;
     this._stmts = null;
     this._openWarned = false;
@@ -537,7 +565,7 @@ export class AuditStore {
       try { errJson = entry.error ? (typeof entry.error === "string" ? entry.error : JSON.stringify(entry.error)) : ""; } catch { errJson = ""; }
       const errCap = truncateUtf8(errJson, MAX_ERROR_BYTES);
       let paramsJson = "";
-      try { paramsJson = entry.params ? JSON.stringify(entry.params) : ""; } catch { paramsJson = ""; }
+      try { paramsJson = entry.params ? stringifySanitizedBody(entry.params) : ""; } catch { paramsJson = ""; }
       let headersJson = "";
       try { headersJson = entry.reqHeaders ? JSON.stringify(sanitizeHeaders(entry.reqHeaders)) : ""; } catch { headersJson = ""; }
       let resHeadersJson = "";
@@ -605,6 +633,9 @@ export class AuditStore {
           resHeadersCap.text, renderedPromptCap.text, annotationsCap.text, failoverChainCap.text, nativeEvidenceCap.text,
         );
         this.db.exec("COMMIT");
+        if (entry.media && Buffer.isBuffer(entry.media.data) && entry.media.data.length > 0) {
+          this.saveMedia(id, entry.media);
+        }
         return id;
       } catch (innerErr) {
         try { this.db.exec("ROLLBACK"); } catch {}
@@ -624,8 +655,150 @@ export class AuditStore {
     return total;
   }
 
+  _listMediaFiles() {
+    if (!this.mediaDir) return [];
+    try {
+      const entries = fs.readdirSync(this.mediaDir);
+      const out = [];
+      for (const name of entries) {
+        const m = /^(\d+)\.(jpg|jpeg|png|webp|gif)$/.exec(name);
+        if (!m) continue;
+        const full = path.join(this.mediaDir, name);
+        try {
+          const st = fs.statSync(full);
+          if (st.isFile()) out.push({ id: Number(m[1]), ext: m[2], mimeType: EXT_TO_MIME[m[2]], filePath: full, size: st.size });
+        } catch {}
+      }
+      out.sort((a, b) => a.id - b.id);
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  mediaSizeBytes() {
+    if (this._memMedia) {
+      let total = 0;
+      for (const item of this._memMedia.values()) total += item.data.length;
+      return total;
+    }
+    let total = 0;
+    for (const item of this._listMediaFiles()) total += item.size;
+    return total;
+  }
+
+  saveMedia(id, { data, mimeType } = {}) {
+    if (!this.enabled || this.maxMediaBytes <= 0) return false;
+    const numId = Number(id);
+    if (!Number.isInteger(numId) || numId <= 0) return false;
+    if (!Buffer.isBuffer(data) || !data.length || data.length > this.maxMediaBytes) return false;
+    const mime = String(mimeType || "").split(";")[0].trim().toLowerCase();
+    const ext = MIME_TO_EXT[mime];
+    if (!ext) return false;
+    if (this._memMedia) {
+      this._memMedia.set(numId, { data: Buffer.from(data), mimeType: mime, ext });
+      this._enforceMediaBudget();
+      return true;
+    }
+    if (!this.mediaDir) return false;
+    try {
+      fs.mkdirSync(this.mediaDir, { recursive: true, mode: 0o700 });
+      const target = path.join(this.mediaDir, `${numId}.${ext}`);
+      fs.writeFileSync(target, data, { mode: 0o600 });
+      try { fs.chmodSync(target, 0o600); } catch {}
+      this._enforceMediaBudget();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  hasMedia(id) {
+    const numId = Number(id);
+    if (!Number.isInteger(numId) || numId <= 0) return false;
+    if (this._memMedia) return this._memMedia.has(numId);
+    if (!this.mediaDir) return false;
+    for (const ext of ["jpg", "png", "webp", "gif", "jpeg"]) {
+      if (fs.existsSync(path.join(this.mediaDir, `${numId}.${ext}`))) return true;
+    }
+    return false;
+  }
+
+  getMedia(id) {
+    const numId = Number(id);
+    if (!Number.isInteger(numId) || numId <= 0) return null;
+    if (this._memMedia) {
+      const item = this._memMedia.get(numId);
+      return item ? { data: item.data, mimeType: item.mimeType, ext: item.ext, size: item.data.length } : null;
+    }
+    if (!this.mediaDir) return null;
+    for (const ext of ["jpg", "png", "webp", "gif", "jpeg"]) {
+      const target = path.join(this.mediaDir, `${numId}.${ext}`);
+      try {
+        if (!fs.existsSync(target)) continue;
+        const data = fs.readFileSync(target);
+        return { data, mimeType: EXT_TO_MIME[ext], ext, size: data.length };
+      } catch {}
+    }
+    return null;
+  }
+
+  _removeMedia(id) {
+    const numId = Number(id);
+    if (!Number.isInteger(numId) || numId <= 0) return;
+    if (this._memMedia) { this._memMedia.delete(numId); return; }
+    if (!this.mediaDir) return;
+    for (const ext of ["jpg", "png", "webp", "gif", "jpeg"]) {
+      try { fs.unlinkSync(path.join(this.mediaDir, `${numId}.${ext}`)); } catch {}
+    }
+  }
+
+  _clearMedia() {
+    if (this._memMedia) { this._memMedia.clear(); return; }
+    for (const item of this._listMediaFiles()) {
+      try { fs.unlinkSync(item.filePath); } catch {}
+    }
+  }
+
+  _enforceMediaBudget() {
+    if (this.maxMediaBytes <= 0) return;
+    if (this._memMedia) {
+      const keys = [...this._memMedia.keys()].sort((a, b) => a - b);
+      let total = keys.reduce((sum, k) => sum + this._memMedia.get(k).data.length, 0);
+      for (const k of keys) {
+        if (total <= this.maxMediaBytes) break;
+        total -= this._memMedia.get(k).data.length;
+        this._memMedia.delete(k);
+      }
+      return;
+    }
+    const files = this._listMediaFiles();
+    let total = files.reduce((sum, f) => sum + f.size, 0);
+    for (const f of files) {
+      if (total <= this.maxMediaBytes) break;
+      try { fs.unlinkSync(f.filePath); total -= f.size; } catch {}
+    }
+  }
+
+  _pruneOrphanMedia() {
+    if (!this.db) return;
+    if (this._memMedia) {
+      for (const id of [...this._memMedia.keys()]) {
+        if (!this._stmts.getMeta.get(id)) this._memMedia.delete(id);
+      }
+      this._enforceMediaBudget();
+      return;
+    }
+    for (const f of this._listMediaFiles()) {
+      if (!this._stmts.getMeta.get(f.id)) {
+        try { fs.unlinkSync(f.filePath); } catch {}
+      }
+    }
+    this._enforceMediaBudget();
+  }
+
   facets() {
-    if (!this.db) return { enabled: this.enabled, models: [], accounts: [], issues: [], finishes: [], paths: [], total_count: 0, retention_days: this.retentionDays, size_bytes: 0 };
+    if (!this.db) return { enabled: this.enabled, models: [], accounts: [], issues: [], finishes: [], paths: [], total_count: 0, retention_days: this.retentionDays, size_bytes: 0, media_bytes: 0 };
     const distinct = (col) => this.db.prepare(`SELECT DISTINCT ${col} AS v FROM audit_meta WHERE ${col} != '' ORDER BY ${col}`).all().map((r) => r.v);
     const totalCount = this._stmts.countAll.get()?.c ?? 0;
     return {
@@ -638,6 +811,7 @@ export class AuditStore {
       total_count: Number(totalCount),
       retention_days: this.retentionDays,
       size_bytes: this.sizeBytes(),
+      media_bytes: this.mediaSizeBytes(),
     };
   }
 
@@ -728,7 +902,7 @@ export class AuditStore {
     const meta = this._stmts.getMeta.get(numId);
     if (!meta) return null;
     const body = this._stmts.getBody.get(numId) || {};
-    return { ...meta, ...body };
+    return { ...meta, ...body, has_media: this.hasMedia(numId) };
   }
 
   remove(id) {
@@ -740,6 +914,7 @@ export class AuditStore {
       this._stmts.deleteBody.run(numId);
       const res = this._stmts.deleteMeta.run(numId);
       this.db.exec("COMMIT");
+      this._removeMedia(numId);
       return Number(res.changes) > 0;
     } catch {
       try { this.db.exec("ROLLBACK"); } catch {}
@@ -754,6 +929,7 @@ export class AuditStore {
       this.db.prepare("DELETE FROM audit_body").run();
       const res = this.db.prepare("DELETE FROM audit_meta").run();
       this.db.exec("COMMIT");
+      this._clearMedia();
       try {
         this.db.exec("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
         this._chmodDbFiles();
@@ -781,6 +957,7 @@ export class AuditStore {
         deleted += Number(byCount.changes || 0);
       }
       this.db.exec("COMMIT");
+      this._pruneOrphanMedia();
       if (deleted > 0) {
         try { this.db.exec("PRAGMA wal_checkpoint(PASSIVE);"); } catch {}
       }

@@ -267,6 +267,7 @@ function safeError(error) {
     KEY_SECRET_UNAVAILABLE: L('This key was created in an earlier version that stored only a hash. Create a new key to enable copying.', '此金鑰由只儲存雜湊值的舊版建立。請建立新金鑰以支援隨時複製。'),
     KEY_NOT_FOUND: L('This API key is no longer active.', '此 API 金鑰已失效或已被撤銷。'),
     AUDIT_NOT_FOUND: L('This audit record no longer exists.', '此審計紀錄已不存在或已被清除。', '此审计记录已不存在或已被清除。'),
+    AUDIT_MEDIA_NOT_FOUND: L('No stored media file for this audit record.', '此審計紀錄沒有已保存的媒體檔案。', '此审计记录没有已保存的媒体文件。'),
     MCP_DISABLED: L('The MCP endpoint (POST /mcp) is disabled in Settings.', 'MCP 端點（POST /mcp）已在設定中停用。'),
     NATIVE_YOUTUBE_DISABLED: L('Native YouTube analysis (native_youtube) is disabled in Settings.', '原生 YouTube 影片分析（native_youtube）已在設定中停用。'),
     OAUTH_ACCOUNT_MISMATCH: L('Signed into a different Google account than the one selected. No account was modified; try again with the matching Google account.', '登入咗同所選目標唔同嘅 Google 帳戶，系統未作任何改動；請用對應嘅 Google 帳戶再試。', '登录了与所选目标不同的 Google 账号，系统未作任何改动；请使用对应的 Google 账号重试。'),
@@ -1945,6 +1946,8 @@ function extractAuditBlocks(d) {
             reqBlocks.push({ type: 'text', role, text });
           }
         }
+      } else if (typeof body.prompt === 'string' && body.prompt.trim()) {
+        reqBlocks.push({ type: 'text', role: 'user', text: body.prompt });
       }
       if (!reqBlocks.length && !systemPrompt) reqBlocks.push({ type: 'text', role: 'request', text: JSON.stringify(body, null, 2) });
     } catch {
@@ -2026,13 +2029,17 @@ function renderAuditDrawer() {
   const renderedPromptText = typeof d.rendered_prompt === 'string' ? d.rendered_prompt : '';
   let parsedParams = {};
   if (d.params) { try { parsedParams = JSON.parse(d.params) || {}; } catch {} }
+  const mcpCall = parsedParams.mcp && typeof parsedParams.mcp === 'object' ? parsedParams.mcp : null;
+  const mcpFormatted = mcpCall ? JSON.stringify(mcpCall, null, 2) : '';
+  const generatedImg = parsedParams.generatedImage && typeof parsedParams.generatedImage === 'object' ? parsedParams.generatedImage : null;
+  const hasMedia = Boolean(d.has_media);
   const citations = extractAuditCitations(d.annotations);
   const failoverChain = extractAuditFailoverChain(d.failover_chain);
 
   const tabBar = el('div', { class: 'audit-tabs', role: 'tablist' }, [
-    ['blocks', L(`Blocks (${resBlocks.length + reqBlocks.length})`, `內容塊 (${resBlocks.length + reqBlocks.length})`)],
-    ['tools', toolsFormatted ? 'MCP / Tools •' : 'MCP / Tools'],
-    ['raw', L('Raw', '原始報文')],
+    ['blocks', L(`Blocks (${resBlocks.length + reqBlocks.length + (hasMedia || generatedImg ? 1 : 0)})`, `內容塊 (${resBlocks.length + reqBlocks.length + (hasMedia || generatedImg ? 1 : 0)})`, `内容块 (${resBlocks.length + reqBlocks.length + (hasMedia || generatedImg ? 1 : 0)})`)],
+    ['tools', (mcpFormatted || toolsFormatted) ? 'MCP / Tools •' : 'MCP / Tools'],
+    ['raw', L('Raw', '原始報文', '原始报文')],
   ].map(([key, label]) => btn(label, () => { a.detailTab = key; renderAuditDrawer(); }, {
     role: 'tab', 'aria-selected': String(a.detailTab === key), class: 'compact',
   })));
@@ -2040,7 +2047,33 @@ function renderAuditDrawer() {
   const tabContent = [];
   if (a.detailTab === 'blocks') {
     const toggleGroup = (groupEl, open) => groupEl.querySelectorAll('details.chat-block').forEach(node => { node.open = open; });
-    const resGroup = el('div', { class: 'audit-blocks-group' }, ...(resBlocks.length ? resBlocks.map(auditBlockCard) : [el('p', { class: 'muted', style: 'font-size:12px' }, L('No response blocks extracted', '未提取到回應塊'))]));
+    const mediaCard = (hasMedia || generatedImg) ? (() => {
+      const mediaUrl = `/admin/api/audits/${encodeURIComponent(d.id)}/media`;
+      const metaParts = [];
+      if (generatedImg?.width && generatedImg?.height) metaParts.push(`${generatedImg.width}×${generatedImg.height}`);
+      if (generatedImg?.mimeType) metaParts.push(generatedImg.mimeType);
+      if (finite(generatedImg?.bytes) && generatedImg.bytes > 0) metaParts.push(humanBytes(generatedImg.bytes));
+      if (parsedParams.aspectRatio) metaParts.push(parsedParams.aspectRatio);
+      if (parsedParams.attribution) metaParts.push(parsedParams.attribution);
+      return el('div', { class: 'audit-media-card' },
+        hasMedia
+          ? el('a', { href: mediaUrl, target: '_blank', rel: 'noopener noreferrer', class: 'audit-media-link' },
+              el('img', { class: 'audit-media-img', src: mediaUrl, alt: L(`Generated image for audit #${d.id}`, `審計紀錄 #${d.id} 生成圖片`, `审计记录 #${d.id} 生成图片`), loading: 'lazy' }),
+            )
+          : el('div', { class: 'audit-media-missing muted' }, L('Image binary not stored for this record (older record or media storage disabled).', '此紀錄未保存圖片檔案（歷史紀錄或已停用媒體存儲）。', '此记录未保存图片文件（历史记录或已停用媒体存储）。')),
+        el('div', { class: 'audit-media-foot' },
+          el('span', { class: 'audit-media-meta mono' }, metaParts.join(' · ') || L('Generated image', '生成圖片', '生成图片')),
+          hasMedia && el('div', { class: 'audit-media-actions' },
+            el('a', { class: 'button compact quiet', href: mediaUrl, target: '_blank', rel: 'noopener noreferrer' }, L('Open', '新分頁檢視', '新标签查看')),
+            el('a', { class: 'button compact', href: `${mediaUrl}?download=1`, download: '' }, L('Download', '下載圖片', '下载图片')),
+          ),
+        ),
+      );
+    })() : null;
+    const resGroup = el('div', { class: 'audit-blocks-group' },
+      ...(mediaCard ? [mediaCard] : []),
+      ...(resBlocks.length ? resBlocks.map(auditBlockCard) : (!mediaCard ? [el('p', { class: 'muted', style: 'font-size:12px' }, L('No response blocks extracted', '未提取到回應塊'))] : [])),
+    );
     tabContent.push(
       el('div', { class: 'audit-section-head' },
         el('h3', { class: 'audit-subhead' }, L(`Response Blocks (${resBlocks.length})`, `回應內容塊 (${resBlocks.length})`)),
@@ -2104,8 +2137,9 @@ function renderAuditDrawer() {
       tabContent.push(auditBlockCard({ type: 'text', role: 'system', text: systemPrompt }));
     }
   } else if (a.detailTab === 'tools') {
+    if (mcpFormatted) tabContent.push(auditCodePanel(`mcp: ${mcpCall.tool || mcpCall.method || 'tools/call'}`, mcpFormatted));
     if (toolsFormatted) tabContent.push(auditCodePanel('tool_calls', toolsFormatted));
-    else tabContent.push(el('p', { class: 'muted', style: 'font-size:12px' }, L('No tool call metadata', '本次請求無工具呼叫數據')));
+    if (!mcpFormatted && !toolsFormatted) tabContent.push(el('p', { class: 'muted', style: 'font-size:12px' }, L('No MCP or tool call metadata', '本次請求無 MCP 或工具呼叫數據', '本次请求无 MCP 或工具调用数据')));
   } else {
     if (d.raw_truncated) {
       tabContent.push(notice(L(`Note: payload was truncated (${humanBytes(d.raw_bytes)})`, `注意：部分報文已被截斷存儲（raw_bytes=${humanBytes(d.raw_bytes)}）`), 'amber'));
@@ -2260,9 +2294,11 @@ function auditsPage() {
         })),
       ))
     : empty();
+  const mediaSub = finite(f.media_bytes) && f.media_bytes > 0 ? ` + media ${humanBytes(f.media_bytes)}` : '';
   const sub = L(
-    `${num(a.total)} matching · DB ${humanBytes(f.size_bytes)} · retention ${f.retention_days}d · click row to inspect`,
-    `符合 ${num(a.total)} 筆 · 資料庫 ${humanBytes(f.size_bytes)} · 保留 ${f.retention_days} 天 · 點擊列開啟右側抽屜`,
+    `${num(a.total)} matching · DB ${humanBytes(f.size_bytes)}${mediaSub} · retention ${f.retention_days}d · click row to inspect`,
+    `符合 ${num(a.total)} 筆 · 資料庫 ${humanBytes(f.size_bytes)}${mediaSub} · 保留 ${f.retention_days} 天 · 點擊列開啟右側抽屜`,
+    `符合 ${num(a.total)} 条 · 数据库 ${humanBytes(f.size_bytes)}${mediaSub} · 保留 ${f.retention_days} 天 · 点击行打开右侧抽屉`,
   );
   return [
     f.enabled === false && notice(L('Persistent audit logging is disabled (GATEWAY_AUDIT_ENABLED=0 or GATEWAY_AUDIT_RETENTION_DAYS=0).', '持久化審計日誌已停用（GATEWAY_AUDIT_ENABLED=0 或 GATEWAY_AUDIT_RETENTION_DAYS=0）。', '持久化审计日志已停用（GATEWAY_AUDIT_ENABLED=0 或 GATEWAY_AUDIT_RETENTION_DAYS=0）。'), 'amber'),

@@ -558,7 +558,7 @@ export function createGateway({
     req,
     res,
     body,
-    { owner, route, playground = false, mcp = false, accountTestId = null, canonical: preNormalized = null, identity: preIdentity = null, admissionGrant = null, continuationPlan: preContinuationPlan = null, onEnterExecute = null } = {},
+    { owner, route, playground = false, mcp = false, mcpContext = null, accountTestId = null, canonical: preNormalized = null, identity: preIdentity = null, admissionGrant = null, continuationPlan: preContinuationPlan = null, onEnterExecute = null } = {},
   ) {
     let grant = admissionGrant;
     const releaseGrant = () => {
@@ -1112,6 +1112,7 @@ export function createGateway({
             ...(capturedNativeYoutube ? { nativeYoutube: capturedNativeYoutube } : {}),
             stream: outputStreaming,
             route,
+            ...(mcpContext ? { mcp: mcpContext } : {}),
             sessionSource: identity.source,
             proxy: outboundProxy,
             ...(prefixCacheHeader ? { prefixCache: prefixCacheHeader } : {}),
@@ -1141,7 +1142,7 @@ export function createGateway({
     req,
     res,
     body,
-    { owner = "api", mcp = false, signal: outerSignal = null, normalized: preNormalized = null, onEnterExecute = null } = {},
+    { owner = "api", mcp = false, mcpContext = null, signal: outerSignal = null, normalized: preNormalized = null, onEnterExecute = null } = {},
   ) {
     if (closing) throw fault("SERVER_SHUTDOWN", 503);
     const settings = store.settings();
@@ -1309,6 +1310,7 @@ export function createGateway({
           errorCode,
           params: {
             route: "images",
+            ...(mcpContext ? { mcp: mcpContext } : {}),
             ...(normalized.aspectRatio ? { aspectRatio: normalized.aspectRatio } : {}),
             referenceImageCount: normalized.images.length,
             routingModel: normalized.modelSpec?.routingModel ?? null,
@@ -1318,6 +1320,7 @@ export function createGateway({
           },
           reqHeaders: req.headers,
           resHeaders,
+          media: firstImg?.data ? { data: firstImg.data, mimeType: firstImg.mimeType } : null,
         });
       } catch { /* Audit persistence must never fail or disrupt requests. */ }
       inFlightTasks.delete(inFlightPromise);
@@ -1752,6 +1755,21 @@ export function createGateway({
           auditEvent("audits.cleared", String(deleted));
           return json(res, { ok: true, deleted });
         }
+        const auditMedia = p.match(/^\/admin\/api\/audits\/(\d+)\/media$/);
+        if (auditMedia && req.method === "GET") {
+          const media = auditStore.getMedia(auditMedia[1]);
+          if (!media) throw fault("AUDIT_MEDIA_NOT_FOUND", 404);
+          const headers = {
+            "Content-Type": media.mimeType,
+            "Content-Length": String(media.data.length),
+            "Cache-Control": "private, max-age=3600",
+          };
+          if (url.searchParams.get("download") === "1") {
+            headers["Content-Disposition"] = `attachment; filename="audit-${auditMedia[1]}.${media.ext}"`;
+          }
+          res.writeHead(200, headers);
+          return res.end(media.data);
+        }
         const auditItem = p.match(/^\/admin\/api\/audits\/(\d+)$/);
         if (auditItem && req.method === "GET") {
           const record = auditStore.get(auditItem[1]);
@@ -2002,7 +2020,7 @@ export function createGateway({
             );
           }
         };
-        const runGatewayChatTool = async (chatPayload, signal) => {
+        const runGatewayChatTool = async (chatPayload, signal, mcpContext = null) => {
           const capture = createCaptureResponse();
           const onAbort = () => capture.destroy();
           signal?.addEventListener("abort", onAbort, { once: true });
@@ -2026,7 +2044,7 @@ export function createGateway({
                 maxWaitMs: store.settings().timeoutMs,
               });
             }
-            await execute(req, capture, payloadWithBytes, { owner, route: "chat", mcp: true, admissionGrant, onEnterExecute: () => { enteredExecute = true; } });
+            await execute(req, capture, payloadWithBytes, { owner, route: "chat", mcp: true, mcpContext, admissionGrant, onEnterExecute: () => { enteredExecute = true; } });
             admissionGrant = null;
           } finally {
             admissionGrant?.release();
@@ -2059,6 +2077,46 @@ export function createGateway({
             includeYoutube: store.settings().nativeYoutubeEnabled === true,
           }),
           async callTool(name, args, { signal }) {
+            const toolStartedAt = Date.now();
+            const mcpContext = {
+              method: "tools/call",
+              tool: name,
+              ...(rpcMessage?.id !== undefined ? { rpcId: rpcMessage.id } : {}),
+              ...(args && typeof args === "object" ? { args } : {}),
+            };
+            let toolAudited = false;
+            const recordStandaloneMcp = ({ status = 200, reply = "", error = null, errorCode = "" } = {}) => {
+              if (toolAudited) return;
+              toolAudited = true;
+              enteredExecute = true;
+              try {
+                const totalMs = Math.max(0, Date.now() - toolStartedAt);
+                auditStore.record({
+                  reqId: "req_" + crypto.randomUUID().replace(/-/g, ""),
+                  ts: toolStartedAt,
+                  clientIp: extractClientIp(req),
+                  method: req.method || "POST",
+                  path: "/mcp",
+                  model: "",
+                  stream: false,
+                  status,
+                  failed: status >= 400 || Boolean(errorCode),
+                  ttfbMs: totalMs,
+                  firstDataMs: totalMs,
+                  totalMs,
+                  keyFp: owner || "",
+                  issue: errorCode || "",
+                  finishReason: status >= 400 ? "error" : "stop",
+                  userAgent: req.headers?.["user-agent"] || "",
+                  requestBody: rpcMessage,
+                  reply,
+                  error,
+                  errorCode,
+                  params: { route: "mcp", mcp: mcpContext },
+                  reqHeaders: req.headers,
+                });
+              } catch {}
+            };
             try {
               if (name === "ask_gemini") {
                 assertMcpPromptLimit();
@@ -2066,7 +2124,8 @@ export function createGateway({
                 const chatPayload = normalizeAskGeminiArgs(args, {
                   allowedModels: protocol.NATIVE_MODELS,
                 });
-                const result = await runGatewayChatTool(chatPayload, signal);
+                toolAudited = true;
+                const result = await runGatewayChatTool(chatPayload, signal, mcpContext);
                 const text = result.content || "(empty response)";
                 if (result.incomplete) {
                   return {
@@ -2087,7 +2146,8 @@ export function createGateway({
                 assertMcpPromptLimit();
                 if (active >= store.settings().maxConcurrent && (!admission.enabled() || !admission.canAcceptMore(rawMcpBytes))) throw fault("GATEWAY_BUSY", 429);
                 const chatPayload = normalizeGeminiSearchArgs(args);
-                const result = await runGatewayChatTool(chatPayload, signal);
+                toolAudited = true;
+                const result = await runGatewayChatTool(chatPayload, signal, mcpContext);
                 const sourcesMd = formatMcpCitationsMarkdown(result.annotations);
                 const text = (result.content || "(empty response)") + sourcesMd;
                 if (result.incomplete) {
@@ -2113,7 +2173,8 @@ export function createGateway({
                 assertMcpPromptLimit();
                 if (active >= store.settings().maxConcurrent && (!admission.enabled() || !admission.canAcceptMore(rawMcpBytes))) throw fault("GATEWAY_BUSY", 429);
                 const chatPayload = normalizeGeminiYoutubeArgs(args);
-                const result = await runGatewayChatTool(chatPayload, signal);
+                toolAudited = true;
+                const result = await runGatewayChatTool(chatPayload, signal, mcpContext);
                 const text = result.content || "(empty response)";
                 if (result.incomplete) {
                   return {
@@ -2142,9 +2203,11 @@ export function createGateway({
                   maxPromptBytes,
                   maxReferenceImages: effectiveImageGenMaxRefs(settings),
                 });
+                toolAudited = true;
                 const result = await executeImageGeneration(req, res, null, {
                   owner,
                   mcp: true,
+                  mcpContext,
                   signal,
                   normalized,
                   onEnterExecute: () => { enteredExecute = true; },
@@ -2184,13 +2247,22 @@ export function createGateway({
                   overviewData: overview(),
                   accountsList: accounts.list(),
                 });
+                recordStandaloneMcp({ status: 200, reply: text });
                 return { content: [{ type: "text", text }] };
               }
+              recordStandaloneMcp({ status: 400, error: { code: "UNKNOWN_MCP_TOOL", message: `Unknown tool: ${name}` }, errorCode: "UNKNOWN_MCP_TOOL" });
               return { isError: true, content: [{ type: "text", text: `Unknown tool: ${name}` }] };
             } catch (err) {
               if (err?.code === "SERVER_SHUTDOWN") {
                 mcpShutdownError = err;
               }
+              const errStatus = Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599 ? err.status : 400;
+              const errCode = err?.code || "MCP_TOOL_FAILED";
+              recordStandaloneMcp({
+                status: errStatus,
+                error: { code: errCode, message: err?.publicMessage || err?.message || "Tool execution failed" },
+                errorCode: errCode,
+              });
               const code = err?.code ? `[${err.code}] ` : "";
               const msg = err?.publicMessage || err?.message || "Tool execution failed";
               return {
