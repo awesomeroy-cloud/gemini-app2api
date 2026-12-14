@@ -1754,16 +1754,20 @@ function renderSafeMarkdown(text) {
   if (str.length > 100000) return el('div', { class: 'text-prewrap' }, str);
   const root = el('div', { class: 'md-prose' });
   const lines = str.replace(/\r\n/g, '\n').split('\n');
+  const isBlockStart = (l) => /^`{3,}|^#{1,6}\s+\S|^\s*[-*]\s+/.test(l) || /^\s*\d+\.\s+/.test(l) || /^>\s?/.test(l);
   let i = 0;
   while (i < lines.length) {
+    const startIdx = i;
     const line = lines[i];
-    const fence = line.match(/^```([A-Za-z0-9_+-]*)\s*$/);
+    const fence = line.match(/^(`{3,})([^\n]*)$/);
     if (fence) {
-      const lang = fence[1] || 'text';
+      const fenceLen = fence[1].length;
+      const lang = fence[2].trim().split(/\s+/)[0] || 'text';
+      const closeRe = new RegExp(`^\`{${fenceLen},}\\s*$`);
       const codeLines = [];
       i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) { codeLines.push(lines[i]); i++; }
-      i++;
+      while (i < lines.length && !closeRe.test(lines[i])) { codeLines.push(lines[i]); i++; }
+      if (i < lines.length) i++;
       const codeText = codeLines.join('\n');
       root.append(el('div', { class: 'md-code-wrap' },
         el('div', { class: 'md-code-head' }, el('span', {}, lang), btn(t('copy'), () => copy(codeText), { class: 'compact quiet' })),
@@ -1771,8 +1775,8 @@ function renderSafeMarkdown(text) {
       ));
       continue;
     }
-    const h = line.match(/^(#{1,4})\s+(.+)$/);
-    if (h) { root.append(el(`h${h[1].length}`, {}, renderInlineMd(h[2]))); i++; continue; }
+    const h = line.match(/^(#{1,6})\s+(.+)$/);
+    if (h) { root.append(el(`h${Math.min(4, h[1].length)}`, {}, renderInlineMd(h[2]))); i++; continue; }
     if (/^\s*[-*]\s+/.test(line)) {
       const ul = el('ul', {});
       while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
@@ -1796,9 +1800,10 @@ function renderSafeMarkdown(text) {
     }
     if (!line.trim()) { i++; continue; }
     const pLines = [];
-    while (i < lines.length && lines[i].trim() && !/^```|^#{1,4}\s|^\s*[-*]\s+|^\s*\d+\.\s+|^>\s?/.test(lines[i])) {
+    while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) {
       pLines.push(lines[i]); i++;
     }
+    if (!pLines.length && i === startIdx) { pLines.push(lines[i]); i++; }
     root.append(el('p', {}, renderInlineMd(pLines.join('\n'))));
   }
   return root;
