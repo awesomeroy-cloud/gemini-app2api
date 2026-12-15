@@ -8,7 +8,6 @@ import { parse } from '../../native-wire/protobuf.mjs';
 import {
   decodeClientGenerateResponseFields,
   decodeGeneratedImagesDetailed,
-  GATEWAY_USER_AGENT,
 } from '../../native-wire/robin-current.mjs';
 import {
   decodeImageBytes,
@@ -19,7 +18,12 @@ import {
 import { PROMPT_MAX_BYTES } from '../openai-contract.mjs';
 import { fault } from './oauth-client-defaults.mjs';
 import { openDirectTurn as defaultOpenDirectTurn } from './native-transport.mjs';
-import { uploadNativeImages as defaultUploadNativeImages } from './image-upload.mjs';
+import { uploadNativeImages as defaultUploadNativeImages, resolveNativeImageAttachments } from './image-upload.mjs';
+import {
+  consumeNativeMediaTurn,
+  DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
+  DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
+} from './native-media-turn.mjs';
 import { fetchWithProxy } from './outbound-proxy.mjs';
 import { sanitizeUpstreamMessage } from './native-evidence.mjs';
 
@@ -93,6 +97,7 @@ export const IMAGE_GEN_MODEL_SPECS = Object.freeze({
 export const SUPPORTED_IMAGE_GEN_MODELS = Object.freeze(Object.keys(IMAGE_GEN_MODEL_SPECS));
 
 const GENERATED_IMAGE_PATH_RE = /^\/gg-dl\/[A-Za-z0-9_-]{16,1024}(?:=[A-Za-z0-9_-]{1,32})?$/;
+const GENERATED_THUMBNAIL_PATH_RE = /^\/(?:gg-dl|gg)\/[A-Za-z0-9_-]{16,1024}(?:=[A-Za-z0-9_-]{1,32})?$/;
 const ALLOWED_GENERATED_MIMES = new Set(SUPPORTED_IMAGE_MIMES);
 const IMAGE_PLACEHOLDER_RE = /https?:\/\/googleusercontent\.com\/(?:generated_image_content|image_generation_content)\/[^\s]+/gi;
 
@@ -112,6 +117,24 @@ function reject(code, message, status = 400, extra = null) {
   throw err;
 }
 
+function ensureCommittedError(err) {
+  if (err && typeof err === 'object') {
+    err.generationCommitted = true;
+    return err;
+  }
+  const wrapped = fault('NATIVE_TURN_FAILED', 502);
+  wrapped.publicMessage = 'Image generation failed after commit.';
+  wrapped.generationCommitted = true;
+  return wrapped;
+}
+
+const STALE_BLOB_REJECTION_CODES = new Set([
+  'NATIVE_HTTP_REJECTED',
+  'NATIVE_INVALID_STATUS',
+  'NATIVE_PRECONDITION_REQUIRED',
+  'NATIVE_TURN_FAILED',
+]);
+
 export function resolveImageGenModelSpec(rawModel = 'nano-banana', { allowAutoModel = false } = {}) {
   const supported = allowAutoModel
     ? SUPPORTED_IMAGE_GEN_MODELS
@@ -126,13 +149,13 @@ export function resolveImageGenModelSpec(rawModel = 'nano-banana', { allowAutoMo
   return IMAGE_GEN_MODEL_SPECS[key];
 }
 
-function normalizeReferenceImages(rawImages, maxReferenceImages) {
+export function normalizeReferenceImages(rawImages, maxReferenceImages, { mediaLabel = 'image editing' } = {}) {
   if (rawImages === undefined || rawImages === null) return [];
   if (!Array.isArray(rawImages)) {
     reject('INVALID_IMAGE_INPUT', '`images` must be an array of reference images.');
   }
   if (rawImages.length > maxReferenceImages) {
-    reject('IMAGE_COUNT_EXCEEDED', `At most ${maxReferenceImages} reference images are supported for image editing.`, 413);
+    reject('IMAGE_COUNT_EXCEEDED', `At most ${maxReferenceImages} reference images are supported for ${mediaLabel}.`, 413);
   }
   let totalBytes = 0;
   const decoded = [];
@@ -260,15 +283,16 @@ export function normalizeImageGenerationRequest(
   };
 }
 
-export function classifyNativeTurnEnd(endEvent, { signal } = {}) {
+export function classifyNativeTurnEnd(endEvent, { signal, mediaLabel = 'image' } = {}) {
+  const labelCap = mediaLabel.charAt(0).toUpperCase() + mediaLabel.slice(1);
   if (signal?.aborted) {
     const err = fault('REQUEST_CANCELLED', 499);
-    err.publicMessage = 'Image generation request was cancelled.';
+    err.publicMessage = `${labelCap} generation request was cancelled.`;
     return err;
   }
   if (!endEvent) {
     const err = fault('NATIVE_TURN_FAILED', 502);
-    err.publicMessage = 'Upstream Gemini image generation stream ended without a terminal status.';
+    err.publicMessage = `Upstream Gemini ${mediaLabel} generation stream ended without a terminal status.`;
     return err;
   }
   const { httpStatus, grpcStatus } = endEvent;
@@ -276,12 +300,12 @@ export function classifyNativeTurnEnd(endEvent, { signal } = {}) {
 
   if (httpStatus === 429 || grpcStatus === 8) {
     const err = fault('NATIVE_QUOTA_EXHAUSTED', 429);
-    err.publicMessage = 'Google Gemini image generation quota is temporarily exhausted.';
+    err.publicMessage = `Google Gemini ${mediaLabel} generation quota is temporarily exhausted.`;
     return err;
   }
   if (httpStatus === 401 || httpStatus === 403 || grpcStatus === 7 || grpcStatus === 16) {
     const err = fault('NATIVE_PERMISSION_OR_AUTH', 403);
-    err.publicMessage = 'Google rejected OAuth authorization for image generation.';
+    err.publicMessage = `Google rejected OAuth authorization for ${mediaLabel} generation.`;
     return err;
   }
   if (grpcStatus === 9) {
@@ -291,12 +315,12 @@ export function classifyNativeTurnEnd(endEvent, { signal } = {}) {
   }
   if (grpcStatus === 4) {
     const err = fault('NATIVE_TURN_TIMEOUT', 504);
-    err.publicMessage = 'Upstream Gemini image generation timed out (DEADLINE_EXCEEDED).';
+    err.publicMessage = `Upstream Gemini ${mediaLabel} generation timed out (DEADLINE_EXCEEDED).`;
     return err;
   }
   if (grpcStatus === 1) {
     const err = fault('REQUEST_CANCELLED', 499);
-    err.publicMessage = 'Upstream Gemini image generation was cancelled.';
+    err.publicMessage = `Upstream Gemini ${mediaLabel} generation was cancelled.`;
     return err;
   }
   if (httpStatus === 503 || grpcStatus === 14) {
@@ -305,11 +329,11 @@ export function classifyNativeTurnEnd(endEvent, { signal } = {}) {
     return err;
   }
   const err = fault('NATIVE_TURN_FAILED', 502);
-  err.publicMessage = `Upstream Gemini image generation turn failed (HTTP ${httpStatus ?? 'unknown'}, gRPC ${grpcStatus ?? 'unknown'}).`;
+  err.publicMessage = `Upstream Gemini ${mediaLabel} generation turn failed (HTTP ${httpStatus ?? 'unknown'}, gRPC ${grpcStatus ?? 'unknown'}).`;
   return err;
 }
 
-export function validateGeneratedImageUrl(rawUrl) {
+export function validateGeneratedImageUrl(rawUrl, { allowGgPath = false } = {}) {
   if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > 2048 || /[\s\x00-\x1f\x7f]/.test(rawUrl)) {
     reject('UNSAFE_GENERATED_IMAGE_URL', 'Upstream returned an invalid generated image URL.', 502);
   }
@@ -319,6 +343,7 @@ export function validateGeneratedImageUrl(rawUrl) {
   } catch {
     reject('UNSAFE_GENERATED_IMAGE_URL', 'Upstream returned an unparseable generated image URL.', 502);
   }
+  const pathRe = allowGgPath ? GENERATED_THUMBNAIL_PATH_RE : GENERATED_IMAGE_PATH_RE;
   if (
     parsed.protocol !== 'https:' ||
     parsed.hostname !== 'lh3.googleusercontent.com' ||
@@ -327,7 +352,7 @@ export function validateGeneratedImageUrl(rawUrl) {
     parsed.password !== '' ||
     parsed.search !== '' ||
     parsed.hash !== '' ||
-    !GENERATED_IMAGE_PATH_RE.test(parsed.pathname)
+    !pathRe.test(parsed.pathname)
   ) {
     reject('UNSAFE_GENERATED_IMAGE_URL', 'Upstream generated image URL failed strict Google origin verification.', 502);
   }
@@ -342,13 +367,14 @@ export async function downloadGeneratedImage(
     signal,
     timeoutMs = DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS,
     maxBytes = MAX_GENERATED_IMAGE_BYTES,
+    allowGgPath = false,
     fetchImpl = fetch,
   } = {},
 ) {
   if (typeof accessToken !== 'string' || !accessToken || /\s/.test(accessToken)) {
     reject('NATIVE_CREDENTIAL_REQUIRED', 'Missing OAuth access token for generated image download.', 503);
   }
-  const targetUrl = validateGeneratedImageUrl(rawUrl);
+  const targetUrl = validateGeneratedImageUrl(rawUrl, { allowGgPath });
   if (signal?.aborted) {
     reject('REQUEST_CANCELLED', 'Image download was cancelled.', 499);
   }
@@ -375,7 +401,6 @@ export async function downloadGeneratedImage(
         redirect: 'error',
         headers: {
           authorization: `Bearer ${accessToken}`,
-          'user-agent': GATEWAY_USER_AGENT,
           accept: SUPPORTED_IMAGE_MIMES.join(', '),
         },
         signal: controller.signal,
@@ -487,7 +512,7 @@ export async function downloadGeneratedImage(
   }
 }
 
-function extractClientGeneratePayload(frameBytes) {
+export function extractClientGeneratePayload(frameBytes) {
   let outer;
   try {
     outer = parse(frameBytes);
@@ -507,7 +532,7 @@ function extractClientGeneratePayload(frameBytes) {
   return { status: 'present', payload: inner.payload };
 }
 
-function extractModelDisplayName(fields) {
+export function extractModelDisplayName(fields) {
   const f = fields.find(item => item.number === 52 && item.wire === 2);
   if (!f || !f.payload.length) return null;
   try {
@@ -527,8 +552,14 @@ export async function generateNativeImageAsset(
     signal,
     deadlineAt,
     timeoutMs = DEFAULT_IMAGE_GEN_TIMEOUT_MS,
+    accountId = null,
+    blobCache = null,
+    postCompleteGraceMs = DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
+    postAssetIdleMs = DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
     uploadImages = defaultUploadNativeImages,
     openTurn = defaultOpenDirectTurn,
+    onGenerationCommitted,
+    diagnostics,
     now = Date.now,
   } = {},
 ) {
@@ -545,12 +576,22 @@ export async function generateNativeImageAsset(
   }
 
   let uploadedImages = [];
+  let usedCachedKeys = [];
   if (Array.isArray(normalizedRequest.images) && normalizedRequest.images.length > 0) {
+    diagnostics?.startUpload?.();
     const uploadTimeoutMs = Math.max(1, Math.min(remainingMs(), 60_000));
-    uploadedImages = await uploadImages(accessToken, normalizedRequest.images, {
+    const resolved = await resolveNativeImageAttachments(accessToken, normalizedRequest.images, {
+      accountId,
+      blobCache,
+      uploadImages,
       ...(signal ? { signal } : {}),
       timeoutMs: uploadTimeoutMs,
+      maxUploadTimeoutMs: 60_000,
+      now,
     });
+    uploadedImages = resolved.attachments;
+    usedCachedKeys = resolved.usedCachedKeys;
+    diagnostics?.finishUpload?.();
   }
 
   const turnRemaining = remainingMs();
@@ -558,6 +599,7 @@ export async function generateNativeImageAsset(
     reject('NATIVE_TURN_TIMEOUT', 'Image generation deadline expired after uploading reference images.', 504);
   }
 
+  diagnostics?.setPhase?.('open');
   const { modeCategory, thinkingLevel, smartModelSelection } = normalizedRequest.modelSpec;
   const turn = openTurn(accessToken, {
     messages: [{ role: 'user', content: normalizedRequest.effectivePrompt }],
@@ -570,36 +612,74 @@ export async function generateNativeImageAsset(
     nativeToolMode: 'image_generation',
     timeoutMs: Math.max(1, Math.min(turnRemaining, 600_000)),
     signal,
+    onHeaders: () => diagnostics?.recordHeaders?.(),
   });
 
   let latestImages = [];
   let latestText = '';
   let attribution = null;
   let modelDisplayName = null;
-  let endEvent = null;
   let hadMalformedFrame = false;
+  let observedFrames = 0;
+  let committed = false;
+  const evictStaleCachedBlobs = (err) => {
+    if (
+      blobCache &&
+      usedCachedKeys.length > 0 &&
+      !committed &&
+      observedFrames === 0 &&
+      STALE_BLOB_REJECTION_CODES.has(err?.code)
+    ) {
+      for (const key of usedCachedKeys) {
+        try { blobCache.delete(key); } catch {}
+      }
+    }
+  };
+  const markCommitted = () => {
+    if (committed) return;
+    committed = true;
+    if (typeof onGenerationCommitted === 'function') {
+      try { onGenerationCommitted(); } catch {}
+    }
+  };
 
+  let turnResult;
   try {
-    for await (const ev of turn.events) {
-      if (ev.type === 'frame') {
-        const extracted = extractClientGeneratePayload(ev.bytes);
+    turnResult = await consumeNativeMediaTurn(turn, {
+      signal,
+      deadlineAt: effectiveDeadlineAt,
+      now,
+      mediaLabel: 'image',
+      postCompleteGraceMs,
+      postAssetIdleMs,
+      diagnostics,
+      onCommit: markCommitted,
+      onFrame: (frameBytes) => {
+        observedFrames++;
+        const extracted = extractClientGeneratePayload(frameBytes);
         if (extracted.status === 'malformed') {
           hadMalformedFrame = true;
-          continue;
+          return { malformed: true };
         }
-        if (extracted.status !== 'present') continue;
+        if (extracted.status !== 'present') return {};
         let fields;
         try {
           fields = parse(extracted.payload);
         } catch {
           hadMalformedFrame = true;
-          continue;
+          return { malformed: true };
         }
+        let modelCompleted = false;
+        let sawTextField = false;
         try {
           const decoded = decodeClientGenerateResponseFields(fields);
           if (decoded.attribution) attribution = decoded.attribution;
           const text = decoded.models?.[0]?.text;
-          if (typeof text === 'string' && text.length) latestText = text;
+          if (typeof text === 'string') {
+            latestText = text;
+            sawTextField = true;
+          }
+          if (decoded.completed === true) modelCompleted = true;
         } catch {
           hadMalformedFrame = true;
         }
@@ -610,25 +690,41 @@ export async function generateNativeImageAsset(
         if (detailed.images.length > 0) {
           latestImages = detailed.images;
         }
-      } else if (ev.type === 'end') {
-        endEvent = ev;
-      }
-    }
+        const cleanedText = latestText.replace(IMAGE_PLACEHOLDER_RE, '').trim();
+        const assetSignature = latestImages.length > 0
+          ? latestImages.map((img) => `${img.url}|${img.imageId || ''}|${img.width || 0}x${img.height || 0}`).join('\n')
+          : null;
+        return {
+          hasAsset: latestImages.length > 0,
+          assetSignature,
+          ...(sawTextField ? { hasTerminalText: cleanedText.length > 0 } : {}),
+          hasEvidence: detailed.hasGeneratedImageEvidence === true,
+          modelCompleted,
+          malformed: hadMalformedFrame,
+        };
+      },
+    });
   } catch (err) {
-    if (latestImages.length > 0 && err && typeof err === 'object') {
-      err.generationCommitted = true;
+    evictStaleCachedBlobs(err);
+    if (committed || latestImages.length > 0) {
+      throw ensureCommittedError(err);
     }
     throw err;
-  } finally {
-    try { turn.cancel?.(); } catch {}
   }
 
-  const terminalError = classifyNativeTurnEnd(endEvent, { signal });
-  if (terminalError) {
-    if (latestImages.length > 0 && typeof terminalError === 'object') {
-      terminalError.generationCommitted = true;
+  if (turnResult.exitReason === 'wire_end') {
+    const terminalError = classifyNativeTurnEnd(turnResult.endEvent, { signal });
+    if (terminalError) {
+      evictStaleCachedBlobs(terminalError);
+      if (committed || latestImages.length > 0) {
+        throw ensureCommittedError(terminalError);
+      }
+      throw terminalError;
     }
-    throw terminalError;
+  } else if (signal?.aborted) {
+    const cancelErr = fault('REQUEST_CANCELLED', 499);
+    cancelErr.publicMessage = 'Image generation request was cancelled.';
+    throw committed || latestImages.length > 0 ? ensureCommittedError(cancelErr) : cancelErr;
   }
 
   if (!latestImages.length) {
@@ -637,6 +733,7 @@ export async function generateNativeImageAsset(
         'NATIVE_IMAGE_RESPONSE_INVALID',
         'Upstream Gemini response contained a malformed image-generation protobuf payload.',
         502,
+        committed ? { generationCommitted: true } : null,
       );
     }
     const cleanedText = sanitizeUpstreamMessage(
@@ -645,7 +742,12 @@ export async function generateNativeImageAsset(
     const reason = cleanedText
       ? `Gemini did not produce an image: ${cleanedText}`
       : 'Gemini completed the turn without producing a generated image.';
-    reject('IMAGE_GENERATION_NO_IMAGE', reason, cleanedText ? 422 : 502);
+    reject(
+      'IMAGE_GENERATION_NO_IMAGE',
+      reason,
+      cleanedText ? 422 : 502,
+      committed ? { generationCommitted: true } : null,
+    );
   }
 
   return {
@@ -654,6 +756,8 @@ export async function generateNativeImageAsset(
     attribution: attribution || (modelDisplayName ? `Used ${modelDisplayName} model` : null),
     modelDisplayName: modelDisplayName || null,
     assets: latestImages,
+    exitReason: turnResult.exitReason,
+    wireEnded: turnResult.wireEnded,
   };
 }
 
@@ -669,10 +773,16 @@ export async function runNativeImageGeneration(
     timeoutMs = DEFAULT_IMAGE_GEN_TIMEOUT_MS,
     downloadTimeoutMs = DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS,
     maxBytes = MAX_GENERATED_IMAGE_BYTES,
+    accountId = null,
+    blobCache = null,
+    postCompleteGraceMs = DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
+    postAssetIdleMs = DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
     refreshAccessToken,
     uploadImages = defaultUploadNativeImages,
     openTurn = defaultOpenDirectTurn,
     downloadImage = downloadGeneratedImage,
+    onGenerationCommitted,
+    diagnostics,
     now = Date.now,
   } = {},
 ) {
@@ -681,88 +791,106 @@ export async function runNativeImageGeneration(
     signal,
     deadlineAt: effectiveDeadlineAt,
     timeoutMs,
+    accountId,
+    blobCache,
+    postCompleteGraceMs,
+    postAssetIdleMs,
     uploadImages,
     openTurn,
+    onGenerationCommitted,
+    diagnostics,
     now,
   });
 
-  const selected = generated.assets[0];
-  const computeDownloadBudget = () => {
-    const left = Math.floor(effectiveDeadlineAt - now());
-    if (left <= 0) {
-      reject('GENERATED_IMAGE_DOWNLOAD_TIMEOUT', 'Image generation deadline expired before download completed.', 504, {
-        generationCommitted: true,
-      });
-    }
-    return Math.max(1, Math.min(left, downloadTimeoutMs));
-  };
-
-  let downloaded;
+  // Phase 2 is strictly post-commit: once Phase 1 resolved, NO error may ever escape
+  // without `generationCommitted: true`.
   try {
-    downloaded = await downloadImage(selected.url, accessToken, {
-      signal,
-      timeoutMs: computeDownloadBudget(),
-      maxBytes,
-    });
-  } catch (err) {
-    const isDownloadAuth =
-      err?.code === 'GENERATED_IMAGE_DOWNLOAD_AUTH' ||
-      (err?.code === 'NATIVE_PERMISSION_OR_AUTH' && err?.generationCommitted === true);
-    if (isDownloadAuth && typeof refreshAccessToken === 'function' && !signal?.aborted) {
-      let freshToken;
-      try {
-        freshToken = await refreshAccessToken();
-      } catch {
-        reject(
-          'GENERATED_IMAGE_DOWNLOAD_FAILED',
-          'Image was generated, but refreshing OAuth authorization for download failed.',
-          502,
-          { generationCommitted: true },
-        );
-      }
-      try {
-        downloaded = await downloadImage(selected.url, freshToken, {
-          signal,
-          timeoutMs: computeDownloadBudget(),
-          maxBytes,
+    const selected = generated.assets[0];
+    const computeDownloadBudget = () => {
+      const left = Math.floor(effectiveDeadlineAt - now());
+      if (left <= 0) {
+        reject('GENERATED_IMAGE_DOWNLOAD_TIMEOUT', 'Image generation deadline expired before download completed.', 504, {
+          generationCommitted: true,
         });
-      } catch (retryErr) {
-        if (retryErr?.code === 'GENERATED_IMAGE_DOWNLOAD_AUTH') {
+      }
+      return Math.max(1, Math.min(left, downloadTimeoutMs));
+    };
+
+    diagnostics?.setPhase?.('download');
+    let downloaded;
+    try {
+      downloaded = await downloadImage(selected.url, accessToken, {
+        signal,
+        timeoutMs: computeDownloadBudget(),
+        maxBytes,
+      });
+    } catch (err) {
+      const isDownloadAuth =
+        err?.code === 'GENERATED_IMAGE_DOWNLOAD_AUTH' ||
+        (err?.code === 'NATIVE_PERMISSION_OR_AUTH' && err?.generationCommitted === true);
+      if (isDownloadAuth && typeof refreshAccessToken === 'function' && !signal?.aborted) {
+        diagnostics?.setPhase?.('download_auth_refresh');
+        let freshToken;
+        try {
+          freshToken = await refreshAccessToken();
+        } catch (refreshErr) {
+          if (signal?.aborted || refreshErr?.code === 'NATIVE_TURN_TIMEOUT' || refreshErr?.code === 'REQUEST_CANCELLED') {
+            throw ensureCommittedError(refreshErr);
+          }
           reject(
             'GENERATED_IMAGE_DOWNLOAD_FAILED',
-            'Image was generated, but Google rejected OAuth authorization on download retry.',
+            'Image was generated, but refreshing OAuth authorization for download failed.',
             502,
             { generationCommitted: true },
           );
         }
-        throw retryErr;
+        diagnostics?.setPhase?.('download');
+        try {
+          downloaded = await downloadImage(selected.url, freshToken, {
+            signal,
+            timeoutMs: computeDownloadBudget(),
+            maxBytes,
+          });
+        } catch (retryErr) {
+          if (retryErr?.code === 'GENERATED_IMAGE_DOWNLOAD_AUTH') {
+            reject(
+              'GENERATED_IMAGE_DOWNLOAD_FAILED',
+              'Image was generated, but Google rejected OAuth authorization on download retry.',
+              502,
+              { generationCommitted: true },
+            );
+          }
+          throw ensureCommittedError(retryErr);
+        }
+      } else if (isDownloadAuth) {
+        reject(
+          'GENERATED_IMAGE_DOWNLOAD_FAILED',
+          'Image was generated, but Google rejected OAuth authorization while downloading the image.',
+          502,
+          { generationCommitted: true },
+        );
+      } else {
+        throw ensureCommittedError(err);
       }
-    } else if (isDownloadAuth) {
-      reject(
-        'GENERATED_IMAGE_DOWNLOAD_FAILED',
-        'Image was generated, but Google rejected OAuth authorization while downloading the image.',
-        502,
-        { generationCommitted: true },
-      );
-    } else {
-      throw err;
     }
-  }
 
-  return {
-    created: generated.created,
-    model: generated.model,
-    attribution: generated.attribution,
-    modelDisplayName: generated.modelDisplayName,
-    images: [
-      {
-        data: downloaded.data,
-        mimeType: downloaded.mimeType,
-        width: downloaded.width,
-        height: downloaded.height,
-        ...(selected.imageId ? { imageId: selected.imageId } : {}),
-        ...(selected.generator ? { generator: selected.generator } : {}),
-      },
-    ],
-  };
+    return {
+      created: generated.created,
+      model: generated.model,
+      attribution: generated.attribution,
+      modelDisplayName: generated.modelDisplayName,
+      images: [
+        {
+          data: downloaded.data,
+          mimeType: downloaded.mimeType,
+          width: downloaded.width,
+          height: downloaded.height,
+          ...(selected.imageId ? { imageId: selected.imageId } : {}),
+          ...(selected.generator ? { generator: selected.generator } : {}),
+        },
+      ],
+    };
+  } catch (err) {
+    throw ensureCommittedError(err);
+  }
 }

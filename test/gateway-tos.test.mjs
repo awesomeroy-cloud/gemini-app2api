@@ -7,6 +7,9 @@ import { frameGrpcMessage } from '../native-wire/robin-current.mjs';
 import { acceptGoogleMainTerms, termsRpc, TERMS_VERSION_RPC, TERMS_ACCEPT_RPC } from '../src/gateway/terms.mjs';
 
 test('explicit OAuth consent accepts only returned main terms; failure/cancel retain login without generation or touching other accounts', async t => {
+  const prevUa = process.env.GEMINI_USER_AGENT;
+  delete process.env.GEMINI_USER_AGENT;
+  t.after(() => { if (prevUa === undefined) delete process.env.GEMINI_USER_AGENT; else process.env.GEMINI_USER_AGENT = prevUa; });
   const calls = []; let rejectAccept = false, holdVersion = false, omitNumericVersion = false;
   const connect = origin => {
     assert.equal(origin, 'https://robinfrontend-pa.googleapis.com');
@@ -47,7 +50,7 @@ test('explicit OAuth consent accepts only returned main terms; failure/cancel re
   assert.equal(calls[1].fields.find(f => f.number === 5).payload[0], 21);
   assert.equal(calls[1].fields.find(f => f.number === 6).payload[0], 25);
   assert.equal(calls[1].fields.some(f => f.number === 1), false);
-  assert.equal(calls[1].fields.find(f => f.number === 4).payload.toString(), 'gemini-app2api/1.0');
+  assert.equal(calls[1].fields.find(f => f.number === 4).payload.toString(), 'node');
   const added = f.store.data.accounts[1]; assert.equal(added.terms.status, 'accepted'); assert.equal(added.terms.version, 25);
   assert.equal(f.app.accounts.list()[1].authenticationStatus, 'signed_in');
   assert.ok(Object.values(f.app.accounts.list()[1].modelStates).every(s => s.state === 'unverified'));
@@ -74,4 +77,83 @@ test('explicit OAuth consent accepts only returned main terms; failure/cancel re
   assert.equal(missing.status, 'failed'); assert.equal(missing.errorCode, 'TOS_VERSION_MISSING');
   assert.equal(calls.length, 6); assert.equal(calls.at(-1).path, TERMS_VERSION_RPC);
   assert.deepEqual(f.store.data.accounts[0], prior); assert.equal(f.seen.length, 0);
+});
+
+
+test('termsRpc distinguishes underlying socket early close (TOS_STREAM_CLOSED_EARLY) from peer HTTP/2 RST_STREAM (TOS_STREAM_RESET + rstCode) (#35)', async () => {
+  // 1. Peer RST_STREAM (rstCode = 8, socket NOT closed early) -> TOS_STREAM_RESET with operation + rstCode
+  const connectPeerReset = () => {
+    const client = new EventEmitter();
+    client.socket = new EventEmitter();
+    client.destroy = () => {};
+    client.request = () => {
+      const req = new EventEmitter();
+      req.close = () => {};
+      req.rstCode = 0;
+      req.end = () => {
+        queueMicrotask(() => {
+          req.rstCode = 8;
+          req.emit('close');
+        });
+      };
+      return req;
+    };
+    return client;
+  };
+  await assert.rejects(
+    () => termsRpc('synthetic-token', TERMS_VERSION_RPC, Buffer.alloc(0), { connect: connectPeerReset }),
+    (err) => {
+      assert.equal(err.code, 'TOS_STREAM_RESET');
+      assert.equal(err.termsEvidence?.operation, 'version');
+      assert.equal(err.termsEvidence?.rstCode, 8);
+      return true;
+    },
+  );
+
+  // 2. Underlying TCP/TLS socket closes early (e.g. proxy/WSL drop) BEFORE Node sets local rstCode=8 -> TOS_STREAM_CLOSED_EARLY
+  const connectSocketDrop = () => {
+    const client = new EventEmitter();
+    client.socket = new EventEmitter();
+    client.destroy = () => {};
+    client.request = () => {
+      const req = new EventEmitter();
+      req.close = () => {};
+      req.rstCode = 0;
+      req.end = () => {
+        queueMicrotask(() => {
+          client.socket.emit('close');
+          req.rstCode = 8; // synthetic NGHTTP2_CANCEL from Node socketOnClose
+          req.emit('close');
+        });
+      };
+      return req;
+    };
+    return client;
+  };
+  await assert.rejects(
+    () => termsRpc('synthetic-token', TERMS_ACCEPT_RPC, Buffer.alloc(0), { connect: connectSocketDrop }),
+    (err) => {
+      assert.equal(err.code, 'TOS_STREAM_CLOSED_EARLY');
+      assert.equal(err.termsEvidence?.operation, 'accept');
+      assert.equal(err.termsEvidence?.rstCode, undefined);
+      return true;
+    },
+  );
+});
+
+test('acceptGoogleMainTerms sends consistent GEMINI_USER_AGENT override in both HTTP/2 header and protobuf field 4 (#37)', async t => {
+  const prevUa = process.env.GEMINI_USER_AGENT;
+  process.env.GEMINI_USER_AGENT = 'ops-tos-client/1.5';
+  t.after(() => { if (prevUa === undefined) delete process.env.GEMINI_USER_AGENT; else process.env.GEMINI_USER_AGENT = prevUa; });
+  const seen = [];
+  const res = await acceptGoogleMainTerms('synthetic-token', {
+    rpc: async (_tok, rpcPath, payload, opts) => {
+      seen.push({ rpcPath, fields: parse(payload), userAgent: opts?.userAgent });
+      return rpcPath === TERMS_VERSION_RPC ? Buffer.concat([integer(1, 2), integer(2, 9)]) : Buffer.alloc(0);
+    },
+  });
+  assert.equal(res.status, 'accepted');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].userAgent, 'ops-tos-client/1.5');
+  assert.equal(seen[1].fields.find(f => f.number === 4).payload.toString('utf8'), 'ops-tos-client/1.5');
 });

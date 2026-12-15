@@ -26,6 +26,12 @@ const MIME_TO_EXT = {
   "image/png": "png",
   "image/webp": "webp",
   "image/gif": "gif",
+  "audio/mpeg": "mp3",
+  "audio/mp3": "mp3",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "audio/wave": "wav",
+  "video/mp4": "mp4",
 };
 const EXT_TO_MIME = {
   jpg: "image/jpeg",
@@ -33,7 +39,12 @@ const EXT_TO_MIME = {
   png: "image/png",
   webp: "image/webp",
   gif: "image/gif",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  mp4: "video/mp4",
 };
+const MEDIA_EXTS = ["jpg", "png", "webp", "gif", "jpeg", "mp3", "wav", "mp4"];
+const MEDIA_FILE_RE = /^(\d+)\.(jpg|jpeg|png|webp|gif|mp3|wav|mp4)$/;
 
 function parseMaxMediaBytes(overrideBytes) {
   if (Number.isFinite(overrideBytes) && overrideBytes >= 0) return Math.floor(overrideBytes);
@@ -45,7 +56,7 @@ function parseMaxMediaBytes(overrideBytes) {
   return DEFAULT_MAX_MEDIA_BYTES;
 }
 
-const DATA_URI_RE = /data:((?:image|audio|video)\/[a-zA-Z0-9.+_-]+)(?:;[a-zA-Z0-9=_-]+)*;base64,[A-Za-z0-9+/=_\r\n-]+/g;
+const DATA_URI_RE = /data:((?:(?:image|audio|video)\/[a-zA-Z0-9.+_-]+)|application\/pdf)(?:;[a-zA-Z0-9=_-]+)*;base64,[A-Za-z0-9+/=_\r\n-]+/g;
 const SENSITIVE_HEADERS = new Set(["authorization", "cookie", "set-cookie", "x-csrf-token", "x-api-key", "proxy-authorization"]);
 const LIKE_ESCAPE_RE = /[\\%_]/g;
 
@@ -146,6 +157,14 @@ function stringifySanitizedBody(body) {
   if (!body) return "";
   return JSON.stringify(body, function replacer(key, value) {
     if (typeof value !== "string") return value;
+    if (
+      (key === "file_data" || key === "b64_json" || key === "blob") &&
+      value.length > 64
+    ) {
+      if (value.includes("data:") && value.includes(";base64,")) return sanitizeBase64(value);
+      const hint = String(this?.mime_type || this?.mimeType || (key === "file_data" ? "application/pdf" : "binary")).toLowerCase();
+      return `[media:${hint} ${value.length} chars redacted]`;
+    }
     if (
       key === "data" &&
       value.length > 64 &&
@@ -661,7 +680,7 @@ export class AuditStore {
       const entries = fs.readdirSync(this.mediaDir);
       const out = [];
       for (const name of entries) {
-        const m = /^(\d+)\.(jpg|jpeg|png|webp|gif)$/.exec(name);
+        const m = MEDIA_FILE_RE.exec(name);
         if (!m) continue;
         const full = path.join(this.mediaDir, name);
         try {
@@ -713,15 +732,19 @@ export class AuditStore {
     }
   }
 
-  hasMedia(id) {
+  getMediaMime(id) {
     const numId = Number(id);
-    if (!Number.isInteger(numId) || numId <= 0) return false;
-    if (this._memMedia) return this._memMedia.has(numId);
-    if (!this.mediaDir) return false;
-    for (const ext of ["jpg", "png", "webp", "gif", "jpeg"]) {
-      if (fs.existsSync(path.join(this.mediaDir, `${numId}.${ext}`))) return true;
+    if (!Number.isInteger(numId) || numId <= 0) return "";
+    if (this._memMedia) return this._memMedia.get(numId)?.mimeType || "";
+    if (!this.mediaDir) return "";
+    for (const ext of MEDIA_EXTS) {
+      if (fs.existsSync(path.join(this.mediaDir, `${numId}.${ext}`))) return EXT_TO_MIME[ext] || "";
     }
-    return false;
+    return "";
+  }
+
+  hasMedia(id) {
+    return Boolean(this.getMediaMime(id));
   }
 
   getMedia(id) {
@@ -732,7 +755,7 @@ export class AuditStore {
       return item ? { data: item.data, mimeType: item.mimeType, ext: item.ext, size: item.data.length } : null;
     }
     if (!this.mediaDir) return null;
-    for (const ext of ["jpg", "png", "webp", "gif", "jpeg"]) {
+    for (const ext of MEDIA_EXTS) {
       const target = path.join(this.mediaDir, `${numId}.${ext}`);
       try {
         if (!fs.existsSync(target)) continue;
@@ -748,7 +771,7 @@ export class AuditStore {
     if (!Number.isInteger(numId) || numId <= 0) return;
     if (this._memMedia) { this._memMedia.delete(numId); return; }
     if (!this.mediaDir) return;
-    for (const ext of ["jpg", "png", "webp", "gif", "jpeg"]) {
+    for (const ext of MEDIA_EXTS) {
       try { fs.unlinkSync(path.join(this.mediaDir, `${numId}.${ext}`)); } catch {}
     }
   }
@@ -902,7 +925,8 @@ export class AuditStore {
     const meta = this._stmts.getMeta.get(numId);
     if (!meta) return null;
     const body = this._stmts.getBody.get(numId) || {};
-    return { ...meta, ...body, has_media: this.hasMedia(numId) };
+    const mediaMime = this.getMediaMime(numId);
+    return { ...meta, ...body, has_media: Boolean(mediaMime), media_mime: mediaMime };
   }
 
   remove(id) {

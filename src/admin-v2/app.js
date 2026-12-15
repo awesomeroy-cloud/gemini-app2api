@@ -325,9 +325,7 @@ function expireSession() {
 }
 function brandMark() {
   return el('span', { class: 'brand-mark', 'aria-hidden': true },
-    svg('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.75, 'stroke-linejoin': 'round', 'aria-hidden': true },
-      svg('path', { d: 'M12 3.5L19.5 7.75V16.25L12 20.5L4.5 16.25V7.75L12 3.5Z' }),
-      svg('path', { d: 'M12 8.2L15.6 10.3V14.5L12 16.6L8.4 14.5V10.3L12 8.2Z', fill: 'currentColor', stroke: 'none' })));
+    el('img', { src: './logo.png', alt: '', width: 24, height: 24 }));
 }
 function versionTag() {
   const raw = String(S.overview?.version || '').trim();
@@ -2032,12 +2030,19 @@ function renderAuditDrawer() {
   const mcpCall = parsedParams.mcp && typeof parsedParams.mcp === 'object' ? parsedParams.mcp : null;
   const mcpFormatted = mcpCall ? JSON.stringify(mcpCall, null, 2) : '';
   const generatedImg = parsedParams.generatedImage && typeof parsedParams.generatedImage === 'object' ? parsedParams.generatedImage : null;
+  const generatedMusic = parsedParams.generatedMusic && typeof parsedParams.generatedMusic === 'object' ? parsedParams.generatedMusic : null;
+  const generatedVideo = parsedParams.generatedVideo && typeof parsedParams.generatedVideo === 'object' ? parsedParams.generatedVideo : null;
+  const mediaDiagnostics = parsedParams.mediaDiagnostics && typeof parsedParams.mediaDiagnostics === 'object' ? parsedParams.mediaDiagnostics : null;
   const hasMedia = Boolean(d.has_media);
+  const mediaMime = typeof d.media_mime === 'string' && d.media_mime
+    ? d.media_mime
+    : (generatedImg?.mimeType || generatedMusic?.mimeType || generatedVideo?.mimeType || '');
+  const hasMediaBlock = hasMedia || Boolean(generatedImg || generatedMusic || generatedVideo);
   const citations = extractAuditCitations(d.annotations);
   const failoverChain = extractAuditFailoverChain(d.failover_chain);
 
   const tabBar = el('div', { class: 'audit-tabs', role: 'tablist' }, [
-    ['blocks', L(`Blocks (${resBlocks.length + reqBlocks.length + (hasMedia || generatedImg ? 1 : 0)})`, `內容塊 (${resBlocks.length + reqBlocks.length + (hasMedia || generatedImg ? 1 : 0)})`, `内容块 (${resBlocks.length + reqBlocks.length + (hasMedia || generatedImg ? 1 : 0)})`)],
+    ['blocks', L(`Blocks (${resBlocks.length + reqBlocks.length + (hasMediaBlock ? 1 : 0)})`, `內容塊 (${resBlocks.length + reqBlocks.length + (hasMediaBlock ? 1 : 0)})`, `内容块 (${resBlocks.length + reqBlocks.length + (hasMediaBlock ? 1 : 0)})`)],
     ['tools', (mcpFormatted || toolsFormatted) ? 'MCP / Tools •' : 'MCP / Tools'],
     ['raw', L('Raw', '原始報文', '原始报文')],
   ].map(([key, label]) => btn(label, () => { a.detailTab = key; renderAuditDrawer(); }, {
@@ -2047,25 +2052,54 @@ function renderAuditDrawer() {
   const tabContent = [];
   if (a.detailTab === 'blocks') {
     const toggleGroup = (groupEl, open) => groupEl.querySelectorAll('details.chat-block').forEach(node => { node.open = open; });
-    const mediaCard = (hasMedia || generatedImg) ? (() => {
+    const mediaCard = hasMediaBlock ? (() => {
       const mediaUrl = `/admin/api/audits/${encodeURIComponent(d.id)}/media`;
+      const isAudio = mediaMime.startsWith('audio/') || Boolean(generatedMusic && !generatedImg && !generatedVideo);
+      const isVideo = mediaMime.startsWith('video/') || Boolean(generatedVideo && mediaMime !== 'image/gif');
       const metaParts = [];
-      if (generatedImg?.width && generatedImg?.height) metaParts.push(`${generatedImg.width}×${generatedImg.height}`);
-      if (generatedImg?.mimeType) metaParts.push(generatedImg.mimeType);
-      if (finite(generatedImg?.bytes) && generatedImg.bytes > 0) metaParts.push(humanBytes(generatedImg.bytes));
+      if (generatedImg) {
+        if (generatedImg.width && generatedImg.height) metaParts.push(`${generatedImg.width}×${generatedImg.height}`);
+        if (generatedImg.mimeType) metaParts.push(generatedImg.mimeType);
+        if (finite(generatedImg.bytes) && generatedImg.bytes > 0) metaParts.push(humanBytes(generatedImg.bytes));
+      } else if (generatedMusic) {
+        if (generatedMusic.filename) metaParts.push(generatedMusic.filename);
+        if (generatedMusic.mimeType) metaParts.push(generatedMusic.mimeType);
+        if (finite(generatedMusic.durationMs) && generatedMusic.durationMs > 0) metaParts.push(`${(generatedMusic.durationMs / 1000).toFixed(1)}s`);
+        if (finite(generatedMusic.bytes) && generatedMusic.bytes > 0) metaParts.push(humanBytes(generatedMusic.bytes));
+      } else if (generatedVideo) {
+        if (generatedVideo.filename) metaParts.push(generatedVideo.filename);
+        if (generatedVideo.width && generatedVideo.height) metaParts.push(`${generatedVideo.width}×${generatedVideo.height}`);
+        if (generatedVideo.mimeType) metaParts.push(generatedVideo.mimeType);
+        if (finite(generatedVideo.durationMs) && generatedVideo.durationMs > 0) metaParts.push(`${(generatedVideo.durationMs / 1000).toFixed(1)}s`);
+        if (finite(generatedVideo.bytes) && generatedVideo.bytes > 0) metaParts.push(humanBytes(generatedVideo.bytes));
+      }
       if (parsedParams.aspectRatio) metaParts.push(parsedParams.aspectRatio);
       if (parsedParams.attribution) metaParts.push(parsedParams.attribution);
-      return el('div', { class: 'audit-media-card' },
-        hasMedia
-          ? el('a', { href: mediaUrl, target: '_blank', rel: 'noopener noreferrer', class: 'audit-media-link' },
-              el('img', { class: 'audit-media-img', src: mediaUrl, alt: L(`Generated image for audit #${d.id}`, `審計紀錄 #${d.id} 生成圖片`, `审计记录 #${d.id} 生成图片`), loading: 'lazy' }),
+      const previewEl = !hasMedia
+        ? el('div', { class: 'audit-media-missing muted' }, L('Media binary not stored for this record (older record, over budget, or media storage disabled).', '此紀錄未保存媒體檔案（歷史紀錄、超出上限或已停用媒體存儲）。', '此记录未保存媒体文件（历史记录、超出上限或已停用媒体存储）。'))
+        : isAudio
+          ? el('div', { class: 'audit-media-player' },
+              el('audio', { class: 'audit-media-audio', controls: 'controls', preload: 'metadata', src: mediaUrl }),
             )
-          : el('div', { class: 'audit-media-missing muted' }, L('Image binary not stored for this record (older record or media storage disabled).', '此紀錄未保存圖片檔案（歷史紀錄或已停用媒體存儲）。', '此记录未保存图片文件（历史记录或已停用媒体存储）。')),
+          : isVideo
+            ? el('div', { class: 'audit-media-player' },
+                el('video', { class: 'audit-media-video', controls: 'controls', preload: 'metadata', playsinline: 'playsinline', src: mediaUrl }),
+              )
+            : el('a', { href: mediaUrl, target: '_blank', rel: 'noopener noreferrer', class: 'audit-media-link' },
+                el('img', { class: 'audit-media-img', src: mediaUrl, alt: L(`Generated media for audit #${d.id}`, `審計紀錄 #${d.id} 生成媒體`, `审计记录 #${d.id} 生成媒体`), loading: 'lazy' }),
+              );
+      const fallbackLabel = isAudio
+        ? L('Generated music', '生成音樂', '生成音乐')
+        : isVideo
+          ? L('Generated video', '生成影片', '生成视频')
+          : L('Generated image', '生成圖片', '生成图片');
+      return el('div', { class: 'audit-media-card' },
+        previewEl,
         el('div', { class: 'audit-media-foot' },
-          el('span', { class: 'audit-media-meta mono' }, metaParts.join(' · ') || L('Generated image', '生成圖片', '生成图片')),
+          el('span', { class: 'audit-media-meta mono' }, metaParts.join(' · ') || fallbackLabel),
           hasMedia && el('div', { class: 'audit-media-actions' },
             el('a', { class: 'button compact quiet', href: mediaUrl, target: '_blank', rel: 'noopener noreferrer' }, L('Open', '新分頁檢視', '新标签查看')),
-            el('a', { class: 'button compact', href: `${mediaUrl}?download=1`, download: '' }, L('Download', '下載圖片', '下载图片')),
+            el('a', { class: 'button compact', href: `${mediaUrl}?download=1`, download: '' }, L('Download', '下載檔案', '下载文件')),
           ),
         ),
       );
@@ -2113,6 +2147,22 @@ function renderAuditDrawer() {
           );
         })),
       );
+    }
+
+    if (mediaDiagnostics) {
+      const diagParts = [];
+      if (mediaDiagnostics.phase) diagParts.push(`phase=${mediaDiagnostics.phase}`);
+      if (parsedParams.generationCommitted || mediaDiagnostics.generationCommitted) diagParts.push('committed=true');
+      if (finite(mediaDiagnostics.frames)) diagParts.push(`frames=${mediaDiagnostics.frames}`);
+      if (finite(mediaDiagnostics.pollAttempts)) diagParts.push(`polls=${mediaDiagnostics.pollAttempts}`);
+      if (diagParts.length) {
+        tabContent.push(
+          el('div', { class: 'audit-section-head' }, el('h3', { class: 'audit-subhead' }, L('Media Diagnostics', '媒體診斷資訊', '媒体诊断信息'))),
+          el('div', { class: 'audit-failover-list' },
+            ...diagParts.map((part) => el('span', { class: 'audit-failover-chip mono' }, part)),
+          ),
+        );
+      }
     }
 
     const reqGroup = el('div', { class: 'audit-blocks-group' }, ...(reqBlocks.length ? reqBlocks.map(auditBlockCard) : [el('p', { class: 'muted', style: 'font-size:12px' }, L('No request blocks extracted', '未提取到請求塊'))]));
