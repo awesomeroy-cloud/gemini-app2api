@@ -2473,7 +2473,7 @@ export function createGateway({
           ? req.headers["mcp-protocol-version"].trim()
           : "";
         if (mcpProtoHeader && !SUPPORTED_MCP_PROTOCOL_VERSIONS.includes(mcpProtoHeader)) {
-          return json(res, errorPayload(fault("UNSUPPORTED_MCP_PROTOCOL_VERSION", 400)), 400);
+          throw fault("UNSUPPORTED_MCP_PROTOCOL_VERSION", 400);
         }
         let rpcMessage;
         try {

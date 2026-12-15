@@ -18,11 +18,12 @@ import {
 } from './native-video-generation.mjs';
 
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = Object.freeze([
+  '2025-11-25',
   '2025-06-18',
   '2025-03-26',
   '2024-11-05',
 ]);
-export const DEFAULT_MCP_PROTOCOL_VERSION = SUPPORTED_MCP_PROTOCOL_VERSIONS[0];
+export const DEFAULT_MCP_PROTOCOL_VERSION = '2025-06-18';
 export const MAX_MCP_TOOL_IMAGES = 16;
 
 export const MCP_THINKING_LEVEL_MAP = Object.freeze({
