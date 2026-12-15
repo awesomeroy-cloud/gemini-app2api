@@ -86,7 +86,16 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
   assert.equal(getRes.headers.get('allow'), 'POST');
   assert.equal((await f.api('/mcp?foo=bar', { method: 'POST', body: { jsonrpc: '2.0', id: 1, method: 'ping' } })).status, 400);
 
-  // 2. initialize, notification -> 202, ping, tools/list, parse error
+  // 2. initialize (2025-11-25 + legacy 2025-03-26), notification -> 202, ping, tools/list, parse error
+  const init202511Res = await f.api('/mcp', {
+    method: 'POST',
+    headers: { 'MCP-Protocol-Version': '2025-11-25' },
+    body: { jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+  });
+  assert.equal(init202511Res.status, 200);
+  const init202511Body = await init202511Res.json();
+  assert.equal(init202511Body.result.protocolVersion, '2025-11-25');
+
   const initRes = await f.api('/mcp', {
     method: 'POST',
     body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
@@ -99,11 +108,16 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
 
   const notifRes = await f.api('/mcp', {
     method: 'POST',
+    headers: { 'MCP-Protocol-Version': '2025-11-25' },
     body: { jsonrpc: '2.0', method: 'notifications/initialized' },
   });
   assert.equal(notifRes.status, 202);
 
-  const pingBody = await (await f.api('/mcp', { method: 'POST', body: { jsonrpc: '2.0', id: 2, method: 'ping' } })).json();
+  const pingBody = await (await f.api('/mcp', {
+    method: 'POST',
+    headers: { 'MCP-Protocol-Version': '2025-11-25' },
+    body: { jsonrpc: '2.0', id: 2, method: 'ping' },
+  })).json();
   assert.deepEqual(pingBody.result, {});
 
   const listBody = await (await f.api('/mcp', { method: 'POST', body: { jsonrpc: '2.0', id: 3, method: 'tools/list' } })).json();

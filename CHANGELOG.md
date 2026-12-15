@@ -2,6 +2,12 @@
 
 Release notes for Gemini App2API.
 
+## 1.16.3 — 2026-12-16
+
+### MCP Protocol Revision `2025-11-25` Support (Fixes #38) (`pi-gemini-app@0.1.30`, `openclaw-gemini-app@0.1.26`, `opencode-gemini-app@0.1.22`, `mcp-gemini-app@0.1.21`, `gemini-app-cli@0.1.15`, `agy-gemini-app@0.2.3`)
+- **Accept `MCP-Protocol-Version: 2025-11-25` on Streamable HTTP & Stdio MCP (Fixes #38)** (`src/gateway/mcp-core.mjs`, `docs/API_SUPPORT.md`, `test/gateway-mcp-http.test.mjs`):
+  - Added `'2025-11-25'` to `SUPPORTED_MCP_PROTOCOL_VERSIONS` (making it the default negotiated revision while continuing to support `'2025-06-18'`, `'2025-03-26'`, and `'2024-11-05'`, and continuing to fail closed with `400 UNSUPPORTED_MCP_PROTOCOL_VERSION` on unsupported protocol headers) so clients like OpenCat and current MCP Streamable HTTP clients connect cleanly to `POST /mcp` and standalone `mcp-gemini-app`.
+
 ## 1.16.2 — 2026-12-16
 
 ### Hotfix: Recover Stalled Image & Music Streams (`complete_grace` / `asset_idle`), Preserve Timeout Phase Diagnostics, Share I2I Upload Recovery & `blobCache`, and Close Post-Commit Double-Burn Gaps (`pi-gemini-app@0.1.29`, `openclaw-gemini-app@0.1.25`, `opencode-gemini-app@0.1.21`, `mcp-gemini-app@0.1.20`, `gemini-app-cli@0.1.14`, `agy-gemini-app@0.2.2`)
