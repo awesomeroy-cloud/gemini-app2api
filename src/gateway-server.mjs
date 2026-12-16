@@ -11,7 +11,8 @@ import {
   parseDowngradeBackoffRetriesEnv,
   fault,
 } from "./gateway/state.mjs";
-import { createGateway, parseProbeHosts } from "./gateway/app.mjs";
+import { createGateway, parseProbeHosts, parseChatStreamThoughtsEnv } from "./gateway/app.mjs";
+import { resolveNativeSearchMaxPromptBytes } from "./openai-contract.mjs";
 import { loadLocalEnvironment } from "./gateway/environment.mjs";
 import { parseRoutingAccountIds } from './gateway/routing-policy.mjs';
 
@@ -47,6 +48,7 @@ try {
   const queueWaitMsDefault = parseQueueWaitMsEnv(process.env.GATEWAY_QUEUE_WAIT_MS);
   const queueMaxPendingDefault = parseQueueMaxPendingEnv(process.env.GATEWAY_QUEUE_MAX_PENDING);
   const downgradeBackoffRetriesDefault = parseDowngradeBackoffRetriesEnv(process.env.GATEWAY_DOWNGRADE_BACKOFF_RETRIES);
+  const nativeSearchMaxPromptBytes = resolveNativeSearchMaxPromptBytes(process.env.GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES);
   store = new StateStore({
     nativeYoutubeDefault,
     prefixCacheDefault,
@@ -118,6 +120,7 @@ try {
   if (emptyFailover !== undefined && !["0", "1"].includes(emptyFailover)) throw fault("INVALID_EMPTY_RESPONSE_FAILOVER");
   const automaticRecovery = process.env.GATEWAY_AUTOMATIC_RECOVERY;
   if (automaticRecovery !== undefined && !['0', '1'].includes(automaticRecovery)) throw fault('INVALID_AUTOMATIC_RECOVERY');
+  const chatStreamThoughts = parseChatStreamThoughtsEnv(process.env.GATEWAY_CHAT_STREAM_THOUGHTS);
   store.ensureInitialized();
   app = createGateway({
     store,
@@ -131,6 +134,8 @@ try {
     probeHosts,
     callbackPort,
     callbackHost,
+    nativeSearchMaxPromptBytes,
+    chatStreamThoughts,
   });
   const origin = await app.listen(settings);
   let stopping = false;

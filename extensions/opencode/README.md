@@ -61,11 +61,12 @@ The package automatically exposes OpenCode V2's server plugin on `./server` and 
 
 ## Features
 
-- **Dual OpenCode V2 + V1 Support**: Ships native V2 (`./server` via `ctx.integration` / `ctx.provider` / `ctx.model` + authenticated in-process loopback bridge) and native V1 (`.` via `auth.loader` custom `fetch`) from one package.
+- **Dual OpenCode V2 + V1 & Magpie Host Support**: Ships native V2 (`./server` via `ctx.integration` / `ctx.provider` / `ctx.model` + authenticated in-process loopback bridge) and native V1 (`.` via `auth.loader` custom `fetch`) from one package, exposing `provider.api` / `baseURL`, reasoning effort `variants` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, honoring `x-magpie-effort` across V1 and V2), `auth.usage()` quota cards (`GetUsageInfo`), and an inlined provider icon.
 - **Direct Native HTTP/2**: Speaks Google Gemini's native HTTP/2 protocol directly with full live SSE streaming (`15s` keepalives + upstream stall watchdogs).
 - **Zero Runtime Dependencies**: Pure ESM compatible with both Bun (OpenCode runtime) and Node.js `>=22`.
-- **Full Tool Calling & Multimodal Images**: Up to 256 caller tools, strict schema validation, hallucinated tool-result suppression, and parallel HTTP/2 image uploads with per-session in-memory Blob-ID caching.
+- **Full Tool Calling & Multimodal Attachments**: Up to 256 caller tools, strict schema validation, hallucinated tool-result suppression, and 5-modality user attachments—images (`image_url`), audio (`input_audio` with base64 data and format), short videos (`video_url`), and PDFs (`file.file_data`), plus inline `audio_url` and inline audio/video/PDF wrapped in `image_url` or `file.file_data`—with parallel HTTP/2 uploads and per-session in-memory Blob-ID caching. Estimated image tokens count images only.
 - **Built-in Proxy Support**: Honors standard `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` environment variables.
+- **Opt-in Thought Streaming (`reasoning_content`)**: Disabled by default so pre-output retries (`thoughts_only`, `tool_protocol`, transient drops) remain intact. Set `GEMINI_OPENCODE_STREAM_THOUGHTS=1` (V1, V2, and Magpie) or `provider["gemini-app"].options.streamThoughts: true` in `opencode.json(c)` (V1 / Magpie) to stream verified native field `12.1` thoughts as `delta.reasoning_content` (SSE) and `message.reasoning_content` (JSON). Once thoughts stream on a turn, HTTP `200` is committed and post-thought automatic retries are disabled.
 
 ## Troubleshooting & Terms of Service (`NATIVE_PRECONDITION_REQUIRED`)
 

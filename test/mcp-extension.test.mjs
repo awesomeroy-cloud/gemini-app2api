@@ -2639,3 +2639,278 @@ test('MCP App UI (#34 trilingual i18n: EN / zh-HK / zh-CN, hostContext.locale, m
   assert.equal(hZh.rootEl.querySelector('[data-role="terms-status"]')?.open, true);
   assert.equal(hZh.rootEl.querySelector('[data-role="lang-toggle"][data-lang="en"]')?.focused, true);
 });
+
+test('Quota ordering stays deterministic (Current usage -> Weekly limit) across MCP tools, formatQuotaDisplay, and MCP App UI with silent auto-refresh', async (t) => {
+  // 1. Backend tools + formatQuotaDisplay sort reversed upstream rows deterministically
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-quota-order-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const authPath = path.join(dir, 'auth.json');
+  writeStoredCredential(authPath, {
+    refresh: 'ref-quota-order',
+    access: 'tok-quota-order',
+    expires: Date.now() + 3_600_000,
+    subscriptionTier: 'pro',
+    subscriptionRpc: 'GetUserStatus',
+    accountEmail: 'quota@example.com',
+  });
+  let fetchCount = 0;
+  const auth = createMcpAuthManager({ authPath, env: {} });
+  t.after(() => auth.dispose());
+  const handlers = createMcpToolHandlers({
+    authManager: auth,
+    fetchGoogleUsageInfo: async () => {
+      fetchCount++;
+      return { payload: Buffer.from(`mock-${fetchCount}`) };
+    },
+    decodeUsageInfo: () => ({
+      // Alternate upstream row order on every fetch to simulate Google's nondeterministic GetUsageInfo ordering
+      usageRows: fetchCount % 2 === 1
+        ? [
+            { label: 'Weekly limit', providerPercent: 40, providerTimestamp: '2026-12-20T00:00:00Z' },
+            { label: 'Bonus bucket', providerPercent: 10, providerTimestamp: null },
+            { label: 'Current usage', providerPercent: 15, providerTimestamp: '2026-12-16T08:00:00Z' },
+          ]
+        : [
+            { label: 'Current usage', providerPercent: 18, providerTimestamp: '2026-12-16T08:00:00Z' },
+            { label: 'Weekly limit', providerPercent: 42, providerTimestamp: '2026-12-20T00:00:00Z' },
+            { label: 'Bonus bucket', providerPercent: 10, providerTimestamp: null },
+          ],
+    }),
+    fetchGoogleSubscription: async () => ({ payload: Buffer.from('sub') }),
+    decodeSubscription: () => ({ tier: 'pro' }),
+  });
+
+  const q1 = await handlers.callTool('gemini_quota', {});
+  assert.deepEqual(
+    q1.structuredContent.quotaRows.map((r) => r.label),
+    ['Current usage', 'Weekly limit', 'Bonus bucket'],
+  );
+  const idxCurrent1 = q1.content[0].text.indexOf('Current usage');
+  const idxWeekly1 = q1.content[0].text.indexOf('Weekly limit');
+  assert.ok(idxCurrent1 > 0 && idxWeekly1 > idxCurrent1, 'text output must place Current usage before Weekly limit');
+
+  const q2 = await handlers.callTool('gemini_quota', {});
+  assert.deepEqual(
+    q2.structuredContent.quotaRows.map((r) => r.label),
+    ['Current usage', 'Weekly limit', 'Bonus bucket'],
+  );
+
+  // 2. MCP App UI defensively sorts reversed quotaRows AND runs silent auto-refresh (5m periodic + >60s resume)
+  const vm = await import('node:vm');
+  const html = renderAccountAppHtml();
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch);
+
+  class FakeEl {
+    constructor(tag) {
+      this.tagName = String(tag || 'DIV').toUpperCase();
+      this.attributes = new Map();
+      this.children = [];
+      this.listeners = new Map();
+      this._text = '';
+      this.className = '';
+      this.style = { setProperty() {} };
+      this.scrollWidth = 400;
+      this.scrollHeight = 600;
+    }
+    getBoundingClientRect() { return { width: 400, height: 600 }; }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    appendChild(child) { this.children.push(child); return child; }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    set innerHTML(v) { if (v === '') this.children = []; }
+    get textContent() { return this.children.length ? this.children.map((c) => c.textContent).join('') : this._text; }
+    set textContent(v) { this.children = []; this._text = String(v); }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (node) => {
+        for (const c of node.children || []) {
+          if (sel === '.quota-label' && String(c.className || '').split(/\s+/).includes('quota-label')) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  let fakeNow = 1_000_000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, runAt: fakeNow + Math.max(0, Number(ms) || 0) });
+    return id;
+  };
+  const fakeClearTimeout = (id) => { timers.delete(id); };
+  const flushMicrotasks = () => new Promise((r) => setImmediate(r));
+  const advanceTime = async (deltaMs) => {
+    fakeNow += deltaMs;
+    for (let guard = 0; guard < 20; guard++) {
+      const due = [...timers.entries()].filter(([, t]) => t.runAt <= fakeNow).sort((a, b) => a[1].runAt - b[1].runAt);
+      if (!due.length) break;
+      const [id, tObj] = due[0];
+      timers.delete(id);
+      tObj.fn();
+      await flushMicrotasks();
+    }
+  };
+
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const rootEl = new FakeEl('div');
+  const docEl = new FakeEl('html');
+  let docHidden = false;
+  const refreshCalls = [];
+
+  const documentMock = {
+    documentElement: docEl,
+    body: new FakeEl('body'),
+    get hidden() { return docHidden; },
+    getElementById: (id) => (id === 'root' ? rootEl : null),
+    createElement: (tag) => new FakeEl(tag),
+    createTextNode: (txt) => ({ textContent: String(txt), children: [] }),
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener: (type, fn) => { docListeners.get(type)?.delete(fn); },
+  };
+  const dispatchHostMessage = (data) => {
+    for (const fn of winListeners.get('message') || []) {
+      fn({ source: windowMock.parent, origin: 'https://host.local', data });
+    }
+  };
+  const windowMock = {
+    document: documentMock,
+    parent: {
+      postMessage: (msg) => {
+        if (msg?.method === 'ui/initialize') {
+          Promise.resolve().then(() => dispatchHostMessage({ jsonrpc: '2.0', id: msg.id, result: { hostContext: { locale: 'en' } } }));
+        } else if (msg?.method === 'tools/call' && msg.params?.name === 'gemini_account_ui_action' && msg.params?.arguments?.action === 'refresh_quota') {
+          refreshCalls.push(fakeNow);
+          const n = refreshCalls.length;
+          Promise.resolve().then(() => dispatchHostMessage({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              structuredContent: {
+                stateSeq: 10 + n,
+                signedIn: true,
+                accountEpoch: 1,
+                accountEmail: 'quota@example.com',
+                tierConfirmed: true,
+                subscriptionTier: 'pro',
+                tierLabel: 'Google AI Pro',
+                termsAccepted: true,
+                eligibleModels: ['gemini-neon'],
+                quotaIncluded: true,
+                // Deliberately send reversed order back from server to prove UI defensive sort
+                quotaRows: [
+                  { label: 'Weekly limit', remainingPercent: 60 - n, usedPercent: 40 + n },
+                  { label: 'Current usage', remainingPercent: 85 - n, usedPercent: 15 + n },
+                ],
+              },
+            },
+          }));
+        }
+      },
+    },
+    addEventListener: (type, fn) => {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener: (type, fn) => { winListeners.get(type)?.delete(fn); },
+  };
+  const FakeDate = class extends Date {
+    static now() { return fakeNow; }
+  };
+
+  vm.runInNewContext(scriptMatch[1], {
+    window: windowMock,
+    document: documentMock,
+    navigator: { language: 'en-US' },
+    Date: FakeDate,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    URL,
+    Promise,
+    Map,
+    Set,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Math,
+    Error,
+    Uint32Array,
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // Initial signed-in snapshot with reversed quotaRows -> rendered as [Current usage, Weekly limit]
+  dispatchHostMessage({
+    jsonrpc: '2.0',
+    method: 'ui/notifications/tool-result',
+    params: {
+      structuredContent: {
+        stateSeq: 1,
+        signedIn: true,
+        accountEpoch: 1,
+        accountEmail: 'quota@example.com',
+        tierConfirmed: true,
+        subscriptionTier: 'pro',
+        tierLabel: 'Google AI Pro',
+        termsAccepted: true,
+        eligibleModels: ['gemini-neon'],
+        quotaIncluded: true,
+        quotaRows: [
+          { label: 'Weekly limit', remainingPercent: 60, usedPercent: 40 },
+          { label: 'Current usage', remainingPercent: 85, usedPercent: 15 },
+        ],
+      },
+    },
+  });
+  await flushMicrotasks();
+  assert.deepEqual(rootEl.querySelectorAll('.quota-label').map((n) => n.textContent), ['Current usage', 'Weekly limit']);
+
+  // Focus while fresh (<60s) -> must NOT auto-refresh
+  fakeNow += 30_000;
+  for (const fn of winListeners.get('focus') || []) fn();
+  await flushMicrotasks();
+  assert.equal(refreshCalls.length, 0);
+
+  // Focus while stale (>=60s) -> triggers silent refresh_quota and keeps deterministic order
+  fakeNow += 35_000;
+  for (const fn of winListeners.get('focus') || []) fn();
+  await flushMicrotasks();
+  assert.equal(refreshCalls.length, 1);
+  assert.deepEqual(rootEl.querySelectorAll('.quota-label').map((n) => n.textContent), ['Current usage', 'Weekly limit']);
+
+  // Hidden panel at 5m boundary -> skips refresh while hidden (and stops spinning timers), then refreshes when visible again
+  docHidden = true;
+  await advanceTime(5 * 60 * 1000 + 100);
+  assert.equal(refreshCalls.length, 1);
+  assert.equal(timers.size, 0, 'hidden panel must not spin idle timers');
+  docHidden = false;
+  for (const fn of docListeners.get('visibilitychange') || []) fn();
+  await flushMicrotasks();
+  assert.equal(refreshCalls.length, 2);
+
+  // Periodic 5-minute auto-refresh while visible
+  await advanceTime(5 * 60 * 1000 + 100);
+  assert.equal(refreshCalls.length, 3);
+
+  // Teardown cleans up timers and visibility/focus listeners
+  dispatchHostMessage({ jsonrpc: '2.0', id: 999, method: 'ui/resource-teardown' });
+  await advanceTime(10 * 60 * 1000);
+  for (const fn of winListeners.get('focus') || []) fn();
+  await flushMicrotasks();
+  assert.equal(refreshCalls.length, 3);
+  assert.equal(docListeners.get('visibilitychange')?.size || 0, 0);
+  assert.equal(winListeners.get('focus')?.size || 0, 0);
+});

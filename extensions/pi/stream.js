@@ -185,6 +185,13 @@ class DefaultAssistantMessageEventStream {
   }
 }
 
+export function resolvePiStreamThoughts(env = process.env) {
+  const raw = typeof env?.GEMINI_PI_STREAM_THOUGHTS === 'string'
+    ? env.GEMINI_PI_STREAM_THOUGHTS.trim().toLowerCase()
+    : '';
+  return raw === '1' || raw === 'true';
+}
+
 export function defaultCreateAssistantMessageEventStream() {
   return new DefaultAssistantMessageEventStream();
 }
@@ -200,6 +207,9 @@ export function createGeminiStreamHandler({
   buildChatPayload = defaultBuildChatPayload,
   estimateUsage = defaultEstimateUsage,
   resolveAccessToken,
+  streamThoughts,
+  getStreamThoughts,
+  env = process.env,
 } = {}) {
   if (typeof createAssistantMessageEventStream !== 'function') {
     throw new TypeError('createAssistantMessageEventStream is required');
@@ -231,14 +241,82 @@ export function createGeminiStreamHandler({
       let started = false;
       let textBuffer = '';
       let pendingSurrogate = '';
+      let pendingThinkingSurrogate = '';
       let publishedBytes = 0;
+      let publishedThoughtBytes = 0;
       let toolCallCount = 0;
       let textBlock = null;
+      let thinkingBlock = null;
       let observedThinking = null;
       let hasToolCalls = false;
 
+      const includeThoughts =
+        options?.streamThoughts !== undefined
+          ? Boolean(options.streamThoughts)
+          : typeof getStreamThoughts === 'function'
+            ? Boolean(getStreamThoughts())
+            : streamThoughts !== undefined
+              ? Boolean(streamThoughts)
+              : resolvePiStreamThoughts(env);
+
       let promptChars = 0;
       let imageCount = 0;
+
+      function ensureThinkingBlock() {
+        if (!thinkingBlock) {
+          thinkingBlock = { type: 'thinking', thinking: '' };
+          partial.content.push(thinkingBlock);
+          const contentIndex = partial.content.length - 1;
+          stream.push({ type: 'thinking_start', contentIndex, partial });
+        }
+        return thinkingBlock;
+      }
+
+      function emitRawThinking(delta) {
+        if (!delta) return;
+        const block = ensureThinkingBlock();
+        block.thinking += delta;
+        publishedThoughtBytes += Buffer.byteLength(delta, 'utf8');
+        const contentIndex = partial.content.indexOf(block);
+        stream.push({
+          type: 'thinking_delta',
+          contentIndex,
+          delta,
+          partial,
+        });
+      }
+
+      function endThinkingBlock({ flushPending = true } = {}) {
+        if (pendingThinkingSurrogate) {
+          pendingThinkingSurrogate = '';
+          if (flushPending) {
+            emitRawThinking('\uFFFD');
+          }
+        }
+        if (thinkingBlock) {
+          const contentIndex = partial.content.indexOf(thinkingBlock);
+          if (contentIndex !== -1) {
+            stream.push({
+              type: 'thinking_end',
+              contentIndex,
+              content: thinkingBlock.thinking,
+              partial,
+            });
+          }
+          thinkingBlock = null;
+        }
+      }
+
+      function emitThinking(delta) {
+        if (!delta) return;
+        endTextBlock({ flushPending: true });
+        const combined = pendingThinkingSurrogate + delta;
+        const { ready, trailing } = splitCompleteCodePoints(combined);
+        pendingThinkingSurrogate = trailing;
+        if (ready) {
+          emitRawThinking(ready);
+        }
+      }
 
       function ensureTextBlock() {
         if (!textBlock) {
@@ -287,6 +365,7 @@ export function createGeminiStreamHandler({
 
       function emitText(delta) {
         if (!delta) return;
+        endThinkingBlock({ flushPending: true });
         const combined = pendingSurrogate + delta;
         const { ready, trailing } = splitCompleteCodePoints(combined);
         pendingSurrogate = trailing;
@@ -315,6 +394,7 @@ export function createGeminiStreamHandler({
       const getOutputCommitState = () => ({
         publishedBytes: started ? publishedBytes : 0,
         toolCallCount: started ? toolCallCount : 0,
+        streamCommitted: started,
       });
 
       try {
@@ -376,6 +456,8 @@ export function createGeminiStreamHandler({
               if (event.reset) {
                 if (!started) {
                   textBuffer = '';
+                  pendingSurrogate = '';
+                  pendingThinkingSurrogate = '';
                   return;
                 }
                 throw Object.assign(
@@ -389,6 +471,11 @@ export function createGeminiStreamHandler({
               }
               if (event.response?.id && !partial.responseId) {
                 partial.responseId = event.response.id;
+              }
+
+              if (includeThoughts && typeof event.reasoning_content === 'string' && event.reasoning_content.length > 0) {
+                await startOutput({ flushAll: false });
+                emitThinking(event.reasoning_content);
               }
 
               if (typeof event.content === 'string' && event.content.length > 0) {
@@ -405,6 +492,7 @@ export function createGeminiStreamHandler({
 
               if (event.call) {
                 await startOutput({ flushAll: true });
+                endThinkingBlock();
                 endTextBlock();
                 hasToolCalls = true;
                 toolCallCount++;
@@ -438,6 +526,7 @@ export function createGeminiStreamHandler({
 
             const turnResult = await provider.runTurn('pi-session', body, onDelta, {
               incrementalOutput: true,
+              includeThoughts,
               deferToolCalls: true,
               signal: options?.signal,
               recoveryCode,
@@ -481,6 +570,7 @@ export function createGeminiStreamHandler({
                 recoveryReason = turnError.toolProtocolReason ?? turnError.nativeEvidence?.toolProtocolReason ?? null;
                 textBuffer = '';
                 pendingSurrogate = '';
+                pendingThinkingSurrogate = '';
                 observedThinking = null;
                 delete partial.responseId;
                 continue;
@@ -491,9 +581,10 @@ export function createGeminiStreamHandler({
         }
 
         await startOutput({ flushAll: true });
+        endThinkingBlock();
         endTextBlock();
 
-        const est = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes });
+        const est = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes + publishedThoughtBytes });
         partial.usage = {
           input: est.prompt_tokens,
           output: est.completion_tokens,
@@ -509,14 +600,15 @@ export function createGeminiStreamHandler({
         stream.push({ type: 'done', reason: partial.stopReason, message: partial });
         stream.end();
       } catch (error) {
+        endThinkingBlock({ flushPending: started });
         endTextBlock({ flushPending: started });
         const isAborted =
           options?.signal?.aborted ||
           error?.code === 'NATIVE_TURN_ABORTED' ||
           error?.code === 'REQUEST_CANCELLED';
         const stopReason = isAborted ? 'aborted' : 'error';
-        if (publishedBytes > 0 || promptChars > 0 || imageCount > 0) {
-          const est = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes });
+        if (publishedBytes > 0 || publishedThoughtBytes > 0 || promptChars > 0 || imageCount > 0) {
+          const est = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes + publishedThoughtBytes });
           partial.usage = {
             input: est.prompt_tokens,
             output: est.completion_tokens,

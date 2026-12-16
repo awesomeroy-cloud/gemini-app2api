@@ -83,6 +83,7 @@ export async function fixture({
   downgradeBackoffRetries = 0,
   downgradeBackoffScheduleMs = undefined,
   downgradeBackoffJitter = undefined,
+  chatStreamThoughts = false,
 } = {}) {
   const directory = fs.mkdtempSync(
     path.join(
@@ -142,6 +143,7 @@ export async function fixture({
     downgradeBackoffRetries,
     ...(downgradeBackoffScheduleMs !== undefined ? { downgradeBackoffScheduleMs } : {}),
     ...(downgradeBackoffJitter !== undefined ? { downgradeBackoffJitter } : {}),
+    chatStreamThoughts,
     downloadImages,
     // Explicitly synthetic uploads; fixture requests never contact Google.
     uploadImages: async (_token, images) => images.map((image, index) => ({ mimeType: image.mimeType, blobId: `synthetic_blob_${index}` })),

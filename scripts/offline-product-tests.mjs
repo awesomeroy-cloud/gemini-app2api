@@ -82,6 +82,7 @@ export const productTests = Object.freeze([
   'test/openclaw-extension.test.mjs',
   'test/openclaw-package-build.test.mjs',
   'test/mcp-extension.test.mjs',
+  'test/mcp-gateway-mode.test.mjs',
   'test/mcp-package-build.test.mjs',
   'test/opencode-extension.test.mjs',
   'test/opencode-package-build.test.mjs',

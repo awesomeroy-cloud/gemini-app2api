@@ -24,6 +24,7 @@ export const ALLOWED_MCP_RUNTIME_FILES = Object.freeze([
   'extensions/mcp/server.js',
   'extensions/mcp/tools.js',
   'extensions/mcp/auth.js',
+  'extensions/mcp/gateway-client.js',
   'extensions/mcp/settings.js',
   'extensions/mcp/account-app.js',
   'extensions/pi/provider.js',

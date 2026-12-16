@@ -1,9 +1,9 @@
 import { createGeminiOAuthAuth } from './auth.js';
-import { createGeminiStreamHandler } from './stream.js';
+import { createGeminiStreamHandler, resolvePiStreamThoughts } from './stream.js';
 import { MODEL_SPECS } from '../../src/openai-contract.mjs';
 import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota-transport.mjs';
 import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
-import { decodeUsageInfo as defaultDecodeUsageInfo } from '../../src/gateway/quota.mjs';
+import { decodeUsageInfo as defaultDecodeUsageInfo, sortQuotaUsageRows } from '../../src/gateway/quota.mjs';
 import { decodeSubscription as defaultDecodeSubscription, isModelExcludedForTier } from '../../src/gateway/subscription.mjs';
 
 const BASE_URL = 'https://robinfrontend-pa.googleapis.com';
@@ -67,7 +67,7 @@ export function formatQuotaDisplay(usageInfo, subscriptionInfo) {
     const emptyMsg = 'No active quota limits reported for this account.';
     return header ? `${header}\n${emptyMsg}` : emptyMsg;
   }
-  const lines = usageInfo.usageRows.map((row) => {
+  const lines = sortQuotaUsageRows(usageInfo.usageRows).map((row) => {
     if (row.providerPercent === null || !Number.isFinite(row.providerPercent)) {
       const reset = row.providerTimestamp ? ` (resets: ${row.providerTimestamp})` : '';
       return `• ${row.label || 'Usage'}: N/A${reset}`;
@@ -132,6 +132,11 @@ export function registerGeminiAppExtension(pi, dependencies = {}) {
   const fetchSub = dependencies?.fetchGoogleSubscription || (dependencies?.fetchGoogleUsageInfo ? null : defaultFetchGoogleSubscription);
   const decodeUsage = dependencies?.decodeUsageInfo || defaultDecodeUsageInfo;
   const decodeSub = dependencies?.decodeSubscription || defaultDecodeSubscription;
+  let sessionStreamThoughts =
+    dependencies?.streamThoughts !== undefined
+      ? Boolean(dependencies.streamThoughts)
+      : resolvePiStreamThoughts(dependencies?.env ?? process.env);
+  const effectiveGetStreamThoughts = dependencies?.getStreamThoughts ?? (() => sessionStreamThoughts);
 
   if (dependencies?.createProvider === undefined) {
     const {
@@ -150,7 +155,10 @@ export function registerGeminiAppExtension(pi, dependencies = {}) {
         ...(dependencies?.fetchGoogleUsageInfo ? { fetchGoogleUsageInfo: dependencies.fetchGoogleUsageInfo } : {}),
         ...(dependencies?.decodeSubscription ? { decodeSubscription: dependencies.decodeSubscription } : {}),
       });
-    const streamHandler = createGeminiStreamHandler(streamDependencies);
+    const streamHandler = createGeminiStreamHandler({
+      ...streamDependencies,
+      getStreamThoughts: effectiveGetStreamThoughts,
+    });
     pi.registerProvider(PROVIDER_ID, {
       name: 'Google Gemini App',
       baseUrl: BASE_URL,
@@ -180,7 +188,10 @@ export function registerGeminiAppExtension(pi, dependencies = {}) {
       },
     });
   } else {
-    const provider = createGeminiAppProvider(dependencies);
+    const provider = createGeminiAppProvider({
+      ...dependencies,
+      getStreamThoughts: effectiveGetStreamThoughts,
+    });
     pi.registerProvider(provider);
   }
 
@@ -217,6 +228,36 @@ export function registerGeminiAppExtension(pi, dependencies = {}) {
       } catch (err) {
         ctx.ui?.notify?.(`Failed to fetch Gemini quota: ${err.message}`, 'error');
       }
+    },
+  });
+
+  pi.registerCommand('gemini-thoughts', {
+    description: 'Toggle live Gemini thought streaming for this session (on|off|toggle|status)',
+    handler: async (args, ctx) => {
+      const arg = typeof args === 'string' ? args.trim().toLowerCase() : '';
+      if (!arg || arg === 'status') {
+        ctx.ui?.notify?.(
+          `Gemini live thought streaming is currently ${sessionStreamThoughts ? 'ON' : 'OFF'}. Usage: /gemini-thoughts on|off|toggle`,
+          'info',
+        );
+        return;
+      }
+      if (arg === 'on' || arg === 'true' || arg === '1') {
+        sessionStreamThoughts = true;
+      } else if (arg === 'off' || arg === 'false' || arg === '0') {
+        sessionStreamThoughts = false;
+      } else if (arg === 'toggle') {
+        sessionStreamThoughts = !sessionStreamThoughts;
+      } else {
+        ctx.ui?.notify?.('Invalid argument. Usage: /gemini-thoughts on|off|toggle|status', 'warning');
+        return;
+      }
+      ctx.ui?.notify?.(
+        sessionStreamThoughts
+          ? 'Gemini live thought streaming enabled for this session (automatic post-thought retry is disabled once thoughts stream).'
+          : 'Gemini live thought streaming disabled for this session (full automatic pre-output recovery restored).',
+        'info',
+      );
     },
   });
 }

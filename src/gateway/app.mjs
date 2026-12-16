@@ -4,7 +4,12 @@ import crypto from "node:crypto";
 import net from "node:net";
 import { TextDecoder } from "node:util";
 import * as protocol from "../native-provider.mjs";
-import { CANONICAL_BUILT, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from "../openai-contract.mjs";
+import {
+  CANONICAL_BUILT,
+  CANONICAL_PROMPT_CHARS,
+  CANONICAL_IMAGE_COUNT,
+  resolveNativeSearchMaxPromptBytes,
+} from "../openai-contract.mjs";
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
 import { Security } from "./security.mjs";
 import { openDirectTurn, NATIVE_ORIGIN } from "./native-transport.mjs";
@@ -42,7 +47,8 @@ import {
   normalizeGeminiGenerateMusicArgs,
   normalizeGeminiGenerateVideoArgs,
   formatMcpCitationsMarkdown,
-  formatGatewayPoolQuotaSummary,
+  buildGatewayPoolQuotaSummary,
+  formatGatewayPoolQuotaText,
   jsonRpcError,
 } from './mcp-core.mjs';
 import {
@@ -174,6 +180,13 @@ function parseIPv6Words(bareHost) {
     ...right,
   ];
   return groups.length === 8 ? groups.map((g) => parseInt(g, 16)) : null;
+}
+/** Parse optional GATEWAY_CHAT_STREAM_THOUGHTS ('0' or '1'; default false). */
+export function parseChatStreamThoughtsEnv(value) {
+  if (value === undefined || value === null || value === "") return false;
+  if (value === "0") return false;
+  if (value === "1") return true;
+  throw fault("INVALID_CHAT_STREAM_THOUGHTS", 400);
 }
 /** Parse optional GATEWAY_ALLOWED_PROBE_HOSTS (comma-separated string or array of host[:port]). */
 export function parseProbeHosts(value) {
@@ -395,8 +408,16 @@ export function createGateway({
   downgradeBackoffRetries = undefined,
   downgradeBackoffScheduleMs = DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS,
   downgradeBackoffJitter = 0.15,
+  nativeSearchMaxPromptBytes = undefined,
+  chatStreamThoughts = false,
 } = {}) {
   if (!store) throw new TypeError("store required");
+  if (typeof chatStreamThoughts !== "boolean") {
+    throw fault("INVALID_CHAT_STREAM_THOUGHTS", 400);
+  }
+  const effectiveNativeSearchMaxPromptBytes = resolveNativeSearchMaxPromptBytes(
+    nativeSearchMaxPromptBytes ?? process.env.GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES,
+  );
   if (queueWaitMs !== undefined && (!Number.isSafeInteger(queueWaitMs) || (queueWaitMs !== 0 && (queueWaitMs < 100 || queueWaitMs > 90000)))) {
     throw fault("INVALID_QUEUE_WAIT_MS");
   }
@@ -616,8 +637,15 @@ export function createGateway({
       canonical =
         preNormalized ??
         (route === "responses"
-          ? protocol.normalizeResponsesRequest(body, { maxImages, includePrompts: false }).body
-          : protocol.normalizeChatRequest(body, { maxImages }));
+          ? protocol.normalizeResponsesRequest(body, {
+              maxImages,
+              nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
+              includePrompts: false,
+            }).body
+          : protocol.normalizeChatRequest(body, {
+              maxImages,
+              nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
+            }));
       if (settings.allowRemoteImages !== true && canonical.messages.some(message =>
         Array.isArray(message.content) && message.content.some(part =>
           part.type === "image_url" && /^https?:/i.test(part.image_url.url))))
@@ -685,6 +713,7 @@ export function createGateway({
     let outputIncomplete = false;
     let firstByteAt = null;
     let capturedReply = "";
+    let capturedReasoning = "";
     let capturedToolCalls = [];
     let capturedError = null;
     let capturedRenderedPrompt = "";
@@ -783,11 +812,22 @@ export function createGateway({
         }
         let attemptTiming = null;
         try { attemptTiming = requestTimings.startAttempt(); } catch {}
+        const includeThoughts = Boolean(
+          chatStreamThoughts &&
+          route === "chat" &&
+          !playground &&
+          !mcp &&
+          !accountTestId &&
+          !canonical.native_search &&
+          !canonical.native_youtube,
+        );
         const baseTurnOptions = {
           ...context,
           timeoutMs: settings.timeoutMs,
           preNormalized: true,
+          nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
           incrementalOutput: true,
+          includeThoughts,
           deferToolCalls: true,
           outputMode: outputStreaming ? 'stream' : 'buffered',
           getOutputCommitState: delivery.outputCommitState,
@@ -900,6 +940,7 @@ export function createGateway({
       const result = output.result;
       if (firstByteAt === null) firstByteAt = Date.now();
       capturedReply = typeof result.content === "string" ? result.content : "";
+      capturedReasoning = typeof result.reasoning_content === "string" ? result.reasoning_content : "";
       capturedToolCalls = Array.isArray(result.calls) ? result.calls : [];
       capturedRenderedPrompt = typeof result.renderedPrompt === "string" ? result.renderedPrompt : "";
       capturedAnnotations = Array.isArray(result.annotations) && result.annotations.length ? result.annotations : null;
@@ -979,6 +1020,7 @@ export function createGateway({
       nativeEvidence = safeNativeEvidence(error.nativeEvidence);
       capturedError = { ...errorPayload(error).error, ...(nativeEvidence ? { nativeEvidence } : {}) };
       if (!capturedReply && typeof error.partialResult?.content === "string") capturedReply = error.partialResult.content;
+      if (!capturedReasoning && typeof error.partialResult?.reasoning_content === "string") capturedReasoning = error.partialResult.reasoning_content;
       if (!capturedToolCalls.length && Array.isArray(error.partialResult?.calls)) capturedToolCalls = error.partialResult.calls;
       if (!capturedRenderedPrompt) capturedRenderedPrompt = typeof error.partialResult?.renderedPrompt === "string" ? error.partialResult.renderedPrompt : (typeof error.renderedPrompt === "string" ? error.renderedPrompt : "");
       if (resolvedThinkingLevel === null && Number.isSafeInteger(error.partialResult?.thinkingLevel)) resolvedThinkingLevel = error.partialResult.thinkingLevel;
@@ -1088,11 +1130,12 @@ export function createGateway({
           : `/v1/${route === "responses" ? "responses" : "chat/completions"}`;
         const accountLabel = accountId ? (accounts.list().find((a) => a.id === accountId)?.label || accountId) : "";
         const toolCallBytes = capturedToolCalls.reduce((total, call) => total + Buffer.byteLength(JSON.stringify(call), "utf8"), 0);
+        const reasoningBytes = Buffer.byteLength(capturedReasoning, "utf8");
         const cachedPromptChars = delivery.cachedPromptChars ?? 0;
         const usage = estimateUsage({
           promptChars: canonical[CANONICAL_PROMPT_CHARS] ?? 0,
           imageCount: canonical[CANONICAL_IMAGE_COUNT] ?? 0,
-          outputBytes: Buffer.byteLength(capturedReply, "utf8") + toolCallBytes,
+          outputBytes: Buffer.byteLength(capturedReply, "utf8") + reasoningBytes + toolCallBytes,
           cachedPromptChars,
         });
         const cachedTokens = usage.prompt_tokens_details?.cached_tokens ?? 0;
@@ -1141,9 +1184,10 @@ export function createGateway({
           params: {
             thinking_level: canonical.thinking_level,
             reasoning_effort: canonical.reasoning_effort ?? canonical.reasoning?.effort ?? null,
-            native_search: Boolean(canonical.native_search),
+            native_search: canonical.native_search || false,
             native_youtube: Boolean(canonical.native_youtube),
             ...(capturedNativeYoutube ? { nativeYoutube: capturedNativeYoutube } : {}),
+            ...(capturedReasoning ? { reasoningChars: capturedReasoning.length, reasoningContent: capturedReasoning } : {}),
             stream: outputStreaming,
             route,
             ...(mcpContext ? { mcp: mcpContext } : {}),
@@ -2268,8 +2312,15 @@ export function createGateway({
           }
           const maxImages = effectiveMaxImages(settings);
           const canonical = route === 'responses'
-            ? protocol.normalizeResponsesRequest(body, { maxImages, includePrompts: false }).body
-            : protocol.normalizeChatRequest(body, { maxImages });
+            ? protocol.normalizeResponsesRequest(body, {
+                maxImages,
+                nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
+                includePrompts: false,
+              }).body
+            : protocol.normalizeChatRequest(body, {
+                maxImages,
+                nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
+              });
           if (settings.allowRemoteImages !== true && canonical.messages.some(message =>
             Array.isArray(message.content) && message.content.some(part =>
               part.type === "image_url" && /^https?:/i.test(part.image_url.url)))) {
@@ -2911,12 +2962,13 @@ export function createGateway({
                 };
               }
               if (name === "gemini_quota") {
-                const text = formatGatewayPoolQuotaSummary({
+                const structuredContent = buildGatewayPoolQuotaSummary({
                   overviewData: overview(),
                   accountsList: accounts.list(),
                 });
+                const text = formatGatewayPoolQuotaText(structuredContent);
                 recordStandaloneMcp({ status: 200, reply: text });
-                return { content: [{ type: "text", text }] };
+                return { content: [{ type: "text", text }], structuredContent };
               }
               recordStandaloneMcp({ status: 400, error: { code: "UNKNOWN_MCP_TOOL", message: `Unknown tool: ${name}` }, errorCode: "UNKNOWN_MCP_TOOL" });
               return { isError: true, content: [{ type: "text", text: `Unknown tool: ${name}` }] };

@@ -34,6 +34,7 @@ const fixed = [
   ".dockerignore",
   "Dockerfile",
   "compose.yaml",
+  ".github/FUNDING.yml",
   ".github/workflows/ci.yml",
   ".github/workflows/docker-publish.yml",
   ".github/ISSUE_TEMPLATE/bug_report.yml",

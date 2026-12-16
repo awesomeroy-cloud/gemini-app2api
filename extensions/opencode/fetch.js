@@ -5,9 +5,10 @@ import { createImageBlobCache } from '../../src/gateway/image-upload.mjs';
 import { TOOL_ERRORS, automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.mjs';
 import { canCompleteInterruptedOutput } from '../../src/gateway/output-recovery.mjs';
 import { measurePromptImagePayload, estimateUsage } from '../../src/openai-usage.mjs';
-import { toChatAnnotations } from '../../src/openai-contract.mjs';
+import { REASONING_EFFORT_LEVELS, toChatAnnotations } from '../../src/openai-contract.mjs';
 import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.mjs';
 import { normalizeOpenCodeModelId } from './models.js';
+import { normalizeMediaParts } from './media.js';
 
 const KEEPALIVE_INTERVAL_MS = 15_000;
 const DEFAULT_TIMEOUT_MS = 300_000;
@@ -113,6 +114,84 @@ function getRequestSignal(input, init) {
   return init?.signal ?? (input instanceof Request ? input.signal : undefined);
 }
 
+function getRequestHeader(input, init, name) {
+  const headers = init?.headers ?? (input instanceof Request ? input.headers : undefined);
+  if (!headers) return '';
+  try {
+    return String(new Headers(headers).get(name) ?? '').trim();
+  } catch {
+    return '';
+  }
+}
+
+// Map Magpie's selected variant effort (x-magpie-effort) and OpenCode's variant
+// option casing into the canonical reasoning_effort field this plugin accepts.
+function applyReasoningEffortInput(rawBody, magpieEffort) {
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) return rawBody;
+
+  if (Object.hasOwn(rawBody, 'reasoningEffort')) {
+    const rawCamel = rawBody.reasoningEffort;
+    delete rawBody.reasoningEffort;
+    if (rawCamel !== undefined) {
+      const camelEffort =
+        typeof rawCamel === 'string' && rawCamel.length <= 32 ? rawCamel.trim().toLowerCase() : rawCamel;
+      if (rawBody.reasoning_effort === undefined) {
+        rawBody.reasoning_effort = camelEffort;
+      } else {
+        const existing =
+          typeof rawBody.reasoning_effort === 'string' && rawBody.reasoning_effort.length <= 32
+            ? rawBody.reasoning_effort.trim().toLowerCase()
+            : rawBody.reasoning_effort;
+        if (existing !== camelEffort) {
+          throw Object.assign(new Error('Conflicting reasoning_effort and reasoningEffort values'), {
+            code: 'CONFLICTING_THINKING_SETTINGS',
+            status: 400,
+            param: 'reasoning_effort',
+          });
+        }
+        rawBody.reasoning_effort = existing;
+      }
+    }
+  }
+
+  const effort = typeof magpieEffort === 'string' ? magpieEffort.trim().toLowerCase() : '';
+  if (effort) {
+    if (!Object.hasOwn(REASONING_EFFORT_LEVELS, effort)) {
+      throw Object.assign(new Error('Invalid reasoning effort'), {
+        code: 'INVALID_REASONING_EFFORT',
+        status: 400,
+        param: 'reasoning_effort',
+      });
+    }
+    if (
+      rawBody.reasoning_effort === undefined ||
+      (typeof rawBody.reasoning_effort === 'string' && rawBody.reasoning_effort.length <= 32)
+    ) {
+      rawBody.reasoning_effort = effort;
+    }
+    if (rawBody.reasoning && typeof rawBody.reasoning === 'object' && !Array.isArray(rawBody.reasoning)) {
+      if (
+        rawBody.reasoning.effort === undefined ||
+        (typeof rawBody.reasoning.effort === 'string' && rawBody.reasoning.effort.length <= 32)
+      ) {
+        rawBody.reasoning = { ...rawBody.reasoning, effort };
+      }
+    }
+    // Only clear valid synchronous thinking_level values (0, 1, 2, 4 per openai-contract.mjs);
+    // leave invalid values (including 3 / Deep Think) intact so core thinkingSettings() rejects them.
+    if (
+      rawBody.thinking_level === 0 ||
+      rawBody.thinking_level === 1 ||
+      rawBody.thinking_level === 2 ||
+      rawBody.thinking_level === 4
+    ) {
+      delete rawBody.thinking_level;
+    }
+  }
+
+  return rawBody;
+}
+
 export function createOpenCodeFetch({
   resolveAccessToken,
   getSubscriptionTier = () => 'unknown',
@@ -124,6 +203,7 @@ export function createOpenCodeFetch({
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
   sseHighWaterBytes = DEFAULT_SSE_HIGH_WATER_BYTES,
   sseMaxBufferedBytes = DEFAULT_SSE_MAX_BUFFERED_BYTES,
+  streamThoughts = false,
 } = {}) {
   if (typeof resolveAccessToken !== 'function') {
     throw new TypeError('resolveAccessToken is required');
@@ -168,9 +248,22 @@ export function createOpenCodeFetch({
           });
         }
       } catch (err) {
-        throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
-          code: err?.code || 'OAUTH_REFRESH_FAILED',
-          status: 401,
+        if (err?.code === 'REQUEST_DEADLINE' || signal?.reason?.code === 'REQUEST_DEADLINE') {
+          throw Object.assign(new Error('Gemini turn timed out during auth.'), {
+            code: 'NATIVE_TURN_TIMEOUT',
+            status: 504,
+          });
+        }
+        if (signal?.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError') {
+          throw Object.assign(new Error('Request aborted'), {
+            code: 'NATIVE_TURN_ABORTED',
+            status: 499,
+          });
+        }
+        const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 401;
+        throw Object.assign(new Error(err instanceof Error ? err.message : String(err)), {
+          code: typeof err?.code === 'string' && err.code ? err.code : 'OAUTH_REFRESH_FAILED',
+          status,
         });
       }
 
@@ -200,6 +293,7 @@ export function createOpenCodeFetch({
       try {
         return await provider.runTurn('opencode-session', payload, onDelta, {
           incrementalOutput: Boolean(payload.stream),
+          includeThoughts: Boolean(streamThoughts),
           deferToolCalls: true,
           signal,
           recoveryCode,
@@ -208,8 +302,14 @@ export function createOpenCodeFetch({
           timeoutMs,
         });
       } catch (err) {
+        if (err?.code === 'NATIVE_TURN_TIMEOUT' && err.nativeEvidence?.phase) {
+          err.message = `Gemini turn timed out during ${err.nativeEvidence.phase}.`;
+        }
         const commitState = getOutputCommitState();
-        const committed = commitState.publishedBytes > 0 || commitState.toolCallCount > 0;
+        const committed =
+          commitState.publishedBytes > 0 ||
+          commitState.toolCallCount > 0 ||
+          commitState.streamCommitted === true;
         if (!committed && !signal?.aborted) {
           if ((err?.code === 'NATIVE_PERMISSION_OR_AUTH' || err?.code === 'NATIVE_AUTH_REJECTED') && !authRefreshed) {
             authRefreshed = true;
@@ -246,8 +346,13 @@ export function createOpenCodeFetch({
     let rawBody;
     try {
       rawBody = await readRequestJson(input, init);
+      applyReasoningEffortInput(rawBody, getRequestHeader(input, init, 'x-magpie-effort'));
+      normalizeMediaParts(rawBody);
     } catch (err) {
-      return jsonErrorResponse(Object.assign(err, { code: 'INVALID_JSON', status: 400 }));
+      return jsonErrorResponse(Object.assign(err, {
+        code: err?.code || 'INVALID_JSON',
+        status: err?.status || 400,
+      }));
     }
 
     const requestedModel = normalizeOpenCodeModelId(rawBody?.model);
@@ -267,11 +372,13 @@ export function createOpenCodeFetch({
           requestedModel,
           signal: callerSignal,
           onDelta: () => {},
-          getOutputCommitState: () => ({ publishedBytes: 0, toolCallCount: 0 }),
+          getOutputCommitState: () => ({ publishedBytes: 0, toolCallCount: 0, streamCommitted: false }),
           onModelResolved: (m) => { effectiveModel = m; },
         });
         const outputBytes = Buffer.byteLength(
-          (result.content || '') + (result.calls?.length ? JSON.stringify(result.calls) : ''),
+          (result.reasoning_content || '') +
+            (result.content || '') +
+            (result.calls?.length ? JSON.stringify(result.calls) : ''),
           'utf8',
         );
         const usage = estimateUsage({ promptChars, imageCount, outputBytes });
@@ -279,6 +386,9 @@ export function createOpenCodeFetch({
         const message = {
           role: 'assistant',
           content: result.calls?.length && !result.content ? null : (result.content || ''),
+          ...(typeof result.reasoning_content === 'string' && result.reasoning_content.length > 0
+            ? { reasoning_content: result.reasoning_content }
+            : {}),
           ...(result.calls?.length ? { tool_calls: result.calls } : {}),
           ...(result.annotations?.length ? { annotations: toChatAnnotations(result.annotations) } : {}),
         };
@@ -345,6 +455,7 @@ export function createOpenCodeFetch({
     let streamError = null;
     let drainWaiters = [];
     let publishedBytes = 0;
+    let publishedThoughtBytes = 0;
     let toolCallCount = 0;
     let sentRole = false;
     let emittedAny = false;
@@ -381,7 +492,7 @@ export function createOpenCodeFetch({
     if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
       deadlineTimer = setTimeout(() => {
         streamAbort.abort(
-          Object.assign(new Error('OpenCode stream timeout'), { code: 'NATIVE_TURN_TIMEOUT', status: 504 }),
+          Object.assign(new Error('OpenCode stream timeout'), { code: 'REQUEST_DEADLINE', status: 504 }),
         );
       }, timeoutMs);
       deadlineTimer.unref?.();
@@ -541,11 +652,23 @@ export function createOpenCodeFetch({
           rawBody,
           requestedModel,
           signal: streamAbort.signal,
-          getOutputCommitState: () => ({ publishedBytes, toolCallCount }),
+          getOutputCommitState: () => ({ publishedBytes, toolCallCount, streamCommitted: sentRole }),
           onModelResolved: (m) => { effectiveModel = m; },
           onDelta: async (ev) => {
             if (!ev || typeof ev !== 'object') return;
-            if (ev.reset && !emittedAny) return;
+            if (ev.reset) {
+              if (!emittedAny && !sentRole) return;
+              throw Object.assign(
+                new Error('Upstream stream reset after output already started'),
+                { code: 'NON_MONOTONIC_NATIVE_RESPONSE' },
+              );
+            }
+            if (streamThoughts && typeof ev.reasoning_content === 'string' && ev.reasoning_content.length > 0) {
+              ensureRoleSent();
+              emittedAny = true;
+              publishedThoughtBytes += Buffer.byteLength(ev.reasoning_content, 'utf8');
+              await sendDeltaChunk({ reasoning_content: ev.reasoning_content }, null);
+            }
             if (typeof ev.content === 'string' && ev.content.length > 0) {
               ensureRoleSent();
               emittedAny = true;
@@ -567,7 +690,7 @@ export function createOpenCodeFetch({
         const annotations = result.annotations?.length ? toChatAnnotations(result.annotations) : null;
         await sendDeltaChunk(annotations ? { annotations } : {}, finishReason);
         if (includeUsage) {
-          const usage = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes });
+          const usage = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes + publishedThoughtBytes });
           await sendUsageChunk(usage);
         }
         await pushSse('data: [DONE]\n\n');
@@ -584,13 +707,16 @@ export function createOpenCodeFetch({
           return;
         }
         try {
+          const isClientAborted =
+            Boolean(callerSignal?.aborted) ||
+            (streamAbort.signal.aborted === true && streamAbort.signal.reason?.code !== 'REQUEST_DEADLINE');
           if (
             canCompleteInterruptedOutput({
               error: err,
               publishedBytes,
               callCount: toolCallCount,
               hasVisibleText: publishedBytes > 0,
-              aborted: streamAbort.signal.aborted === true,
+              aborted: isClientAborted,
               allowPrefixPartialOnTransport: false,
               salvageToolErrors: true,
               toolErrors: TOOL_ERRORS,
@@ -598,7 +724,7 @@ export function createOpenCodeFetch({
           ) {
             await sendDeltaChunk({}, toolCallCount > 0 ? 'tool_calls' : 'stop', { incomplete: true });
             if (includeUsage) {
-              const usage = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes });
+              const usage = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes + publishedThoughtBytes });
               await sendUsageChunk(usage);
             }
             await pushSse('data: [DONE]\n\n');

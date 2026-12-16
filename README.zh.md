@@ -20,6 +20,7 @@
 ![Zero Runtime Dependencies](https://img.shields.io/badge/runtime%20dependencies-0-0A84FF)
 ![Docker Ready](https://img.shields.io/badge/docker-ready-2496ED?logo=docker&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748B)](LICENSE)
+[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ShawTim)
 
 [English](README.md) · **繁體中文** · [简体中文](README.zh-CN.md) · [快速開始](#quick-start) · [連接客戶端](#connect-your-client) · [模型與配額](#quota-consumption) · [API 參考](docs/API_SUPPORT.md) · [維運指南](docs/OPERATIONS.md)
 
@@ -226,8 +227,8 @@ Gemini AI Pro 帳戶實測 `GetUsageInfo` 參考數據（`neon_pro_policy`，非
 
 <div align="center">
 
-[MIT 授權](LICENSE) · [免責聲明](DISCLAIMER.md) · [安全政策](SECURITY.md) · [貢獻指南](CONTRIBUTING.md)
+[MIT 授權](LICENSE) · [免責聲明](DISCLAIMER.md) · [安全政策](SECURITY.md) · [貢獻指南](CONTRIBUTING.md) · [贊助支持](https://github.com/sponsors/ShawTim)
 
-<sub>非官方自架互通性軟體。不分發任何 Google 二進位檔、憑證、Token、帳戶或模型額度。</sub>
+<sub>非官方自架互通性軟體。不分發任何 Google 二進位檔、憑證、Token、帳戶或模型額度。贊助純屬自願支持開源維護與測試成本；所有功能完全免費開放，不設付費牆或商業 SLA。</sub>
 
 </div>

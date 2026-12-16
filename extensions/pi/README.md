@@ -90,9 +90,10 @@ Optional environment overrides if using your own OAuth desktop client:
 >
 > **Auto-Compaction**: The configured `contextWindow` (`512,000` for Neon/Carbon/Hydrogen; `128,000` for Flash Lite/Auto) works automatically with Pi's proactive compaction (`contextWindow - reserveTokens`) and `413` context-overflow recovery compaction (or manual `/compact`).
 
-## Commands
+## Commands & Opt-in Thought Streaming
 
 - `/gemini-quota` — Fetches and displays your signed-in account's detected subscription tier, rolling usage percentages, and reset timestamps.
+- `/gemini-thoughts [on|off|toggle|status]` — Toggles live native thought streaming (`thinking_start` / `thinking_delta` / `thinking_end` blocks from verified field `12.1` thoughts) for the current Pi session. Off by default to preserve full automatic pre-output recovery (`thoughts_only`, `tool_protocol`, and short-output retries); set `GEMINI_PI_STREAM_THOUGHTS=1` (or `true`) to enable on startup. Once thoughts begin streaming on a turn, automatic post-thought retry is disabled for that turn.
 
 ## Security & Privacy
 

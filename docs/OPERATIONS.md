@@ -18,9 +18,9 @@ Browser → same-origin /admin/ → HttpOnly session + CSRF → local operations
 Private state → scrypt admin hash / SHA-256 + 0600 copyable gateway keys / OAuth profile + refresh tokens
 ```
 
-The gateway entry point is `src/gateway-server.mjs`. Runtime transport relies solely on Node.js built-in modules (`node:http2`, `node:http`, `node:crypto`, `node:fs`) with zero third-party production npm dependencies. Caller-defined functions use the explicit validated prompt-tool protocol rather than native structured function calling, while `native_search: true` opts into the bounded Gemini-native Google Search path documented in [API_SUPPORT.md](API_SUPPORT.md#native-search-integration-status).
+The gateway entry point is `src/gateway-server.mjs`. Runtime transport relies solely on Node.js built-in modules (`node:http2`, `node:http`, `node:crypto`, `node:fs`) with zero third-party production npm dependencies. Caller-defined functions use the explicit validated prompt-tool protocol rather than native structured function calling, while `native_search: true | "auto"` opts into the bounded Gemini-native Google Search path documented in [API_SUPPORT.md](API_SUPPORT.md#native-search-integration-status).
 
-預設入口為 `src/gateway-server.mjs`，直接以 Node.js 內建模組建立獨立 HTTP/2 傳輸，無任何第三方 runtime npm 依賴。客戶端工具採用明示驗證之提示詞協定（Prompt protocol）；`native_search: true` 則為獨立之 Gemini 原生搜尋路徑。
+預設入口為 `src/gateway-server.mjs`，直接以 Node.js 內建模組建立獨立 HTTP/2 傳輸，無任何第三方 runtime npm 依賴。客戶端工具採用明示驗證之提示詞協定（Prompt protocol）；`native_search: true | "auto"` 則為獨立之 Gemini 原生搜尋路徑。
 
 ## Managing a provisioned local deployment
 
@@ -120,10 +120,12 @@ Open `/admin/` → sign in → **Accounts** → **Google sign-in**, and complete
 | `GATEWAY_EMPTY_RESPONSE_FAILOVER=1` | Switch once to another eligible account on a verified empty upstream response; default off |
 | `GATEWAY_AUTOMATIC_RECOVERY=1` | Integrated quota + transport + verified-empty + tool-format recovery (up to `4` non-quota attempts across eligible accounts, plus `1` bounded same-account retry for single-account pools on non-quota/non-auth failures, within the original deadline); default off |
 | `GATEWAY_NATIVE_YOUTUBE=1` | Default state (`0` = off, `1` = on) for Native YouTube video analysis (`native_youtube` / MCP `gemini_youtube`) when no explicit override is saved in Admin Settings or via `gemini-gateway native-youtube on\|off\|default`; default off |
+| `GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES` | Optional integer UTF-8 byte ceiling for `native_search` (`true` or `"auto"`) canonical prompts, range `16384`–`4194304` (default `16384` / `16 KiB`; invalid values fail fast at startup; `native_youtube` remains fixed at `16 KiB`). Raising this limit increases prompt-injection exfiltration surface with live web search, prefill latency against the `180s` timeout cap, and tail-context pressure; when combined with `GEMINI_PROMPT_MAX_CHARS`, whichever limit is lower triggers first |
+| `GATEWAY_CHAT_STREAM_THOUGHTS=1` | Optional opt-in (`0` = off, `1` = on; invalid values fail fast at startup with `INVALID_CHAT_STREAM_THOUGHTS`) to stream verified native field `12.1` thoughts as `delta.reasoning_content` (SSE) / `message.reasoning_content` (JSON) strictly on `/v1/chat/completions` (excluding `/v1/responses`, MCP, Playground, Account Tests, `native_search`, and `native_youtube`). Default off; once thoughts flush, HTTP `200` is committed and post-thought automatic retries (`thoughts_only`, `tool_protocol`, `short_output`, failover) are disabled |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | Optional standard outbound HTTP(S) `CONNECT` proxy for Google OAuth and native HTTP/2 RPCs (direct connection when unset); native HTTP/2 turns also send `15s` `PING` + TCP keepalives |
 | `GATEWAY_LIVE_VALIDATION=1` | Strict single-attempt validation mode (disables general failover) |
 | `timeoutMs` / `maxConcurrent` | `180,000 ms` / `8` (admin `PATCH` ranges: `1,000–600,000 ms` / `1–64`; per-account concurrency fixed at `2`) |
-| Body / prompt bounds | `4 MiB` HTTP JSON / `4 MiB` rendered UTF-8 prompt (`16 KiB` for `native_search: true`); optional `maxPromptBytes` (`0` = off) |
+| Body / prompt bounds | `4 MiB` HTTP JSON / `4 MiB` rendered UTF-8 prompt (`16 KiB` default for `native_search: true \| "auto"`, configurable via `GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES`; `16 KiB` fixed for `native_youtube: true`); optional `maxPromptBytes` (`0` = off) |
 | Session routing TTL / capacity | `3,600,000 ms` / `256` (admin `PATCH` ranges: `1,000–86,400,000 ms` / `1–4,096`) |
 | `continuation` | `false` only (`true` rejected with `UNSUPPORTED_CONTINUATION`; callers replay full history) |
 
