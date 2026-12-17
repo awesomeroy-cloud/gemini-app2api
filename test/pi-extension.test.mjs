@@ -1821,7 +1821,7 @@ test('Pi registers gemini-carbon with Neon-equivalent metadata and hides it from
   assert.equal(carbon.name, 'Gemini Carbon');
   assert.equal(carbon.provider, 'gemini-app');
   assert.equal(carbon.api, 'gemini-app-api');
-  assert.equal(carbon.contextWindow, 512000);
+  assert.equal(carbon.contextWindow, 256000);
   assert.equal(carbon.maxTokens, 16384);
   assert.equal(carbon.reasoning, true);
   assert.deepEqual(carbon.input, ['text', 'image']);

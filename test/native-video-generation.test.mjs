@@ -926,6 +926,12 @@ test('Review P1 regressions: foreign tool isolation, early commit replay safety,
   const apiKey = createdKey.key ?? createdKey;
   const accountList = [
     {
+      id: 'acc-pro-1',
+      enabled: true,
+      status: 'ready',
+      subscription: { source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: 'ok', nativeTier: 2, tier: 'pro' },
+    },
+    {
       id: 'acc-free',
       enabled: true,
       status: 'ready',
@@ -993,7 +999,7 @@ test('Review P1 regressions: foreign tool isolation, early commit replay safety,
   const base = await gw.listen({ host: '127.0.0.1', port: 0 });
   t.after(() => gw.close());
 
-  // P1-05: Confirmed Free account must NEVER be chosen for Veo
+  // P1-05: Confirmed Free account must NEVER be chosen for Veo, and Plus must be preferred before Pro
   const rPaid = await fetch(`${base}/v1/videos/generations`, {
     method: 'POST',
     headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
@@ -1003,6 +1009,7 @@ test('Review P1 regressions: foreign tool isolation, early commit replay safety,
   const jPaid = await rPaid.json();
   assert.equal(jPaid.conversation_cleaned_up, true);
   assert.equal(openedTokens.includes('tok-acc-free'), false, 'Veo must exclude confirmed Free account');
+  assert.equal(openedTokens[0], 'tok-acc-plus-1', 'Veo must prefer Plus before Pro to conserve Pro quota');
 
   // P1-02a: Valid turn IDs -> gRPC 14 UNAVAILABLE must NOT fail over to acc-plus-2
   openedTokens.length = 0;

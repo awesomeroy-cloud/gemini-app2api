@@ -45,6 +45,8 @@ export const ALLOWED_OPENCODE_RUNTIME_FILES = Object.freeze([
   'src/gateway/oauth-client-defaults.mjs',
   'src/gateway/oauth-identity.mjs',
   'src/gateway/automatic-recovery.mjs',
+  'src/gateway/continuation-cache.mjs',
+  'src/gateway/continuation-turn.mjs',
   'src/gateway/image-download.mjs',
   'src/gateway/image-upload.mjs',
   'src/gateway/native-diagnostic.mjs',

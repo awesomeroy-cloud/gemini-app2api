@@ -9,6 +9,7 @@ class SharedResponse extends EventEmitter {
   chunks = []; bytes = 0; incomplete = false; subscribers = new Set();
   setHeader(name, value) { this.headers[name.toLowerCase()] = String(value); }
   getHeaders() { return { ...this.headers }; }
+  removeHeader(name) { delete this.headers[name.toLowerCase()]; }
   #head(sink) {
     if (sink.started || sink.res.destroyed || !this.headersSent) return;
     sink.res.setHeader('X-Gemini-Request-Resumed', String(sink.resumed));

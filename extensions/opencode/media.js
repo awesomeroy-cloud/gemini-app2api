@@ -1,4 +1,4 @@
-import { AUDIO_FORMAT_MIMES } from '../../src/image-input.mjs';
+import { AUDIO_FORMAT_MIMES, isSupportedImageDetail } from '../../src/image-input.mjs';
 
 const audioFormats = new Map(Object.entries(AUDIO_FORMAT_MIMES).map(([format, mime]) => [mime, format]));
 audioFormats.set('audio/mp3', 'mp3');
@@ -43,7 +43,7 @@ function normalizePart(part) {
   // Rewrite only known inline wrappers. Leave unexpected or invalid fields for
   // the strict Chat validator, which also checks base64, container signatures, and budgets.
   if (Object.keys(value).some((key) => !allowed.includes(key))) return part;
-  if (value.detail !== undefined && value.detail !== 'auto') return part;
+  if (!isSupportedImageDetail(value.detail)) return part;
   if (value.filename !== undefined && !isValidDocumentFilename(value.filename)) return part;
 
   const mime = match[1].toLowerCase();

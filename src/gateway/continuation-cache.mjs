@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { fault } from "./oauth-client-defaults.mjs";
 import { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from "./native-response-limits.mjs";
 import { parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, formatCallerToolResult, buildToolInstruction } from "../tool-protocol.mjs";
 import { NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, buildToolTailReminder } from "../openai-contract.mjs";
@@ -6,10 +7,79 @@ import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
 
 export const DEFAULT_MAX_CONTINUATION_ENTRIES = 128;
 export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 8;
+export const MIN_CONTINUATION_ENTRIES = 1;
+export const MAX_CONTINUATION_ENTRIES = 1024;
+export const PREFIX_CACHE_MAX_ENTRIES_ENV = "GATEWAY_PREFIX_CACHE_MAX_ENTRIES";
+export const PREFIX_CACHE_MAX_PER_OWNER_ENV = "GATEWAY_PREFIX_CACHE_MAX_PER_OWNER";
 export const DEFAULT_CONTINUATION_IDLE_TTL_MS = 25 * 60 * 1000;
 export const DEFAULT_CONTINUATION_MAX_AGE_MS = 60 * 60 * 1000;
 export const DEFAULT_MAX_TURNS_PER_CONVERSATION = 64;
+export const PREFIX_CACHE_BYPASS_REASONS = Object.freeze([
+  "invalid_request",
+  "native_search",
+  "native_youtube",
+  "response_format",
+  "unsupported_model",
+  "media",
+  "tool_id_collision",
+  "trailing_assistant",
+]);
 export { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH };
+
+function parseBoundedPositiveIntEnv(raw, code) {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string" || !/^\d{1,5}$/.test(raw.trim())) throw fault(code);
+  const value = Number(raw.trim());
+  if (!Number.isSafeInteger(value) || value < MIN_CONTINUATION_ENTRIES || value > MAX_CONTINUATION_ENTRIES) {
+    throw fault(code);
+  }
+  return value;
+}
+
+export function parsePrefixCacheMaxEntriesEnv(raw) {
+  return parseBoundedPositiveIntEnv(raw, "INVALID_PREFIX_CACHE_MAX_ENTRIES");
+}
+
+export function parsePrefixCacheMaxPerOwnerEnv(raw) {
+  return parseBoundedPositiveIntEnv(raw, "INVALID_PREFIX_CACHE_MAX_PER_OWNER");
+}
+
+export function resolvePrefixCacheLimits(limits = undefined) {
+  if (limits === undefined || limits === null) {
+    return {
+      maxEntries: DEFAULT_MAX_CONTINUATION_ENTRIES,
+      maxEntriesPerOwner: DEFAULT_MAX_CONTINUATION_PER_OWNER,
+    };
+  }
+  if (typeof limits !== "object" || Array.isArray(limits)) {
+    throw fault("INVALID_PREFIX_CACHE_MAX_ENTRIES");
+  }
+  const { maxEntries, maxEntriesPerOwner } = limits;
+  if (
+    maxEntries !== undefined &&
+    (!Number.isSafeInteger(maxEntries) || maxEntries < MIN_CONTINUATION_ENTRIES || maxEntries > MAX_CONTINUATION_ENTRIES)
+  ) {
+    throw fault("INVALID_PREFIX_CACHE_MAX_ENTRIES");
+  }
+  const resolvedMaxEntries = maxEntries ?? DEFAULT_MAX_CONTINUATION_ENTRIES;
+  if (
+    maxEntriesPerOwner !== undefined &&
+    (!Number.isSafeInteger(maxEntriesPerOwner) || maxEntriesPerOwner < MIN_CONTINUATION_ENTRIES || maxEntriesPerOwner > resolvedMaxEntries)
+  ) {
+    throw fault("INVALID_PREFIX_CACHE_MAX_PER_OWNER");
+  }
+  const resolvedMaxPerOwner = maxEntriesPerOwner ?? Math.min(DEFAULT_MAX_CONTINUATION_PER_OWNER, resolvedMaxEntries);
+  return {
+    maxEntries: resolvedMaxEntries,
+    maxEntriesPerOwner: resolvedMaxPerOwner,
+  };
+}
+
+export function resolvePrefixCacheLimitsEnv(env = {}) {
+  const maxEntries = parsePrefixCacheMaxEntriesEnv(env[PREFIX_CACHE_MAX_ENTRIES_ENV]);
+  const maxEntriesPerOwner = parsePrefixCacheMaxPerOwnerEnv(env[PREFIX_CACHE_MAX_PER_OWNER_ENV]);
+  return resolvePrefixCacheLimits({ maxEntries, maxEntriesPerOwner });
+}
 
 function canonicalJsonValue(value) {
   if (Array.isArray(value)) return "[" + value.map(canonicalJsonValue).join(",") + "]";
@@ -60,19 +130,38 @@ function hashContinuationPrefix(policyHash, normalizedMessages) {
 
 /**
  * Shared single-source-of-truth planner for opt-in stateless-client Robin
- * continuation prefix caching (`temporaryChat: true`, Gateway Only).
+ * continuation prefix caching (`temporaryChat: true`, Gateway & standalone plugins).
  */
 export function buildContinuationPlan(body, { compiledPolicy } = {}) {
-  const ineligible = { eligible: false, canHit: false, canSeed: false, lastAssistantIdx: -1, prefixHash: null, deltaMessages: null, deltaPrompt: null, fullPromptChars: 0, deltaPromptChars: 0, computeNextPrefixHash: () => null };
-  if (!body || typeof body !== "object") return ineligible;
-  if (body.store === false || body.native_search || body.native_youtube || body.response_format) return ineligible;
+  const makeIneligible = (bypassReason) => ({
+    eligible: false,
+    bypassReason,
+    canHit: false,
+    canSeed: false,
+    lastAssistantIdx: -1,
+    prefixHash: null,
+    deltaMessages: null,
+    deltaPrompt: null,
+    fullPromptChars: 0,
+    deltaPromptChars: 0,
+    computeNextPrefixHash: () => null,
+  });
+  if (!body || typeof body !== "object") return makeIneligible("invalid_request");
+  // `store: false` only declines OpenAI-style stored responses (which this gateway never
+  // offers); it does not opt out of the ephemeral RAM continuation cursor. The admin UI
+  // discloses that enabling prefix caching reuses cursors for store:false requests.
+  if (body.native_search) return makeIneligible("native_search");
+  if (body.native_youtube) return makeIneligible("native_youtube");
+  if (body.response_format) return makeIneligible("response_format");
   const resolvedModel = canonicalModel(body.model);
-  if (resolvedModel === "gemini-auto" || !NATIVE_MODELS.includes(resolvedModel)) return ineligible;
-  if (!Array.isArray(body.messages) || body.messages.length === 0) return ineligible;
+  if (resolvedModel === "gemini-auto" || !NATIVE_MODELS.includes(resolvedModel)) return makeIneligible("unsupported_model");
+  if (!Array.isArray(body.messages) || body.messages.length === 0) return makeIneligible("invalid_request");
   const seenNormalizedCallIds = new Map();
   for (const msg of body.messages) {
     if (Array.isArray(msg?.content)) {
-      if (msg.content.some((part) => part?.type === "image_url" || part?.type === "input_image" || part?.type === "input_audio" || part?.type === "video_url" || part?.type === "file" || part?.type === "input_file")) return ineligible;
+      if (msg.content.some((part) => part?.type === "image_url" || part?.type === "input_image" || part?.type === "input_audio" || part?.type === "video_url" || part?.type === "file" || part?.type === "input_file")) {
+        return makeIneligible("media");
+      }
     }
     if (msg?.role === "assistant" && Array.isArray(msg.tool_calls)) {
       for (const call of msg.tool_calls) {
@@ -80,13 +169,13 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
         if (typeof rawId !== "string") continue;
         const normId = normalizeToolCallIdForPrefixKey(rawId);
         const prior = seenNormalizedCallIds.get(normId);
-        if (prior !== undefined && prior !== rawId) return ineligible;
+        if (prior !== undefined && prior !== rawId) return makeIneligible("tool_id_collision");
         seenNormalizedCallIds.set(normId, rawId);
       }
     }
   }
   const built = body[CANONICAL_BUILT] ?? null;
-  if (built?.images?.length > 0) return ineligible;
+  if (built?.images?.length > 0) return makeIneligible("media");
 
   let lastAssistantIdx = -1;
   for (let i = body.messages.length - 1; i >= 0; i--) {
@@ -95,11 +184,12 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
       break;
     }
   }
-  if (lastAssistantIdx === body.messages.length - 1) return ineligible;
+  if (lastAssistantIdx === body.messages.length - 1) return makeIneligible("trailing_assistant");
 
-  const policy = isCompiledToolPolicy(compiledPolicy)
-    ? compiledPolicy
-    : compileToolPolicy(body.tools ?? [], body.tool_choice ?? "auto");
+  const effectivePolicy = compiledPolicy ?? built?.policy;
+  const policy = isCompiledToolPolicy(effectivePolicy)
+    ? effectivePolicy
+    : compileToolPolicy(body.tools ?? [], body.tool_choice ?? "auto", built?.toolLimits);
   const serializedTools = getCompiledSerializedTools(policy) ?? "[]";
   const identities = body[RESPONSE_TOOL_IDENTITIES];
   const policyHash = crypto.createHash("sha256").update(JSON.stringify({
@@ -160,6 +250,7 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
 
   return {
     eligible: true,
+    bypassReason: null,
     canHit,
     canSeed: true,
     lastAssistantIdx,
@@ -184,6 +275,39 @@ function validHandle(convId, contBytes) {
     contBytes.length > 0 &&
     contBytes.length <= MAX_CONTINUATION_BYTES
   );
+}
+
+// Bounded, privacy-safe reasons a continuation cursor commit was refused. Only these
+// fixed strings ever leave the cache: never a conversation id, prompt or handle bytes.
+export const COMMIT_REJECTION_REASONS = Object.freeze(new Set([
+  "no_handle",
+  "handle_too_large",
+  "malformed_handle",
+  "output_suppressed",
+  "invalid_conv_id",
+  "no_next_hash",
+  "no_identity",
+  "guard_invalid",
+  "lease_stale",
+  "conv_mismatch",
+  "conv_leased",
+  "prefix_leased",
+  "owner_capacity",
+  "global_capacity",
+  "expired",
+  "aborted",
+  "incomplete",
+  "disabled",
+  "seed_not_armed",
+]));
+
+// Name the specific handle defect: a missing handle, one over the 4 KiB cap (long
+// conversations grow the opaque 1014 payload), or an unusable conversation id.
+function handleRejection(convId, contBytes) {
+  if (!Buffer.isBuffer(contBytes) || contBytes.length === 0) return "no_handle";
+  if (contBytes.length > MAX_CONTINUATION_BYTES) return "handle_too_large";
+  if (typeof convId !== "string" || convId.length === 0 || convId.length > MAX_CONVERSATION_ID_LENGTH) return "invalid_conv_id";
+  return "no_handle";
 }
 
 /**
@@ -212,17 +336,18 @@ export class ContinuationCache {
   #bypasses = 0;
   #evictions = 0;
   #savedWireBytes = 0;
+  #commitRejections = new Map();
 
-  constructor({
-    maxEntries = DEFAULT_MAX_CONTINUATION_ENTRIES,
-    maxEntriesPerOwner = DEFAULT_MAX_CONTINUATION_PER_OWNER,
-    idleTtlMs = DEFAULT_CONTINUATION_IDLE_TTL_MS,
-    maxAgeMs = DEFAULT_CONTINUATION_MAX_AGE_MS,
-    maxTurnsPerConversation = DEFAULT_MAX_TURNS_PER_CONVERSATION,
-    now = Date.now,
-  } = {}) {
-    this.maxEntries = maxEntries;
-    this.maxEntriesPerOwner = maxEntriesPerOwner;
+  constructor(options = undefined) {
+    const resolvedLimits = resolvePrefixCacheLimits(options);
+    const {
+      idleTtlMs = DEFAULT_CONTINUATION_IDLE_TTL_MS,
+      maxAgeMs = DEFAULT_CONTINUATION_MAX_AGE_MS,
+      maxTurnsPerConversation = DEFAULT_MAX_TURNS_PER_CONVERSATION,
+      now = Date.now,
+    } = options ?? {};
+    this.maxEntries = resolvedLimits.maxEntries;
+    this.maxEntriesPerOwner = resolvedLimits.maxEntriesPerOwner;
     this.idleTtlMs = idleTtlMs;
     this.maxAgeMs = maxAgeMs;
     this.maxTurnsPerConversation = maxTurnsPerConversation;
@@ -356,7 +481,7 @@ export class ContinuationCache {
       contBytes: Buffer.from(entry.contBytes),
       turns: entry.turns,
       epoch: leaseGuard.epoch,
-      commit: ({ nextPrefixHash, nextContBytes, nextConvId, savedWireBytes = 0 } = {}) => {
+      commit: ({ nextPrefixHash, nextContBytes, nextConvId, savedWireBytes = 0, onReject = null } = {}) => {
         if (finished) return false;
         finished = true;
         if (
@@ -367,9 +492,18 @@ export class ContinuationCache {
           !validHandle(nextConvId, nextContBytes) ||
           nextConvId !== entry.convId
         ) {
+          // Classify BEFORE #deleteEntry, which sets entry.alive = false: computing the
+          // reason afterwards made every rejection collapse into "lease_stale".
+          const rejectReason =
+            !entry.alive || entry.generation !== generation ? "lease_stale"
+              : !this.#guardValid(leaseGuard, owner, entry.accountId) ? "guard_invalid"
+              : !nextPrefixHash ? "no_next_hash"
+              : !validHandle(nextConvId, nextContBytes) ? handleRejection(nextConvId, nextContBytes)
+              : "conv_mismatch";
           if (entry.alive && entry.generation === generation) {
             this.#deleteEntry(entry, false);
           }
+          if (typeof onReject === "function") onReject(rejectReason);
           return false;
         }
         const commitNow = this.now();
@@ -381,6 +515,7 @@ export class ContinuationCache {
           if (Number.isFinite(savedWireBytes) && savedWireBytes > 0) {
             this.#savedWireBytes += Math.floor(savedWireBytes);
           }
+          if (typeof onReject === "function") onReject("expired");
           return false;
         }
         const nextKey = this.#hmac(owner, partition, nextPrefixHash);
@@ -417,34 +552,40 @@ export class ContinuationCache {
     };
   }
 
-  commitSeed({ owner, partition, accountId, nextPrefixHash, contBytes, convId, enabledEpoch = null, guard = null }) {
-    if (guard) {
-      if (!this.#guardValid(guard, owner, accountId)) return false;
-    } else if (enabledEpoch !== this.#epoch) {
+  commitSeed({ owner, partition, accountId, nextPrefixHash, contBytes, convId, enabledEpoch = null, guard = null, onReject = null }) {
+    const reject = (reason) => {
+      if (typeof onReject === "function") onReject(reason);
       return false;
+    };
+    if (guard) {
+      if (!this.#guardValid(guard, owner, accountId)) return reject("guard_invalid");
+    } else if (enabledEpoch !== this.#epoch) {
+      return reject("guard_invalid");
     }
-    if (!owner || !accountId || !nextPrefixHash || !validHandle(convId, contBytes)) return false;
+    if (!owner || !accountId) return reject("no_identity");
+    if (!nextPrefixHash) return reject("no_next_hash");
+    if (!validHandle(convId, contBytes)) return reject(handleRejection(convId, contBytes));
     const now = this.now();
     this.#purgeExpired(now);
 
     const existingConv = this.#byConvId.get(convId);
     if (existingConv) {
-      if (existingConv.leased) return false;
+      if (existingConv.leased) return reject("conv_leased");
       this.#deleteEntry(existingConv, false);
     }
 
     const key = this.#hmac(owner, partition, nextPrefixHash);
     const existingKey = this.#byKey.get(key);
     if (existingKey) {
-      if (existingKey.leased) return false;
+      if (existingKey.leased) return reject("prefix_leased");
       this.#deleteEntry(existingKey, false);
     }
 
     while ((this.#ownerCounts.get(owner) ?? 0) >= this.maxEntriesPerOwner) {
-      if (!this.#evictOldest(owner)) return false;
+      if (!this.#evictOldest(owner)) return reject("owner_capacity");
     }
     while (this.#byKey.size >= this.maxEntries) {
-      if (!this.#evictOldest(null)) return false;
+      if (!this.#evictOldest(null)) return reject("global_capacity");
     }
 
     const entry = {
@@ -474,6 +615,11 @@ export class ContinuationCache {
 
   recordBypass() {
     this.#bypasses++;
+  }
+
+  recordCommitRejection(reason) {
+    if (typeof reason !== "string" || !COMMIT_REJECTION_REASONS.has(reason)) return;
+    this.#commitRejections.set(reason, (this.#commitRejections.get(reason) ?? 0) + 1);
   }
 
   recordSavedWireBytes(bytes) {
@@ -523,6 +669,7 @@ export class ContinuationCache {
       enabled: Boolean(enabled),
       entries: this.#byKey.size,
       maxEntries: this.maxEntries,
+      maxEntriesPerOwner: this.maxEntriesPerOwner,
       leased,
       hits: this.#hits,
       misses: this.#misses,
@@ -530,6 +677,7 @@ export class ContinuationCache {
       fallbacks: this.#fallbacks,
       bypasses: this.#bypasses,
       evictions: this.#evictions,
+      ...(this.#commitRejections.size ? { commitRejections: Object.fromEntries(this.#commitRejections) } : {}),
       savedWireBytes: this.#savedWireBytes,
     };
   }

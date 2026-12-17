@@ -315,7 +315,7 @@ async function requestGatewayJson({
         },
       );
     }
-    return { data: parsed, nonRetryable, status: res.status };
+    return { data: parsed, headers: res.headers, nonRetryable, status: res.status };
   } finally {
     if (timer !== null) clearTimeout(timer);
     if (signal) signal.removeEventListener('abort', onOuterAbort);
@@ -665,7 +665,7 @@ export function createGatewayClient({ fetchImpl = fetch } = {}) {
   }
 
   async function runImageGeneration({ url, apiKey, body, signal, timeoutMs = DEFAULT_CHAT_TIMEOUT_MS } = {}) {
-    const { data } = await requestGatewayJson({
+    const { data, headers } = await requestGatewayJson({
       url,
       apiKey,
       endpointPath: '/v1/images/generations',
@@ -678,6 +678,19 @@ export function createGatewayClient({ fetchImpl = fetch } = {}) {
       commitOnNonRetryableError: true,
       fetchImpl,
     });
+    if (body?.quality === 'high') {
+      const routingAck = typeof headers?.get === 'function' ? headers.get('x-gemini-image-quality-routing') : null;
+      if (routingAck !== 'confirmed_high_res') {
+        throw createGatewayError(
+          'Remote gateway did not confirm strict high-res (Pro/Ultra) routing for quality="high". Upgrade the gateway or omit quality="high".',
+          {
+            code: 'GATEWAY_IMAGE_QUALITY_UNSUPPORTED',
+            status: 502,
+            generationCommitted: true,
+          },
+        );
+      }
+    }
     const first = Array.isArray(data?.data) ? data.data[0] : null;
     if (!first || typeof first !== 'object') {
       throw createGatewayError('Gateway returned no generated image.', {

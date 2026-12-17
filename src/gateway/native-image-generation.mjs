@@ -56,6 +56,52 @@ export const OPENAI_IMAGE_SIZE_TO_ASPECT = Object.freeze({
   auto: null,
 });
 
+const IMAGE_GEN_QUALITY_ALIASES = Object.freeze({
+  auto: 'auto',
+  high: 'high',
+  hd: 'high',
+  standard: 'standard',
+});
+export const IMAGE_GEN_QUALITY_INPUTS = Object.freeze(Object.keys(IMAGE_GEN_QUALITY_ALIASES));
+
+export function normalizeImageQuality(raw, { allowNull = true } = {}) {
+  if (raw === undefined) return 'auto';
+  if (raw === null) {
+    if (allowNull) return 'auto';
+    reject('INVALID_IMAGE_QUALITY', `Unsupported \`quality\`. Supported: ${IMAGE_GEN_QUALITY_INPUTS.join(', ')}.`);
+  }
+  if (typeof raw !== 'string') {
+    reject('INVALID_IMAGE_QUALITY', `Unsupported \`quality\`. Supported: ${IMAGE_GEN_QUALITY_INPUTS.join(', ')}.`);
+  }
+  const key = raw.trim().toLowerCase();
+  if (!key || !Object.hasOwn(IMAGE_GEN_QUALITY_ALIASES, key)) {
+    reject('INVALID_IMAGE_QUALITY', `Unsupported \`quality\`. Supported: ${IMAGE_GEN_QUALITY_INPUTS.join(', ')}.`);
+  }
+  return IMAGE_GEN_QUALITY_ALIASES[key];
+}
+
+export function resolveImageQualityRouting(quality = 'auto') {
+  if (quality === 'high') {
+    return {
+      requireConfirmedHighResImageTier: true,
+      preferTierOrder: 'high_first',
+      routingLabel: 'confirmed_high_res',
+    };
+  }
+  if (quality === 'standard') {
+    return {
+      requireConfirmedHighResImageTier: false,
+      preferTierOrder: 'standard_first',
+      routingLabel: 'standard_first',
+    };
+  }
+  return {
+    requireConfirmedHighResImageTier: false,
+    preferTierOrder: 'high_first',
+    routingLabel: 'high_first',
+  };
+}
+
 export const IMAGE_GEN_MODEL_SPECS = Object.freeze({
   'nano-banana': Object.freeze({
     id: 'nano-banana',
@@ -194,6 +240,7 @@ export function normalizeImageGenerationRequest(
     maxPromptBytes = MAX_IMAGE_GEN_PROMPT_BYTES,
     defaultModel = 'nano-banana',
     allowAutoModel = false,
+    allowNullQuality = true,
   } = {},
 ) {
   if (!isPlainObject(body)) {
@@ -261,6 +308,8 @@ export function normalizeImageGenerationRequest(
     reject('CONFLICTING_ASPECT_RATIO', `\`size\` (${body.size}) conflicts with \`aspect_ratio\` (${explicitAspect}).`);
   }
 
+  const quality = normalizeImageQuality(body.quality, { allowNull: allowNullQuality });
+
   const aspectRatio = explicitAspect || sizeAspect || null;
   const referenceImages = normalizeReferenceImages(body.images, maxReferenceImages);
   const effectivePrompt = buildImageGenerationPrompt(rawPrompt, {
@@ -277,6 +326,7 @@ export function normalizeImageGenerationRequest(
     model: modelSpec.id,
     modelSpec,
     aspectRatio,
+    quality,
     n: 1,
     responseFormat: 'b64_json',
     images: referenceImages,

@@ -1010,3 +1010,80 @@ test('Music media turn completion: post_complete grace recovers track when Robin
   assert.equal(outMp3.tracks.length, 1);
   assert.equal(mp3Downloads, 1);
 });
+
+test('Gateway POST /v1/music/generations routes lowest-sufficient-tier first (Free -> Plus -> Pro)', async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gw-music-tier-')));
+  fs.chmodSync(dir, 0o700);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new StateStore({ directory: dir, adminPassword: 'synthetic-music-tier-password' });
+  const createdKey = store.createKey('music-tier-key');
+  const apiKey = createdKey.key ?? createdKey;
+  const accountList = [
+    {
+      id: 'acc-pro',
+      enabled: true,
+      status: 'ready',
+      subscription: { source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: 'ok', nativeTier: 2, tier: 'pro' },
+    },
+    {
+      id: 'acc-plus',
+      enabled: true,
+      status: 'ready',
+      subscription: { source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: 'ok', nativeTier: 4, tier: 'plus' },
+    },
+    {
+      id: 'acc-free',
+      enabled: true,
+      status: 'ready',
+      subscription: { source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: 'ok', nativeTier: 1, tier: 'free' },
+    },
+  ];
+  const accounts = {
+    list: () => accountList,
+    get: (id) => accountList.find((a) => a.id === id) || accountList[0],
+    getValidAccessToken: async (id) => `tok-${id}`,
+    recordProviderSuccess: () => {},
+    close: () => {},
+  };
+  const mp3 = makeValidMp3Bytes();
+  const openedTokens = [];
+  const gw = createGateway({
+    store,
+    accounts,
+    allowFailover: true,
+    openTurn: (tok) => {
+      openedTokens.push(tok);
+      return {
+        cancel() {},
+        events: (async function* () {
+          yield { type: 'frame', bytes: makeMusicResponseFrame() };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+      };
+    },
+    downloadGeneratedMusic: async () => ({ data: mp3, mimeType: 'audio/mpeg', filename: 'track.mp3' }),
+  });
+  const base = await gw.listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => gw.close());
+
+  const postMusic = async (prompt) => {
+    const res = await fetch(`${base}/v1/music/generations`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt, model: 'lyria', format: 'mp3' }),
+    });
+    assert.equal(res.status, 200);
+    return await res.json();
+  };
+
+  await postMusic('Track 1 on Free');
+  assert.equal(openedTokens.at(-1), 'tok-acc-free', 'Lyria must prefer Free before Plus/Pro');
+
+  accountList[2].enabled = false; // disable Free
+  await postMusic('Track 2 spills to Plus');
+  assert.equal(openedTokens.at(-1), 'tok-acc-plus', 'Lyria must spill to Plus before Pro');
+
+  accountList[1].enabled = false; // disable Plus
+  await postMusic('Track 3 spills to Pro');
+  assert.equal(openedTokens.at(-1), 'tok-acc-pro', 'Lyria must spill to Pro when Free & Plus are unavailable');
+});

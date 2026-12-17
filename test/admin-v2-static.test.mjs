@@ -39,7 +39,7 @@ function fixture(demo = false, fetchImpl = () => { throw Error('Unexpected netwo
     window: { addEventListener() {} }, localStorage: { getItem: () => null, setItem() {} }, fetch: fetchImpl,
   };
   const context = vm.createContext(sandbox);
-  vm.runInContext(source.replace(/\nboot\(\);\s*$/, '\n') + '\nglobalThis.subject = { api, versionTag, shouldShowStarPrompt, dismissStarPrompt, hasSignedInAccountOrActivity, GITHUB_REPO_URL, requestMetadata, isNormalRequest, presetSnippetText, snippet, sanitizeDiagnostics, safeError, makeDemo, demoApi, setDemoScenario, syncDemoState, formatBytes, overviewModelTelemetry, accountModelTelemetryView, planExcludedLabel, modelExcludedByPlan, accountModelChips, S, words, I18N, t, toZhCN, reasonLabel, modelStateLabel, accountCoolingDown, accountNeedsSignIn, accountRoutingEligible, accountRoutingLabel, accountAttentionReasons, accountHasAttention, poolCurrentWindowSummary, filteredAccounts, editableSettings, filteredRequests, addAccount, modelEvidence, localRoutingState, readableMilliseconds, quotaRowIdentity, applyRouteFromHash, openAccountDrawer, closeAccountDrawer, renderAccountDrawer, refresh, focusRouteTarget, copyApiKey, toggleRevealKey, revealedKeys, expireSession };', context, { timeout: 2000 });
+  vm.runInContext(source.replace(/\nboot\(\);\s*$/, '\n') + '\nglobalThis.subject = { api, versionTag, shouldShowStarPrompt, dismissStarPrompt, hasSignedInAccountOrActivity, GITHUB_REPO_URL, requestMetadata, isNormalRequest, presetSnippetText, snippet, sanitizeDiagnostics, safeError, makeDemo, demoApi, setDemoScenario, syncDemoState, formatBytes, overviewModelTelemetry, accountModelTelemetryView, planExcludedLabel, modelExcludedByPlan, accountModelChips, S, words, I18N, t, toZhCN, reasonLabel, modelStateLabel, accountCoolingDown, accountNeedsSignIn, accountRoutingEligible, accountRoutingLabel, accountAttentionReasons, accountHasAttention, poolCurrentWindowSummary, filteredAccounts, editableSettings, filteredRequests, addAccount, modelEvidence, localRoutingState, readableMilliseconds, quotaRowIdentity, applyRouteFromHash, openAccountDrawer, closeAccountDrawer, renderAccountDrawer, refresh, focusRouteTarget, copyApiKey, toggleRevealKey, revealedKeys, expireSession, upstreamErrorView, prefixCacheStatsText };', context, { timeout: 2000 });
   return { ...sandbox.subject, nodesById, createdTexts, location: sandbox.location };
 }
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -892,6 +892,59 @@ test('overviewModelTelemetry and accountModelTelemetryView render bilingual meta
   assert.match(zhJoined, /軟錯誤/);
 });
 
+test("upstream error evidence shows GOAWAY provenance without an undefined reset code", () => {
+  const f = fixture();
+  f.S.lang = "en";
+  // Session GOAWAY(0) draining past our stream: no RST_STREAM code exists at all.
+  f.createdTexts.length = 0;
+  f.upstreamErrorView({ upstreamHttpStatus: 200, grpcStatus: null, http2GoawayCode: 0, http2FailureScope: "session" }, 502);
+  const goawayOnly = f.createdTexts.join("\n");
+  assert.match(goawayOnly, /HTTP\/2 GOAWAY 0/);
+  assert.doesNotMatch(goawayOnly, /undefined/);
+  assert.match(goawayOnly, /Session-level GOAWAY/);
+
+  // Bare stream reset keeps the existing RST_STREAM contract and DOM hook.
+  f.createdTexts.length = 0;
+  f.upstreamErrorView({ upstreamHttpStatus: 200, grpcStatus: null, http2ResetCode: 11, http2FailureScope: "stream" }, 502);
+  const streamReset = f.createdTexts.join("\n");
+  assert.match(streamReset, /HTTP\/2 RST_STREAM 11/);
+  assert.doesNotMatch(streamReset, /GOAWAY/);
+
+  // Session GOAWAY with a reset code prefers the session-level provenance.
+  f.createdTexts.length = 0;
+  f.upstreamErrorView({ upstreamHttpStatus: 200, grpcStatus: null, http2ResetCode: 11, http2GoawayCode: 11, http2GoawayReason: "too_many_pings", http2FailureScope: "session", pingSentCount: 23, lastApplicationDataAgoMs: 58000, transportElapsedMs: 345000 }, 502);
+  const session = f.createdTexts.join("\n");
+  assert.match(session, /HTTP\/2 GOAWAY 11/);
+  assert.doesNotMatch(session, /RST_STREAM/);
+  assert.match(session, /23/);
+  assert.match(session, /too_many_pings/);
+});
+
+test("prefixCacheStatsText displays bypass/eviction counters and both global and per-API-key cursor caps in EN, zh-HK, and zh-CN", () => {
+  const f = fixture();
+  const sample = { hits: 12, misses: 1, seeds: 13, fallbacks: 0, bypasses: 3, evictions: 2, savedWireBytes: 4096, entries: 12, maxEntries: 256, maxEntriesPerOwner: 32 };
+  f.S.lang = "en";
+  assert.match(f.prefixCacheStatsText(sample), /0 fallbacks · 3 bypasses · 2 evictions · /);
+  assert.match(f.prefixCacheStatsText(sample), /12\/256 cursors · 32 per API key/);
+  f.S.lang = "zh-HK";
+  assert.match(f.prefixCacheStatsText(sample), /3 次略過 · 2 次淘汰/);
+  assert.match(f.prefixCacheStatsText(sample), /游標 12\/256 · 每把 API 金鑰上限 32/);
+  f.S.lang = "zh-CN";
+  assert.match(f.prefixCacheStatsText(sample), /3 次跳过 · 2 次淘汰/);
+  assert.match(f.prefixCacheStatsText(sample), /游标 12\/256 · 每把 API 密钥上限 32/);
+  // Fallback when older snapshot omits maxEntriesPerOwner and the new counters.
+  f.S.lang = "en";
+  assert.match(f.prefixCacheStatsText({ entries: 4, maxEntries: 4 }), /0 bypasses · 0 evictions/);
+  assert.match(f.prefixCacheStatsText({ entries: 4, maxEntries: 4 }), /4\/4 cursors · 4 per API key/);
+});
+
+test("prefix cache help discloses that enabling it overrides store:false in all three languages and no longer promises a fixed quota saving", () => {
+  assert.match(source, /Enabling this option overrides store: false for continuation caching only \(store: true still returns HTTP 400\)/);
+  assert.match(source, /啟用此選項會忽略 store: false，但僅用於續接控制碼（store: true 仍然回傳 HTTP 400）/);
+  assert.match(source, /启用此选项会忽略 store: false，但仅用于续接句柄（store: true 仍返回 HTTP 400）/);
+  assert.doesNotMatch(source, /78[–-]85%/);
+});
+
 test('versionTag reads overview.version dynamically without stale hardcoded fallback', () => {
   const f = fixture(false);
   f.S.overview = null;
@@ -1025,4 +1078,56 @@ test('Carbon is the fourth model: demo lists it, plan-gated on Free/Plus with it
   // Four telemetry cards never leave a 3+1 orphan: 2 columns by default, 4 columns on very wide windows.
   assert.match(css, /\.telemetry-grid \{\s*display: grid;\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
   assert.match(css, /@media \(min-width: 1700px\) \{\s*\.telemetry-grid \{ grid-template-columns: repeat\(4, minmax\(0, 1fr\)\); \}/);
+});
+
+test("commitRejections counters survive diagnostics sanitization and render in all three languages", () => {
+  const f = fixture();
+  // Reason keys such as no_handle / handle_too_large contain "handle"; the numeric
+  // counter map must still pass through sanitizeDiagnostics.
+  const sanitized = f.sanitizeDiagnostics({ prefixCache: { commitRejections: { no_handle: 3, handle_too_large: 1 } }, secretValue: "x", handle: "abc" });
+  assert.deepEqual(sanitized.prefixCache.commitRejections, { no_handle: 3, handle_too_large: 1 });
+  assert.equal(Object.hasOwn(sanitized, "secretValue"), false);
+  assert.equal(Object.hasOwn(sanitized, "handle"), false);
+  // The counter map is filtered entry-by-entry: valid counters survive, while
+  // non-numeric values and non-token keys are dropped even when their names do not
+  // contain "handle".
+  assert.deepEqual(f.sanitizeDiagnostics({ commitRejections: { aborted: "free text", "no/cursor": 1, no_handle: 2 } }).commitRejections, { no_handle: 2 });
+  assert.deepEqual(f.sanitizeDiagnostics({ commitRejections: { no_handle: "text" } }).commitRejections, {});
+  assert.deepEqual(f.sanitizeDiagnostics({ commitRejections: "free text" }).commitRejections, undefined);
+  assert.deepEqual(f.sanitizeDiagnostics({ commitRejections: ["free text"] }).commitRejections, undefined);
+  // Prototype keys, non-positive/fractional/non-finite counts, and >32 entries are dropped.
+  const hostileRejections = Object.fromEntries([
+    ["__proto__", 5],
+    ["prototype", 4],
+    ["constructor", 3],
+    ["no_handle", 0],
+    ["aborted", -1],
+    ["incomplete", 1.5],
+    ["disabled", Number.NaN],
+    ["expired", Number.POSITIVE_INFINITY],
+    ["handle_too_large", 2],
+  ]);
+  const cleanedHostile = f.sanitizeDiagnostics({ commitRejections: hostileRejections }).commitRejections;
+  assert.deepEqual(cleanedHostile, { handle_too_large: 2 });
+  assert.equal(Object.hasOwn(cleanedHostile, "__proto__"), false);
+  const manyEntries = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`reason_${String.fromCharCode(97 + (i % 26))}_${String.fromCharCode(97 + Math.floor(i / 26))}`, i + 1]));
+  assert.equal(Object.keys(f.sanitizeDiagnostics({ commitRejections: manyEntries }).commitRejections).length, 32);
+
+  // Request records expose the bounded reason token and nothing else.
+  assert.equal(f.requestMetadata({ id: "r1", prefixCacheCommitRejection: "handle_too_large" }).prefixCacheCommitRejection, "handle_too_large");
+  assert.equal(f.requestMetadata({ id: "r1", prefixCacheCommitRejection: "Bearer sk-abc" }).prefixCacheCommitRejection, "[redacted]");
+  assert.equal(f.requestMetadata({ id: "r1", prefixCacheCommitRejection: "__proto__" }).prefixCacheCommitRejection, "[redacted]");
+
+  const sample = { hits: 1, misses: 4, seeds: 1, entries: 2, maxEntries: 128, commitRejections: { no_handle: 2, handle_too_large: 1 } };
+  f.S.lang = "en";
+  assert.match(f.prefixCacheStatsText(sample), / · commit rejected: no_handle × 2, handle_too_large × 1$/);
+  f.S.lang = "zh-HK";
+  assert.match(f.prefixCacheStatsText(sample), / · 寫入被拒：no_handle × 2, handle_too_large × 1$/);
+  f.S.lang = "zh-CN";
+  assert.match(f.prefixCacheStatsText(sample), / · 写入被拒：no_handle × 2, handle_too_large × 1$/);
+  // No rejections / non-positive / prototype / array values -> no suffix.
+  f.S.lang = "en";
+  assert.doesNotMatch(f.prefixCacheStatsText({ entries: 2, maxEntries: 128, commitRejections: {} }), /commit rejected/);
+  assert.doesNotMatch(f.prefixCacheStatsText({ entries: 2, maxEntries: 128, commitRejections: Object.fromEntries([["__proto__", 1], ["no_handle", 0], ["aborted", -2], ["incomplete", 1.5]]) }), /commit rejected/);
+  assert.doesNotMatch(f.prefixCacheStatsText({ entries: 2, maxEntries: 128, commitRejections: [1, 2] }), /commit rejected/);
 });

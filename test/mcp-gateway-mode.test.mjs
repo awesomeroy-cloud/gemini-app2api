@@ -1636,3 +1636,74 @@ test('Dual-review final hardening: OAuth action guard, quota mode-switch race, G
   assert.match(corruptLogin.content[0].text, /SETTINGS_CORRUPT/);
   assert.equal(oauthMutations, 0);
 });
+
+test('buildGatewayPoolQuotaSummary excludes disabled accounts from totals, tiers, and quota averages', () => {
+  const summary = buildGatewayPoolQuotaSummary({
+    overviewData: {
+      version: '1.17.1',
+      ready: true,
+      availability: { eligibleAccounts: 1, verifiedAccounts: 1 },
+    },
+    accountsList: [
+      {
+        enabled: true,
+        status: 'ready',
+        subscription: { tier: 'pro' },
+        quota: {
+          source: 'official',
+          usageRows: [{ label: 'Current usage', providerPercent: 20, percentMeaning: 'used' }],
+        },
+      },
+      // Disabled same-tier account with 0% left must NOT drag pro avg/min down or inflate count
+      {
+        enabled: false,
+        status: 'disabled',
+        subscription: { tier: 'pro' },
+        quota: {
+          source: 'official',
+          usageRows: [{ label: 'Current usage', providerPercent: 100, percentMeaning: 'used' }],
+        },
+      },
+      // Disabled different-tier account via status='disabled' alone must NOT appear in tiers
+      {
+        status: 'disabled',
+        subscription: { tier: 'plus' },
+        quota: { source: 'official', remainingPercent: 100, usageRows: [] },
+      },
+      // Enabled non-ready (cooldown) account MUST still be counted in enabled totals & tier
+      {
+        enabled: true,
+        status: 'cooldown',
+        subscription: { tier: 'free' },
+        quota: { source: 'official', remainingPercent: 50, usageRows: [] },
+      },
+    ],
+  });
+
+  assert.equal(summary.eligibleAccounts, 1);
+  assert.equal(summary.totalAccounts, 2);
+  assert.equal(summary.snapshotCount, 2);
+  assert.deepEqual(summary.tiers.map((t) => [t.tier, t.accountCount, t.snapshotCount]), [
+    ['pro', 1, 1],
+    ['free', 1, 1],
+  ]);
+  assert.equal(summary.tiers[0].windows[0].avgRemainingPercent, 80);
+  assert.equal(summary.tiers[0].windows[0].minRemainingPercent, 80);
+  assert.equal(summary.tiers[0].windows[0].accountCount, 1);
+  assert.equal(summary.tiers[1].remainingPercentAvg, 50);
+
+  // All-disabled pool reports 0 total accounts, 0 snapshots, and no tiers
+  const allDisabled = buildGatewayPoolQuotaSummary({
+    overviewData: {
+      version: '1.17.1',
+      ready: false,
+      availability: { eligibleAccounts: 0, verifiedAccounts: 0 },
+    },
+    accountsList: [
+      { enabled: false, status: 'disabled', subscription: { tier: 'pro' }, quota: { source: 'official', remainingPercent: 90 } },
+    ],
+  });
+  assert.equal(allDisabled.totalAccounts, 0);
+  assert.equal(allDisabled.snapshotCount, 0);
+  assert.deepEqual(allDisabled.tiers, []);
+});
