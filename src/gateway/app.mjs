@@ -2267,9 +2267,11 @@ export function createGateway({
               : null;
             // The cursor's account is the only one that can serve this turn as a delta, so
             // it must outrank the session hint here; the non-queued path already prefers the
-            // lease account over session affinity (pool.run preferredAccountId).
+            // lease account over session affinity (pool.run preferredAccountId). Keep the
+            // session affinity as the pool's second preference so an unavailable cursor
+            // account degrades to the sticky session account, not straight to tier / rotation.
             const selectionHint = cachedAccountId
-              ? { ...baseHint, preferredAccountId: cachedAccountId }
+              ? { ...baseHint, preferredAccountId: cachedAccountId, fallbackPreferredAccountId: baseHint?.preferredAccountId ?? null }
               : baseHint;
             admissionGrant = await admission.acquire({
               model: canonical.model,

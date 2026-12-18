@@ -318,13 +318,18 @@ export class AccountPool {
     const now = this.now();
     return this.accounts.list().filter(a => this.#isStructurallyEligible(a, model, eligibility) && this.stats(a.id).inFlight < 2 && !this.#isPaced(a.id, model, now));
   }
-  #selectAccount(choices, { preferredAccountId = null, avoidAccountId = null, preferTierOrder = null } = {}) {
+  #selectAccount(choices, { preferredAccountId = null, fallbackPreferredAccountId = null, avoidAccountId = null, preferTierOrder = null } = {}) {
     if (!choices.length) return null;
     // Preserve active session / prefix-cache affinity before applying tier preference,
-    // unless that pinned account is explicitly being avoided after a failure.
-    if (preferredAccountId && preferredAccountId !== avoidAccountId) {
-      const pinned = choices.find(a => a.id === preferredAccountId);
-      if (pinned) return pinned;
+    // unless that pinned account is explicitly being avoided after a failure. The first
+    // preference is the primary route (lease / prefix-cache cursor account); the second
+    // is where the request degrades when the primary is not selectable right now
+    // (remembered session affinity) instead of falling straight to tier / round-robin.
+    for (const preferred of [preferredAccountId, fallbackPreferredAccountId]) {
+      if (preferred && preferred !== avoidAccountId) {
+        const pinned = choices.find(a => a.id === preferred);
+        if (pinned) return pinned;
+      }
     }
     let candidates = choices;
     if (avoidAccountId) {

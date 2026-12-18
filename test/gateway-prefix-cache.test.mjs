@@ -2024,3 +2024,67 @@ test("admission queue prefers the prefix-cache cursor account over a stale sessi
   assert.equal(r3.headers.get("x-gemini-prefix-cache"), "hit");
   assert.equal(seen.at(-1).hasContinuation, true);
 });
+
+test("admission queue falls back to the session affinity account when the prefix-cache cursor account is busy", async (t) => {
+  const f = await fixture({ accountCount: 3, queueWaitMs: 5000, queueMaxPending: 16 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+
+  const seen = [];
+  f.app.provider.openTurn = (_token, opts) => {
+    const idx = seen.length + 1;
+    seen.push({ hasContinuation: Buffer.isBuffer(opts.continuation) });
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          const convId = Buffer.isBuffer(opts.continuation) ? "c_fb_1" : `c_fb_${idx}`;
+          yield { type: "frame", bytes: contFrame(convId, `tok_fb_${idx}`) };
+          yield { type: "frame", bytes: responseFrame(`Fallback reply #${idx}`, { convId }) };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() {},
+    };
+  };
+
+  const session = { "X-Session-ID": "admission_fallback" };
+  const convA = [{ role: "user", content: "Conversation A first question" }];
+
+  // Turn 1: conversation A seeds its cursor on whichever account the pool picks.
+  const r1 = await sendChat(f, { model: "gemini-neon", messages: convA }, session);
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
+  const cursorAccount = f.app.overview().requests[0].accountId;
+
+  // Occupy both execution slots of the cursor account through real reservations, so it
+  // is unavailable to the router (no store mutation, no continuation-cache eviction).
+  const held = [];
+  t.after(() => { for (const reservation of held) reservation.release(); });
+  for (let i = 0; i < 2; i++) {
+    const reservation = f.app.pool.reserveSlot("gemini-neon", { preferredAccountId: cursorAccount });
+    assert.equal(reservation?.accountId, cursorAccount);
+    held.push(reservation);
+  }
+
+  // Conversation B in the same session runs elsewhere, so remembered session affinity
+  // now points away from conversation A's cursor account.
+  const r2 = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Conversation B first question" }] }, session);
+  assert.equal(r2.status, 200);
+  const affinityAccount = f.app.overview().requests[0].accountId;
+  assert.notEqual(affinityAccount, cursorAccount);
+  const failoversBefore = f.app.pool.failovers.length;
+
+  // Turn 3: conversation A's cursor account is still busy, so the admission hint must
+  // degrade to the remembered session affinity account (pool fallback preference)
+  // rather than an arbitrary tier / rotation pick.
+  const r3 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [...convA, { role: "assistant", content: "Fallback reply #1" }, { role: "user", content: "Conversation A second question" }],
+  }, session);
+  assert.equal(r3.status, 200);
+  assert.equal(f.app.overview().requests[0].accountId, affinityAccount);
+  assert.equal(r3.headers.get("x-gemini-prefix-cache"), "miss");
+  assert.equal(seen.at(-1).hasContinuation, false);
+  // Honouring the fallback preference is not a routing deviation: no extra failover event.
+  assert.equal(f.app.pool.failovers.length, failoversBefore);
+});
