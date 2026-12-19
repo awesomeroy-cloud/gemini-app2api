@@ -9,10 +9,12 @@ import {
   CANONICAL_PROMPT_CHARS,
   CANONICAL_IMAGE_COUNT,
   resolveNativeSearchMaxPromptBytes,
+  fixedThinkingLevelFor,
 } from "../openai-contract.mjs";
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
 import { resolvePromptToolLimits } from "../prompt-tool-schema.mjs";
 import { Security } from "./security.mjs";
+import { createUpdateChecker } from './update-check.mjs';
 import { openDirectTurn, NATIVE_ORIGIN } from "./native-transport.mjs";
 import { resolveOutboundProxy } from "./outbound-proxy.mjs";
 import { runNativeToolTurn } from "./native-search-diagnostic.mjs";
@@ -290,7 +292,7 @@ export function errorPayload(error) {
         : code === 'MALFORMED_TOOL_CALL' && toolProtocolReason === 'hallucinated_caller_result' ? `${code}: upstream emitted a synthetic caller tool result marker. No tool call was released.`
         : code === 'MALFORMED_TOOL_CALL' && toolProtocolReason ? `${code}: invalid ${toolProtocolReason} layout. No tool call was released.`
         : code === 'UNSUPPORTED_PARAMETER' && param ? `UNSUPPORTED_PARAMETER: ${param}`
-        : code === 'UNSUPPORTED_MODEL' ? (typeof error?.publicMessage === 'string' && error.publicMessage.length > 0 ? `${code}: ${error.publicMessage}` : 'UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)')
+        : code === 'UNSUPPORTED_MODEL' ? (typeof error?.publicMessage === 'string' && error.publicMessage.length > 0 ? `${code}: ${error.publicMessage}` : `UNSUPPORTED_MODEL: supported models are ${protocol.NATIVE_MODELS.join(', ')} (alias: gemini-argon -> gemini-neon)`)
         : code === 'NATIVE_UPSTREAM_UNAVAILABLE' ? 'NATIVE_UPSTREAM_UNAVAILABLE: upstream Google service temporarily unavailable (HTTP 503 / gRPC UNAVAILABLE)'
         : code === 'SERVER_SHUTDOWN' ? 'SERVER_SHUTDOWN: gateway is restarting; retry the request'
         : code === 'IMAGE_COUNT_EXCEEDED' ? 'IMAGE_COUNT_EXCEEDED: Request exceeds the context window image/media attachment limit (context_length_exceeded). Reduce attached files or compact conversation history, or raise maxRequestImages in gateway settings.'
@@ -298,6 +300,7 @@ export function errorPayload(error) {
         : code === 'PROMPT_TOO_LARGE' ? 'PROMPT_TOO_LARGE: Request exceeds the context window limit (context_length_exceeded). Compact conversation history or reduce prompt size.'
         : code === 'PROMPT_SIZE_LIMIT' ? 'PROMPT_SIZE_LIMIT: Request exceeds the context window prompt size limit (context_length_exceeded). Compact conversation history or raise maxPromptBytes in gateway settings.'
         : code === 'REQUEST_TOO_LARGE' ? 'REQUEST_TOO_LARGE: Request exceeds the context window payload limit (context_length_exceeded). Compact conversation history or reduce request size.'
+        : code === 'MODEL_DOWNGRADE_REJECTED' ? 'MODEL_DOWNGRADE_REJECTED: upstream downgraded the requested model (check account plan eligibility and ensure Gemini Apps Activity / History is enabled on the Google account).'
         : code === 'NATIVE_YOUTUBE_DISABLED' ? 'NATIVE_YOUTUBE_DISABLED: Native YouTube analysis is disabled in gateway settings. Enable nativeYoutubeEnabled in Admin Settings, set GATEWAY_NATIVE_YOUTUBE=1, or run gemini-gateway native-youtube on.'
         : code === 'NATIVE_YOUTUBE_URL_REQUIRED' ? 'NATIVE_YOUTUBE_URL_REQUIRED: native_youtube requests must include a public YouTube video URL (youtube.com/watch?v=..., youtu.be/..., youtube.com/shorts/..., or youtube.com/live/...).'
         : typeof error?.publicMessage === 'string' && error.publicMessage.length > 0 ? `${code}: ${error.publicMessage}`
@@ -386,6 +389,7 @@ export function createGateway({
   store,
   accounts,
   provider,
+  checkUpdates = createUpdateChecker('gateway', { current: PACKAGE_VERSION }),
   openTurn = openDirectTurn,
   uploadImages,
   downloadImages,
@@ -533,8 +537,10 @@ export function createGateway({
     incActive: acquireTurnSlot,
     decActive: () => releaseTurnSlot({ pump: false }),
     getMaxConcurrent: () => store.settings().maxConcurrent,
-    hasEligibleAccount: (model) => pool.hasEligibleAccount(model),
-    tryReserveAccount: (model, selectionHint) => pool.reserveSlot(model, selectionHint),
+    // Admission only serves chat/Responses (published models), never media routing keys.
+    hasEligibleAccount: (model) => pool.hasEligibleAccount(model, { publishedModel: model }),
+    noEligibleFault: (model) => pool.noAccountFault(model, { publishedModel: model }),
+    tryReserveAccount: (model, selectionHint) => pool.reserveSlot(model, selectionHint, { publishedModel: model }),
   });
   const quotaRefreshJobs = new QuotaRefreshJobs(accounts, {
     onComplete: job => auditEvent('quota.batch.' + job.status, job.id),
@@ -772,7 +778,7 @@ export function createGateway({
       const availableAccountIds = prefixCacheActive
         ? (grant?.reservation?.accountId
             ? new Set([grant.reservation.accountId])
-            : new Set(pool.available(canonical.model).map((a) => a.id)))
+            : new Set(pool.available(canonical.model, { publishedModel: canonical.model }).map((a) => a.id)))
         : null;
       continuationTurn = createContinuationTurn({
         cache: continuationCache,
@@ -871,7 +877,9 @@ export function createGateway({
           const failure = { accountId: acc, status: Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 502,
             code: errorPayload(error).error.code, ...(evidence ? { nativeEvidence: evidence } : {}) };
           providerFailures.push(failure);
-          if (evidence) try {
+          // Temporary Search can resolve to Auto even when ordinary explicit chat
+          // works. Keep its evidence on the request, not as an entitlement failure.
+          if (evidence && !(canonical.native_search && failure.code === 'MODEL_DOWNGRADE_REJECTED')) try {
             accounts.recordUpstreamError(acc, { at: Date.now(), status: failure.status, code: failure.code,
               model: canonical.model, nativeEvidence: evidence });
           } catch { /* Diagnostic persistence must not replace the provider error. */ }
@@ -885,6 +893,7 @@ export function createGateway({
             sessionId: sid,
             signal: controller.signal,
             model: canonical.model,
+            publishedModel: canonical.model,
             reservation: grant?.reservation ?? null,
             deadlineAt,
             preferredAccountId: continuationTurn.preferredAccountId,
@@ -1251,7 +1260,7 @@ export function createGateway({
           ...(requireConfirmedHighResImageTier ? { requireConfirmedHighResImageTier: true } : {}),
           ...(preferTierOrder !== undefined ? { preferTierOrder } : {}),
         },
-        async (acc) => {
+        async (acc, { skipImageUpscale = false }) => {
           accountId = acc;
           providerAttempts++;
           const attemptDiagnostics = createMediaDiagnostics();
@@ -1264,6 +1273,7 @@ export function createGateway({
             );
             return await runAccount({
               acc,
+              skipImageUpscale,
               accessToken,
               signal: controller.signal,
               deadlineAt,
@@ -1483,13 +1493,21 @@ export function createGateway({
               ].filter(Boolean).join(" | ")
             : "",
           params: firstImg
-            ? { generatedImage: { mimeType: firstImg.mimeType, width: firstImg.width, height: firstImg.height, bytes: firstImg.data?.length ?? 0 } }
+            ? {
+                generatedImage: {
+                  mimeType: firstImg.mimeType,
+                  width: firstImg.width,
+                  height: firstImg.height,
+                  bytes: firstImg.data?.length ?? 0,
+                  ...(firstImg.downloadSource ? { downloadSource: firstImg.downloadSource } : {}),
+                },
+              }
             : {},
           media: firstImg?.data ? { data: firstImg.data, mimeType: firstImg.mimeType } : null,
         };
       },
-      runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted, diagnostics }) =>
-        runNativeImageGeneration(accessToken, normalized, {
+      runAccount: ({ acc, skipImageUpscale, accessToken, signal, deadlineAt, onGenerationCommitted, diagnostics }) =>
+        runNativeImageGeneration(accessToken, skipImageUpscale ? { ...normalized, quality: 'standard' } : normalized, {
           signal,
           deadlineAt,
           timeoutMs: Math.max(1000, deadlineAt - Date.now()),
@@ -1668,7 +1686,6 @@ export function createGateway({
           pollTurn: pollVideoTurn,
           downloadVideo: downloadGeneratedVideo,
           downloadThumbnail: downloadGeneratedImage,
-          ...(deleteConversation ? { deleteConversation } : {}),
           onGenerationCommitted,
         });
       },
@@ -1874,6 +1891,13 @@ export function createGateway({
           auditEvent("admin.logout");
           return json(res, { ok: true });
         }
+        if (req.method === 'POST' && p === '/admin/api/updates/check') {
+          const input = await readJson(req, 1024);
+          if (req.aborted || res.destroyed) return;
+          only(input, ['manual']);
+          if (input.manual !== undefined && typeof input.manual !== 'boolean') throw fault('INVALID_REQUEST');
+          return json(res, await checkUpdates({ manual: input.manual === true }));
+        }
         if (req.method === "GET" && p === "/admin/api/overview")
           return json(res, overview());
         if (req.method === "GET" && p === "/admin/api/accounts")
@@ -1970,38 +1994,59 @@ export function createGateway({
           only(input, ["model"]);
           const model = protocol.canonicalModel(input.model);
           if (!protocol.NATIVE_MODELS.includes(model)) throw fault("UNSUPPORTED_MODEL");
-          return await execute(req, res, { model, messages: [{ role: "user", content: "Reply with OK." }], thinking_level: 2 }, { owner: "admin-account-test", route: "chat", accountTestId: accountTest[1] });
+          // A fixed-level model ignores caller thinking hints, so ask for its wire level (else the default 2).
+          return await execute(req, res, { model, messages: [{ role: "user", content: "Reply with OK." }], thinking_level: fixedThinkingLevelFor(model) ?? 2 }, { owner: "admin-account-test", route: "chat", accountTestId: accountTest[1] });
         }
-        const subscriptionRefresh = p.match(/^\/admin\/api\/accounts\/([a-zA-Z0-9_-]+)\/subscription$/);
-        if (subscriptionRefresh && req.method === "POST") {
+        const accountLookup = p.match(/^\/admin\/api\/accounts\/([a-zA-Z0-9_-]+)\/(subscription|history|memory|quota)$/);
+        const updatePreference = (accountLookup?.[2] === 'memory' || accountLookup?.[2] === 'history') && req.method === 'PATCH';
+        if (accountLookup && (req.method === 'POST' || updatePreference)) {
+          const [, id, kind] = accountLookup;
           const body = await readJson(req, 4096);
           if (req.aborted || res.destroyed) return;
-          only(body, []);
+          only(body, updatePreference ? ['enabled', 'confirmed'] : []);
           const controller = new AbortController();
           const cancel = () => { if (!res.writableEnded) controller.abort(); };
           req.once("aborted", cancel); res.once("close", cancel); controllers.add(controller);
           if (req.aborted || res.destroyed) cancel();
           try {
-            const subscription = await accounts.refreshSubscription(subscriptionRefresh[1], { signal: controller.signal });
-            auditEvent("subscription.refresh", subscriptionRefresh[1]);
-            return json(res, { subscription });
-          } finally {
-            req.off("aborted", cancel); res.off("close", cancel); controllers.delete(controller);
-          }
-        }
-        const quotaRefresh = p.match(new RegExp("^/admin/api/accounts/([a-zA-Z0-9_-]+)/quota$"));
-        if (quotaRefresh && req.method === "POST") {
-          const body = await readJson(req, 4096);
-          if (req.aborted || res.destroyed) return;
-          only(body, []);
-          const controller = new AbortController();
-          const cancel = () => { if (!res.writableEnded) controller.abort(); };
-          req.once("aborted", cancel); res.once("close", cancel); controllers.add(controller);
-          if (req.aborted || res.destroyed) cancel();
-          try {
-            const quota = await accounts.refreshQuota(quotaRefresh[1], { signal: controller.signal });
-            auditEvent("quota.refresh", quotaRefresh[1]);
-            return json(res, { quota });
+            const options = { signal: controller.signal };
+            if (updatePreference) {
+              let dispatched = false;
+              try {
+                const updated = kind === 'memory'
+                  ? await accounts.updateMemory(id, {
+                      ...options,
+                      enabled: body.enabled,
+                      confirmed: body.confirmed,
+                      onDispatch: () => {
+                        dispatched = true;
+                        continuationCache.evictByAccount(id);
+                      },
+                    })
+                  : await accounts.updateHistory(id, {
+                      ...options,
+                      enabled: body.enabled,
+                      confirmed: body.confirmed,
+                      onDispatch: () => {
+                        dispatched = true;
+                        continuationCache.evictByAccount(id);
+                      },
+                    });
+                auditEvent(`${kind}.updated`, id);
+                return json(res, { [kind]: updated });
+              } catch (error) {
+                if (dispatched) auditEvent(`${kind}.unconfirmed`, id);
+                throw error;
+              } finally {
+                if (dispatched) continuationCache.evictByAccount(id);
+              }
+            }
+            const result = kind === 'subscription' ? await accounts.refreshSubscription(id, options)
+              : kind === 'quota' ? await accounts.refreshQuota(id, options)
+              : kind === 'memory' ? await accounts.checkMemory(id, options)
+              : await accounts.checkHistory(id, options);
+            auditEvent(`${kind}.${kind === 'subscription' || kind === 'quota' ? 'refresh' : 'check'}`, id);
+            return json(res, { [kind]: result });
           } finally {
             req.off("aborted", cancel); res.off("close", cancel); controllers.delete(controller);
           }
@@ -2050,6 +2095,65 @@ export function createGateway({
         }
         if (p === "/admin/api/settings" && req.method === "GET")
           return json(res, effectiveSettings());
+        const prefixCacheAdminSnapshot = () => {
+          const snap = continuationCache.snapshot({
+            enabled: store.settings().prefixCacheEnabled === true,
+            includeAccounts: true,
+          });
+          const byId = new Map((snap.accounts || []).map((row) => [row.accountId, row]));
+          const knownIds = new Set();
+          const accountsList = store.data.accounts.map((a) => {
+            knownIds.add(a.id);
+            const stats = byId.get(a.id);
+            return {
+              accountId: a.id,
+              entries: stats?.entries ?? 0,
+              available: stats?.available ?? 0,
+              leased: stats?.leased ?? 0,
+              turns: stats?.turns ?? 0,
+            };
+          });
+          for (const [accountId, stats] of byId.entries()) {
+            if (!knownIds.has(accountId)) {
+              accountsList.push({
+                accountId,
+                entries: stats.entries,
+                available: stats.available,
+                leased: stats.leased,
+                turns: stats.turns,
+              });
+            }
+          }
+          accountsList.sort((a, b) => b.entries - a.entries || a.accountId.localeCompare(b.accountId));
+          return { ...snap, accounts: accountsList };
+        };
+        if (p === "/admin/api/prefix-cache" && req.method === "GET")
+          return json(res, prefixCacheAdminSnapshot());
+        if (p === "/admin/api/prefix-cache/clear" && req.method === "POST") {
+          const body = await readJson(req, 4096);
+          if (req.aborted || res.destroyed) return;
+          only(body, ["scope", "accountId"]);
+          if (body.scope === "all") {
+            if (body.accountId !== undefined) throw fault("INVALID_PREFIX_CACHE_CLEAR", 400);
+            const cleared = continuationCache.clear();
+            auditEvent("prefix_cache.cleared", "all");
+            return json(res, { ok: true, scope: "all", cleared, prefixCache: prefixCacheAdminSnapshot() });
+          }
+          if (body.scope === "account") {
+            if (typeof body.accountId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(body.accountId)) {
+              throw fault("INVALID_PREFIX_CACHE_CLEAR", 400);
+            }
+            const known = store.data.accounts.some((a) => a.id === body.accountId);
+            const liveBefore = continuationCache
+              .snapshot({ enabled: true, includeAccounts: true })
+              .accounts?.some((a) => a.accountId === body.accountId);
+            if (!known && !liveBefore) throw fault("ACCOUNT_NOT_FOUND", 404);
+            const cleared = continuationCache.evictByAccount(body.accountId);
+            auditEvent("prefix_cache.cleared", body.accountId);
+            return json(res, { ok: true, scope: "account", accountId: body.accountId, cleared, prefixCache: prefixCacheAdminSnapshot() });
+          }
+          throw fault("INVALID_PREFIX_CACHE_CLEAR", 400);
+        }
         if (p === "/admin/api/settings" && req.method === "PATCH") {
           const body = await readJson(req, 4096);
           if (req.aborted || res.destroyed) return;
@@ -2344,6 +2448,7 @@ export function createGateway({
             {
               "X-Gemini-Image-Quality": normalized.quality,
               "X-Gemini-Image-Quality-Routing": qualityRouting.routingLabel,
+              ...(result.images[0]?.downloadSource ? { "X-Gemini-Image-Download": result.images[0].downloadSource } : {}),
             },
           );
         }
@@ -2426,9 +2531,6 @@ export function createGateway({
             })),
             model: result.model,
             ...(result.attribution ? { attribution: result.attribution } : {}),
-            ...(result.conversationCleanedUp !== null && result.conversationCleanedUp !== undefined
-              ? { conversation_cleaned_up: result.conversationCleanedUp }
-              : {}),
           });
         }
         throw fault("UNSUPPORTED_ENDPOINT", 404);
@@ -2504,7 +2606,20 @@ export function createGateway({
                 maxWaitMs: store.settings().timeoutMs,
               });
             }
-            await execute(req, capture, payloadWithBytes, { owner, route: "chat", mcp: true, mcpContext, admissionGrant, onEnterExecute: () => { enteredExecute = true; } });
+            // /mcp is a stateless tool RPC: it must not join the caller's chat session
+            // record. A header-derived identity would let ask_gemini overwrite chat
+            // affinity / lastFailure, extend the session TTL, and (with queueing on)
+            // record a failover event against a reservation that never used the affinity.
+            // An empty identity keeps pool.run on its ephemeral, unkeyed session.
+            await execute(req, capture, payloadWithBytes, {
+              owner,
+              route: "chat",
+              mcp: true,
+              mcpContext,
+              admissionGrant,
+              identity: { sessionId: undefined, source: "mcp" },
+              onEnterExecute: () => { enteredExecute = true; },
+            });
             admissionGrant = null;
           } finally {
             admissionGrant?.release();
@@ -2698,6 +2813,7 @@ export function createGateway({
                   _meta: {
                     model: result.model,
                     quality: normalized.quality,
+                    ...(first.downloadSource ? { downloadSource: first.downloadSource } : {}),
                     mimeType: first.mimeType,
                     width: first.width,
                     height: first.height,
@@ -2851,9 +2967,6 @@ export function createGateway({
                   ...(first.height ? { height: first.height } : {}),
                   ...(first.durationMs ? { durationMs: first.durationMs } : {}),
                   ...(result.attribution ? { attribution: result.attribution } : {}),
-                  ...(result.conversationCleanedUp !== null && result.conversationCleanedUp !== undefined
-                    ? { conversationCleanedUp: result.conversationCleanedUp }
-                    : {}),
                 };
                 const videoOnlyPayload = {
                   content: [{ type: "text", text: baseMetaLine }, videoBlock],
