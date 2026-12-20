@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { parse } from '../native-wire/protobuf.mjs';
-import { decodeClientGenerateResponseFields, decodeContinuationResponse, inspectNativeToolReports } from '../native-wire/robin-current.mjs';
+import { decodeClientGenerateResponseFields, decodeContinuationResponse, inspectNativeToolReports, MAX_NATIVE_TOOL_STATUS_REPORTS } from '../native-wire/robin-current.mjs';
 import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, createToolCallSplitter, validateToolCompletion } from './tool-protocol.mjs';
 import { resolvePromptToolLimits } from './prompt-tool-schema.mjs';
 import { MODEL_ALIASES, MODEL_ATTRIBUTION, MODEL_MODES, MODEL_SPECS, NATIVE_MODELS, ATTRIBUTION_TESTS, PROMPT_MAX_BYTES, CANONICAL_BUILT, requiresAttribution, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse, temporaryChatForMode } from './openai-contract.mjs';
@@ -122,7 +122,7 @@ function decodeContinuationHandle(bytes) {
 function extractContinuationHandle(bytes) {
   return decodeContinuationHandle(bytes).handle;
 }
-function frameInfo(bytes, { includeThoughts = false, preferWrappedThought = false, nativeToolTurn = false } = {}) {
+function frameInfo(bytes, { includeThoughts = false, preferWrappedThought = false, nativeToolTurn = false, toolStatusRemaining = MAX_NATIVE_TOOL_STATUS_REPORTS } = {}) {
   if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) fail('INVALID_NATIVE_RESPONSE');
   const wrapper = one(parse(bytes), 1003);
   if (!wrapper) return null; // Opaque continuation handles deliberately ignored.
@@ -138,13 +138,22 @@ function frameInfo(bytes, { includeThoughts = false, preferWrappedThought = fals
   }
   const info = decodeClientGenerateResponseFields(fields, { includeModels: false });
   if (info.hasToolOperations) fail('UNSUPPORTED_NATIVE_TOOL_EVENT');
-  // Search/YouTube inspect typed reports in their buffered wrapper. Ordinary
-  // turns permit no native invocations, including when using caller functions.
+  // Search/YouTube inspect typed reports in their buffered wrapper. Ordinary turns
+  // still request disableNativeTools (field 15=1) and isPersonalContextDisabled
+  // (field 39=1), but tolerate typed `google` grounding reports with no observed
+  // mutation or field-7 tool operations while rejecting all other native tools.
+  let toolStatusCount = 0;
+  let implicitGoogleReports = 0;
   if (!nativeToolTurn && fields.some(f => f.number === 6 || f.number === 8)) {
-    let unexpected = true;
-    try { unexpected = inspectNativeToolReports(fields).unexpected > 0; } catch {}
-    if (unexpected) fail('UNSUPPORTED_NATIVE_TOOL_REPORT');
+    let reports;
+    try { reports = inspectNativeToolReports(fields, 'google', toolStatusRemaining); }
+    catch { fail('UNSUPPORTED_NATIVE_TOOL_REPORT'); }
+    if (reports.unexpected > 0) fail('UNSUPPORTED_NATIVE_TOOL_REPORT');
+    toolStatusCount = reports.count;
+    implicitGoogleReports = reports.events.length;
   }
+  info.toolStatusCount = toolStatusCount;
+  info.implicitGoogleReports = implicitGoogleReports;
   for (const n of [9, 11]) {
     const flag = one(fields, n);
     if (flag && (flag.wire !== 0 || flag.payload.length !== 1 || flag.payload[0] > 1)) fail('INVALID_NATIVE_RESPONSE');
@@ -380,16 +389,17 @@ export class NativeDirectProvider {
       continuationRequest &&
       Array.isArray(context.wireMessages) &&
       context.wireMessages.length === 1 &&
-      !recoveryInstruction &&
-      images.length === 0
+      !recoveryInstruction
     ) {
       messages = context.wireMessages;
+      images = [];
     } else {
       messages = appendRecovery(messages);
     }
     const autoSearch = Boolean(body.native_search) && body.model === 'gemini-auto';
-    const isAutoModel = (this.allowAutoModel || autoSearch) && body.model === 'gemini-auto';
+    const isAutoModel = body.model === 'gemini-auto';
     const modeCategory = isAutoModel ? null : MODEL_MODES[body.model];
+    const isNonTemporaryTurn = !temporaryChatForMode(modeCategory);
     const modeMatches = mode => isAutoModel
       ? (mode === null || (Number.isSafeInteger(mode) && mode >= 0 && mode <= 64))
       : mode === modeCategory;
@@ -409,8 +419,7 @@ export class NativeDirectProvider {
     context.signal?.addEventListener('abort', abort, { once: true });
     timer = setTimeout(() => stop(protocolError('NATIVE_TURN_TIMEOUT', 504)), timeoutMs);
     const bounded = promise => Promise.race([promise, deadline]);
-    // Attribution requirements are declared once in openai-contract (mode-1 Helium and its
-    // level-pinned gemini-helium-low variant share the same FAST attribution check).
+    // Attribution requirements are declared once in openai-contract.
     const requiredAttribution = requiresAttribution(body.model) ? ATTRIBUTION_TESTS[MODEL_ATTRIBUTION[body.model]] : null;
     let rawText = '', frames = 0, received = 0, observedMode = null, observedThinking = null;
     let modelComplete = false, modelCompleteAt = null, lastTextProgressAt = null, lastGenerationProgressAt = null, ended = false, grpc = null, httpStatus = null, downgrade = false, phase = 'auth';
@@ -421,8 +430,18 @@ export class NativeDirectProvider {
     const attributionMatches = value => requiredAttribution === null || requiredAttribution(value);
     const attributionVerified = () => attributionMatches(observedAttribution);
     let snapshotId = null, revisionCount = 0, quotaObservation = null, quotaFrames = 0;
-    let capturedContinuation = null, observed1003ConvId = null, observed1014ConvId = null, convIdConflict = false, continuationHandleRejection = null;
+    let toolStatusCount = 0, implicitGoogleReports = 0;
+    let capturedContinuation = null, observed1003ConvId = null, observed1014ConvId = null, observedConversationId = null, convIdConflict = false, continuationHandleRejection = null;
     let continuationVerified = !continuationRequest;
+    const recordObservedConversationId = (incomingId) => {
+      if (!isNonTemporaryTurn || !incomingId || convIdConflict) return;
+      if (observedConversationId && observedConversationId !== incomingId) {
+        convIdConflict = true;
+        observedConversationId = null;
+        return;
+      }
+      observedConversationId = incomingId;
+    };
     let emptyResponseReason = null, outputObserved = false, responseLimitReason = null, outputFailureReason = null;
     let firstVerifiedTextMarked = false;
     const outputShape = { nativeShareableTextBytes: 0, nativeThoughtsPresent: false, nativeThoughtBytes: 0, nativeStructuredOutputPresent: false, nativeRefusalPresent: false };
@@ -604,6 +623,8 @@ export class NativeDirectProvider {
       // The product injects its independent transport; historical research ledgers are untouched.
       const STALE_BLOB_CODES = new Set(['NATIVE_HTTP_REJECTED', 'NATIVE_INVALID_STATUS', 'NATIVE_PRECONDITION_REQUIRED', 'NATIVE_TURN_FAILED']);
       for (let blobAttempt = 0; ; blobAttempt++) {
+        toolStatusCount = 0;
+        implicitGoogleReports = 0;
         phase = 'open';
         let markOpenHeaders = null;
         try { markOpenHeaders = context.timing?.openStart?.() ?? null; } catch {}
@@ -769,39 +790,54 @@ export class NativeDirectProvider {
             fail('NATIVE_RESPONSE_LIMIT');
           }
           phase = 'decode';
-          if (captureContinuation) {
+          if (captureContinuation || isNonTemporaryTurn) {
             const decoded1014 = decodeContinuationHandle(event.bytes);
             const ext1014 = decoded1014.handle;
-            if (decoded1014.reason) {
-              // A frame carrying an unusable 1014 must fail closed: never keep an earlier
-              // cursor when the upstream has moved on to a handle we cannot store.
-              continuationHandleRejection = decoded1014.reason;
-              capturedContinuation = null;
-            }
-            if (ext1014) {
-              continuationHandleRejection = null;
-              if (continuationRequest) {
-                if (ext1014.conversationId !== continuationRequest.expectedConvId) {
-                  try { turn?.cancel(); } catch {}
-                  fail('CONTINUATION_STALE_HANDLE', 502);
+            if (captureContinuation) {
+              if (decoded1014.reason) {
+                // A frame carrying an unusable 1014 must fail closed: never keep an earlier
+                // cursor when the upstream has moved on to a handle we cannot store.
+                continuationHandleRejection = decoded1014.reason;
+                capturedContinuation = null;
+              }
+              if (ext1014) {
+                continuationHandleRejection = null;
+                if (continuationRequest) {
+                  if (ext1014.conversationId !== continuationRequest.expectedConvId) {
+                    convIdConflict = true;
+                    observedConversationId = null;
+                    try { turn?.cancel(); } catch {}
+                    fail('CONTINUATION_STALE_HANDLE', 502);
+                  }
+                  continuationVerified = true;
                 }
-                continuationVerified = true;
+                // Track the id separately from capturedContinuation: an unusable 1014 in
+                // between two valid ones clears the captured handle but must not hide the
+                // conversation switch.
+                if (observed1014ConvId && observed1014ConvId !== ext1014.conversationId) {
+                  convIdConflict = true;
+                  observedConversationId = null;
+                }
+                observed1014ConvId = ext1014.conversationId;
+                capturedContinuation = ext1014;
               }
-              // Track the id separately from capturedContinuation: an unusable 1014 in
-              // between two valid ones clears the captured handle but must not hide the
-              // conversation switch.
-              if (observed1014ConvId && observed1014ConvId !== ext1014.conversationId) {
-                convIdConflict = true;
-              }
-              observed1014ConvId = ext1014.conversationId;
-              capturedContinuation = ext1014;
             }
+            recordObservedConversationId(ext1014?.conversationId);
           }
-          const info = frameInfo(event.bytes, { includeThoughts, preferWrappedThought: thoughtWrapped12_1_1, nativeToolTurn: turn[INSPECTED_TOOL_REPORTS] === true });
+          const info = frameInfo(event.bytes, {
+            includeThoughts,
+            preferWrappedThought: thoughtWrapped12_1_1,
+            nativeToolTurn: turn[INSPECTED_TOOL_REPORTS] === true,
+            toolStatusRemaining: MAX_NATIVE_TOOL_STATUS_REPORTS - toolStatusCount,
+          });
+          if (info?.toolStatusCount) toolStatusCount += info.toolStatusCount;
+          if (info?.implicitGoogleReports) implicitGoogleReports += info.implicitGoogleReports;
           if (info?.thoughtWrapped) thoughtWrapped12_1_1 = true;
           if (captureContinuation && info?.conversationId) {
             if (continuationRequest) {
               if (info.conversationId !== continuationRequest.expectedConvId) {
+                convIdConflict = true;
+                observedConversationId = null;
                 try { turn?.cancel(); } catch {}
                 fail('CONTINUATION_STALE_HANDLE', 502);
               }
@@ -809,9 +845,11 @@ export class NativeDirectProvider {
             }
             if (observed1003ConvId && observed1003ConvId !== info.conversationId) {
               convIdConflict = true;
+              observedConversationId = null;
             }
             observed1003ConvId = info.conversationId;
           }
+          recordObservedConversationId(info?.conversationId);
           if (continuationRequest && !continuationVerified && info && ((info.text !== null && info.text.length > 0) || info.completed === true)) {
             try { turn?.cancel(); } catch {}
             fail('CONTINUATION_STALE_HANDLE', 502);
@@ -1188,6 +1226,9 @@ export class NativeDirectProvider {
         ...(cleanWireComplete ? { continuationHandle: { conversationId: capturedContinuation.conversationId, bytes: Buffer.from(capturedContinuation.bytes) } } : {}),
         ...(!cleanWireComplete && withheldHandleRejection ? { continuationHandleRejection: withheldHandleRejection } : {}),
       };
+      if (!convIdConflict && observedConversationId) {
+        Object.defineProperty(result, 'conversationId', { value: observedConversationId, enumerable: false, configurable: true });
+      }
       const effort = body.reasoning_effort ?? body.reasoning?.effort;
       if (effort !== undefined) result.requestedReasoningEffort = effort;
       result.ignoredTokenParameters = ['max_tokens', 'max_completion_tokens'].filter(key => body[key] !== undefined);
@@ -1197,13 +1238,14 @@ export class NativeDirectProvider {
         wireEnded: ended, modelCompleted: modelComplete, frameCount: frames, receivedBytes: received,
         observedMode, observedThinking, fallback: observedFallback, downgradeReason,
         nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,
+        ...(implicitGoogleReports > 0 ? { implicitGoogleReports } : {}),
         nativeResponseRevisions: revisionCount, nativeResponseIdentityVerified: snapshotId !== null });
       phase = 'output';
       if (!incremental && includeThoughts && reasoningContent && context.incrementalOutput === true) {
         await deliver({ reasoning_content: reasoningContent, response: { ...identity, thinkingLevel: observedThinking } });
       }
       if (!incremental) await deliverNonIncremental(items, content, calls, { includeMeta: context.incrementalOutput === true || calls.length > 0 });
-      note('provider_success');
+      note('provider_success', implicitGoogleReports > 0 ? { implicitGoogleReports } : undefined);
       return result;
     } catch (error) {
       const toolRejected = error?.code === 'UNSUPPORTED_NATIVE_TOOL_REPORT' || error?.code === 'UNSUPPORTED_NATIVE_TOOL_EVENT';
@@ -1243,7 +1285,7 @@ export class NativeDirectProvider {
       }
       const safe = safeFailure(error);
       if (!modeVerified) safe.unverifiedOutput = true;
-      note('provider_failure', { code: safe.code });
+      note('provider_failure', { code: safe.code, ...(implicitGoogleReports > 0 ? { implicitGoogleReports } : {}) });
       let transport = {};
       try { transport = turn?.getSafeStatus?.() ?? {}; } catch {}
       const committedOnFailure = committedOutput();
@@ -1274,12 +1316,16 @@ export class NativeDirectProvider {
         ...(responseLimitReason ? { nativeResponseLimitReason: responseLimitReason } : {}),
         ...(outputFailureReason ? { outputFailureReason, outputFailureSource: 'exact_text_signature', outputToolCalls: 0 } : {}),
         ...(emptyResponseReason ? { emptyResponseReason } : {}),
+        ...(implicitGoogleReports > 0 ? { implicitGoogleReports } : {}),
       });
       if (messages[0]?.content) safe.renderedPrompt = messages[0].content;
       if (incremental && modeVerified && (publishedContent.length || publishedCalls)) safe.partialResult = { ...identity, content: publishedContent, calls: liveCalls.slice(0, publishedCalls),
         frames, thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), renderedPrompt: messages[0]?.content ?? '', nativeEvidence: safe.nativeEvidence };
       else if (nonIncrementalDelivered) safe.partialResult = { ...identity, content: nonIncrementalDelivered.content, calls: nonIncrementalDelivered.calls,
         frames, thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), renderedPrompt: messages[0]?.content ?? '', nativeEvidence: safe.nativeEvidence };
+      if (!convIdConflict && observedConversationId) {
+        Object.defineProperty(safe, 'conversationId', { value: observedConversationId, enumerable: false, configurable: true });
+      }
       throw safe;
     }
     finally {
