@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { resolvePostCompleteGraceMs, DEFAULT_POST_COMPLETE_GRACE_MS, DEFAULT_MEDIA_CONTINUATION_POST_COMPLETE_GRACE_MS } from "../src/native-provider.mjs";
 import {
   ContinuationCache,
   buildContinuationPlan,
@@ -360,7 +361,15 @@ test("complete_grace names incomplete, delta-hit rejection surfaces end-to-end, 
   assert.equal(graceRes.status, 200);
   assert.equal(f.app.overview().prefixCache.seeds, 0);
   assert.equal(f.app.overview().requests[0].prefixCacheCommitRejection, "incomplete");
+  assert.equal(f.app.overview().requests[0].nativeEvidence.wireEnded, false);
   assert.equal(f.app.overview().prefixCache.commitRejections.incomplete, 1);
+
+  assert.equal(resolvePostCompleteGraceMs({ hasImages: true, captureContinuation: true }), DEFAULT_MEDIA_CONTINUATION_POST_COMPLETE_GRACE_MS);
+  assert.equal(resolvePostCompleteGraceMs({ hasImages: false, captureContinuation: true }), DEFAULT_POST_COMPLETE_GRACE_MS);
+  assert.equal(resolvePostCompleteGraceMs({ hasImages: true, captureContinuation: false }), DEFAULT_POST_COMPLETE_GRACE_MS);
+  assert.equal(resolvePostCompleteGraceMs({ configuredGraceMs: 20, hasImages: true, captureContinuation: true }), 20);
+  assert.equal(resolvePostCompleteGraceMs({ configuredGraceMs: null, hasImages: true, captureContinuation: true }), null);
+  assert.equal(resolvePostCompleteGraceMs({ configuredGraceMs: DEFAULT_POST_COMPLETE_GRACE_MS, hasContextOverride: true, hasImages: true, captureContinuation: true }), DEFAULT_POST_COMPLETE_GRACE_MS);
 
   const ledger = "Hit-path rejection padding: " + "P".repeat(4000);
   let turnNum = 0;

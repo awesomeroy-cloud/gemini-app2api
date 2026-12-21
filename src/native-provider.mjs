@@ -46,6 +46,33 @@ const PENDING_TOOL_OPEN_RE = /^ {0,3}`{3,}[ \t]*t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:
 /** Pure idle deadline selector for NativeDirectProvider.runTurn().
  * Preserves strict priority: an enabled lower-priority timer never runs while
  * a higher-priority condition matches with its own deadline disabled (null). */
+export const DEFAULT_POST_COMPLETE_GRACE_MS = 2_000;
+export const DEFAULT_MEDIA_CONTINUATION_POST_COMPLETE_GRACE_MS = 6_000;
+
+/** Multimodal turns (with uploaded images/files) take ~1.5-3.5s after modelComplete
+ * for Google Robin to persist the media attachment before emitting HTTP/2 END_STREAM.
+ * Widen the default 2s grace window to 6s only when continuation capture is armed and
+ * no explicit custom/test grace override was supplied, so Turn 1 seeds cleanly without
+ * adding latency to text-only turns or short-timer unit tests.
+ */
+export function resolvePostCompleteGraceMs({
+  configuredGraceMs = DEFAULT_POST_COMPLETE_GRACE_MS,
+  hasContextOverride = false,
+  hasImages = false,
+  captureContinuation = false,
+} = {}) {
+  if (
+    configuredGraceMs !== null &&
+    hasImages &&
+    captureContinuation &&
+    !hasContextOverride &&
+    configuredGraceMs === DEFAULT_POST_COMPLETE_GRACE_MS
+  ) {
+    return DEFAULT_MEDIA_CONTINUATION_POST_COMPLETE_GRACE_MS;
+  }
+  return configuredGraceMs;
+}
+
 export function selectIdleDeadline(facts, now = Date.now()) {
   if (!facts?.verified) return { kind: null, ms: null };
   const elapsed = anchor => (anchor !== null && anchor !== undefined ? Math.max(0, now - anchor) : 0);
@@ -232,7 +259,7 @@ export const EXECUTE_NATIVE_TURN = Symbol('executeNativeTurn');
 export const INSPECTED_TOOL_REPORTS = Symbol('inspectedToolReports');
 
 export class NativeDirectProvider {
-  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, nativeToolRunner = undefined, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
+  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, nativeToolRunner = undefined, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = DEFAULT_POST_COMPLETE_GRACE_MS, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
     if (!authManager || typeof authManager.getValidAccessToken !== 'function') throw new TypeError('authManager.getValidAccessToken required');
     if (typeof openTurn !== 'function') throw new TypeError('openTurn required');
     if (typeof uploadImages !== 'function') throw new TypeError('uploadImages required');
@@ -396,6 +423,12 @@ export class NativeDirectProvider {
     } else {
       messages = appendRecovery(messages);
     }
+    const effectivePostCompleteGraceMs = resolvePostCompleteGraceMs({
+      configuredGraceMs: postCompleteGraceMs,
+      hasContextOverride: context.postCompleteGraceMs !== undefined,
+      hasImages: images.length > 0,
+      captureContinuation,
+    });
     const autoSearch = Boolean(body.native_search) && body.model === 'gemini-auto';
     const isAutoModel = body.model === 'gemini-auto';
     const modeCategory = isAutoModel ? null : MODEL_MODES[body.model];
@@ -714,7 +747,7 @@ export class NativeDirectProvider {
           lastTextProgressAt,
           lastGenerationProgressAt,
           modelCompleteAt,
-          postCompleteGraceMs,
+          postCompleteGraceMs: effectivePostCompleteGraceMs,
           postToolIdleMs,
           postOutputIdleMs,
           postOutputToolIdleMs,
@@ -1235,7 +1268,7 @@ export class NativeDirectProvider {
       if (quotaObservation) result.quotaObservation = { ...quotaObservation, observedModel: body.model };
       if (snapshotId !== null) { result.revisionCount = revisionCount; result.textSnapshotPolicy = 'same-id-whole-text-replacement'; }
       result.nativeEvidence = safeNativeEvidence({ phase: 'validate', upstreamHttpStatus: httpStatus, grpcStatus: grpc,
-        wireEnded: ended, modelCompleted: modelComplete, frameCount: frames, receivedBytes: received,
+        wireEnded: readExit === 'wire_end', modelCompleted: modelComplete, frameCount: frames, receivedBytes: received,
         observedMode, observedThinking, fallback: observedFallback, downgradeReason,
         nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,
         ...(implicitGoogleReports > 0 ? { implicitGoogleReports } : {}),
@@ -1305,7 +1338,7 @@ export class NativeDirectProvider {
         connectionEndObserved: transport.connectionEndObserved,
         streamCloseCode: transport.streamCloseCode,
         upstreamMessage: transport.grpcMessage,
-        wireEnded: transport.ended ?? ended, modelCompleted: modelComplete,
+        wireEnded: transport.ended ?? (readExit === 'wire_end'), modelCompleted: modelComplete,
         frameCount: frames, receivedBytes: transport.receivedBytes ?? received,
         observedMode, observedThinking,
         fallback: observedFallback, downgradeReason,
