@@ -22,10 +22,15 @@ import { createConversationAutoCleanup } from '../../src/gateway/conversation-au
 import { ContinuationCache } from '../../src/gateway/continuation-cache.mjs';
 import {
   GATEWAY_PRE_OUTPUT_CONTINUATION_FALLBACK_CODES,
+  continuationProviderOptions,
   createContinuationTurn,
   parseOptOutBooleanEnv,
 } from '../../src/gateway/continuation-turn.mjs';
 import { createResponseDelivery } from '../../src/gateway/response-delivery.mjs';
+import {
+  formatUnsupportedNativeToolGuidance,
+  isUnsupportedNativeToolCode,
+} from '../../src/gateway/native-tool-guidance.mjs';
 import { isModelExcludedForTier } from '../../src/gateway/subscription.mjs';
 import { fault } from '../../src/gateway/oauth-client-defaults.mjs';
 import {
@@ -82,23 +87,29 @@ function hasValidBearerAuth(req, expectedApiKey) {
   return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
 }
 
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, extraHeaders = null) {
   if (res.headersSent || res.destroyed || res.writableEnded) return;
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    ...(extraHeaders ?? {}),
+  });
   res.end(JSON.stringify(payload));
 }
 
-function sendOpenAiError(res, status, code, message, type, param = null) {
-  sendJson(res, status, { error: { message, type, param, code } });
+function sendOpenAiError(res, status, code, message, type, param = null, extraHeaders = null) {
+  sendJson(res, status, { error: { message, type, param, code } }, extraHeaders);
 }
 
 function toOpenAiError(err) {
   const code = typeof err?.code === 'string' && /^[A-Z0-9_]{1,80}$/.test(err.code) ? err.code : 'INTERNAL_ERROR';
-  const status = AUTH_STATUS_401_CODES.has(code)
-    ? 401
-    : Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599
-      ? err.status
-      : 502;
+  const unsupportedNativeTool = isUnsupportedNativeToolCode(code);
+  const status = unsupportedNativeTool
+    ? 422
+    : AUTH_STATUS_401_CODES.has(code)
+      ? 401
+      : Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599
+        ? err.status
+        : 502;
   const type =
     status === 401
       ? 'authentication_error'
@@ -110,13 +121,29 @@ function toOpenAiError(err) {
             ? 'invalid_request_error'
             : 'server_error';
   const param = typeof err?.param === 'string' ? err.param : null;
-  const message =
-    typeof err?.publicMessage === 'string' && err.publicMessage
+  const message = unsupportedNativeTool
+    ? `[${code}] ${formatUnsupportedNativeToolGuidance('direct_bridge', { nativeToolTurn: err?.nativeToolTurn === true })}`
+    : typeof err?.publicMessage === 'string' && err.publicMessage
       ? err.publicMessage
       : status < 500 && typeof err?.message === 'string' && err.message
         ? err.message
         : code;
-  return { status, body: { error: { message, type, param, code } } };
+  const headers = unsupportedNativeTool || status === 413 || err?.generationCommitted === true
+    ? { 'X-Should-Retry': 'false' }
+    : null;
+  return {
+    status,
+    headers,
+    body: {
+      error: {
+        message,
+        type,
+        param,
+        code,
+        ...(unsupportedNativeTool ? { terminal: true, retryable: false, client_action: 'stop_turn' } : {}),
+      },
+    },
+  };
 }
 
 function readJsonBody(req, maxBodyBytes, signal) {
@@ -427,6 +454,7 @@ export function createDirectOpenAiBridge({
         signal: controller.signal,
         writeTimeoutMs: Math.min(requestTimeoutMs, 30_000),
         keepaliveHeadersDelayMs: route === 'chat' ? 45_000 : 0,
+        errorSurface: 'direct_bridge',
       });
 
       continuationTurn = createContinuationTurn({
@@ -441,7 +469,7 @@ export function createDirectOpenAiBridge({
         delivery: {
           isReplayBlocked: (err) => delivery.attemptDisposition(err).replayBlocked,
           discard: () => delivery.discard(),
-          setCachedPromptChars: (chars) => delivery.setCachedPromptChars(chars),
+          setCachedPromptChars: (chars, images) => delivery.setCachedPromptChars(chars, images),
         },
       });
 
@@ -454,6 +482,7 @@ export function createDirectOpenAiBridge({
             ...(deleteConversation ? { deleteConversation } : {}),
             nativeToolRunner: runNativeToolTurn,
             blobCache: imageBlobCache,
+            ...(typeof authManager.getClientInstanceId === 'function' ? { clientInstanceId: authManager.getClientInstanceId() } : {}),
             timeoutMs: requestTimeoutMs,
           },
         );
@@ -472,9 +501,7 @@ export function createDirectOpenAiBridge({
                 outputMode: outputStreaming ? 'stream' : 'buffered',
                 getOutputCommitState: delivery.outputCommitState,
                 signal: controller.signal,
-                ...(wireOptions.wireMessages ? { wireMessages: wireOptions.wireMessages } : {}),
-                ...(wireOptions.continuation ? { continuation: wireOptions.continuation } : {}),
-                captureContinuation: wireOptions.captureContinuation,
+                ...continuationProviderOptions(wireOptions),
               });
               if (turnResult?.conversationId) {
                 observedTurnConversations.push({ accountId, conversationId: turnResult.conversationId });
@@ -538,7 +565,7 @@ export function createDirectOpenAiBridge({
         return;
       }
       const mapped = toOpenAiError(err);
-      sendJson(res, mapped.status, mapped.body);
+      sendJson(res, mapped.status, mapped.body, mapped.headers);
     } finally {
       activeTurns--;
       if (turnStarted) {
