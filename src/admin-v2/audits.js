@@ -3,6 +3,7 @@
 import { L, t } from './i18n.js';
 import {
   $,
+  DEMO,
   S,
   el,
   icon,
@@ -11,6 +12,7 @@ import {
   notice,
   mono,
   num,
+  finite,
   date,
   duration,
   empty,
@@ -20,6 +22,7 @@ import {
   formatBytes,
   toast,
   copy,
+  download,
   safeError,
   api,
   confirmDialog,
@@ -438,18 +441,18 @@ function renderAuditDrawer() {
       if (generatedImg) {
         if (generatedImg.width && generatedImg.height) metaParts.push(`${generatedImg.width}×${generatedImg.height}`);
         if (generatedImg.mimeType) metaParts.push(generatedImg.mimeType);
-        if (finite(generatedImg.bytes) && generatedImg.bytes > 0) metaParts.push(humanBytes(generatedImg.bytes));
+        if (finite(generatedImg.bytes) && generatedImg.bytes > 0) metaParts.push(formatBytes(generatedImg.bytes));
       } else if (generatedMusic) {
         if (generatedMusic.filename) metaParts.push(generatedMusic.filename);
         if (generatedMusic.mimeType) metaParts.push(generatedMusic.mimeType);
         if (finite(generatedMusic.durationMs) && generatedMusic.durationMs > 0) metaParts.push(`${(generatedMusic.durationMs / 1000).toFixed(1)}s`);
-        if (finite(generatedMusic.bytes) && generatedMusic.bytes > 0) metaParts.push(humanBytes(generatedMusic.bytes));
+        if (finite(generatedMusic.bytes) && generatedMusic.bytes > 0) metaParts.push(formatBytes(generatedMusic.bytes));
       } else if (generatedVideo) {
         if (generatedVideo.filename) metaParts.push(generatedVideo.filename);
         if (generatedVideo.width && generatedVideo.height) metaParts.push(`${generatedVideo.width}×${generatedVideo.height}`);
         if (generatedVideo.mimeType) metaParts.push(generatedVideo.mimeType);
         if (finite(generatedVideo.durationMs) && generatedVideo.durationMs > 0) metaParts.push(`${(generatedVideo.durationMs / 1000).toFixed(1)}s`);
-        if (finite(generatedVideo.bytes) && generatedVideo.bytes > 0) metaParts.push(humanBytes(generatedVideo.bytes));
+        if (finite(generatedVideo.bytes) && generatedVideo.bytes > 0) metaParts.push(formatBytes(generatedVideo.bytes));
       }
       if (parsedParams.aspectRatio) metaParts.push(parsedParams.aspectRatio);
       if (parsedParams.attribution) metaParts.push(parsedParams.attribution);
@@ -553,9 +556,9 @@ function renderAuditDrawer() {
         ),
       ),
       ...(compacted ? [notice(L(
-        `Request compacted to valid JSON (${humanBytes(compacted.original_bytes || 0)}${finite(compacted.kept_items) && finite(compacted.total_items) ? ` · kept ${compacted.kept_items}/${compacted.total_items} items` : ''}${finite(compacted.tools_summarized) && compacted.tools_summarized > 0 ? ` · ${compacted.tools_summarized} tools summarized` : ''}).`,
-        `請求已結構化裁剪為有效 JSON（原始 ${humanBytes(compacted.original_bytes || 0)}${finite(compacted.kept_items) && finite(compacted.total_items) ? ` · 保留 ${compacted.kept_items}/${compacted.total_items} 條` : ''}${finite(compacted.tools_summarized) && compacted.tools_summarized > 0 ? ` · ${compacted.tools_summarized} 個工具已摘要` : ''}）。`,
-        `请求已结构化裁剪为有效 JSON（原始 ${humanBytes(compacted.original_bytes || 0)}${finite(compacted.kept_items) && finite(compacted.total_items) ? ` · 保留 ${compacted.kept_items}/${compacted.total_items} 条` : ''}${finite(compacted.tools_summarized) && compacted.tools_summarized > 0 ? ` · ${compacted.tools_summarized} 个工具已摘要` : ''}）。`,
+        `Request compacted to valid JSON (${formatBytes(compacted.original_bytes || 0)}${finite(compacted.kept_items) && finite(compacted.total_items) ? ` · kept ${compacted.kept_items}/${compacted.total_items} items` : ''}${finite(compacted.tools_summarized) && compacted.tools_summarized > 0 ? ` · ${compacted.tools_summarized} tools summarized` : ''}).`,
+        `請求已結構化裁剪為有效 JSON（原始 ${formatBytes(compacted.original_bytes || 0)}${finite(compacted.kept_items) && finite(compacted.total_items) ? ` · 保留 ${compacted.kept_items}/${compacted.total_items} 條` : ''}${finite(compacted.tools_summarized) && compacted.tools_summarized > 0 ? ` · ${compacted.tools_summarized} 個工具已摘要` : ''}）。`,
+        `请求已结构化裁剪为有效 JSON（原始 ${formatBytes(compacted.original_bytes || 0)}${finite(compacted.kept_items) && finite(compacted.total_items) ? ` · 保留 ${compacted.kept_items}/${compacted.total_items} 条` : ''}${finite(compacted.tools_summarized) && compacted.tools_summarized > 0 ? ` · ${compacted.tools_summarized} 个工具已摘要` : ''}）。`,
       ), 'amber')] : []),
       reqGroup,
     );
@@ -570,7 +573,7 @@ function renderAuditDrawer() {
     if (!mcpFormatted && !toolsFormatted) tabContent.push(el('p', { class: 'muted', style: 'font-size:12px' }, L('No MCP or tool call metadata', '本次請求無 MCP 或工具呼叫數據', '本次请求无 MCP 或工具调用数据')));
   } else {
     if (d.raw_truncated) {
-      tabContent.push(notice(L(`Note: payload was truncated (${humanBytes(d.raw_bytes)})`, `注意：部分報文已被截斷存儲（raw_bytes=${humanBytes(d.raw_bytes)}）`), 'amber'));
+      tabContent.push(notice(L(`Note: payload was truncated (${formatBytes(d.raw_bytes)})`, `注意：部分報文已被截斷存儲（raw_bytes=${formatBytes(d.raw_bytes)}）`), 'amber'));
     }
     tabContent.push(
       ...(resHeadersFormatted ? [auditCodePanel('res_headers', resHeadersFormatted)] : []),
@@ -727,11 +730,11 @@ function auditsPage() {
         })),
       ))
     : empty();
-  const mediaSub = finite(f.media_bytes) && f.media_bytes > 0 ? ` + media ${humanBytes(f.media_bytes)}` : '';
+  const mediaSub = finite(f.media_bytes) && f.media_bytes > 0 ? ` + media ${formatBytes(f.media_bytes)}` : '';
   const sub = L(
-    `${num(a.total)} matching · DB ${humanBytes(f.size_bytes)}${mediaSub} · retention ${f.retention_days}d · click row to inspect`,
-    `符合 ${num(a.total)} 筆 · 資料庫 ${humanBytes(f.size_bytes)}${mediaSub} · 保留 ${f.retention_days} 天 · 點擊列開啟右側抽屜`,
-    `符合 ${num(a.total)} 条 · 数据库 ${humanBytes(f.size_bytes)}${mediaSub} · 保留 ${f.retention_days} 天 · 点击行打开右侧抽屉`,
+    `${num(a.total)} matching · DB ${formatBytes(f.size_bytes)}${mediaSub} · retention ${f.retention_days}d · click row to inspect`,
+    `符合 ${num(a.total)} 筆 · 資料庫 ${formatBytes(f.size_bytes)}${mediaSub} · 保留 ${f.retention_days} 天 · 點擊列開啟右側抽屜`,
+    `符合 ${num(a.total)} 条 · 数据库 ${formatBytes(f.size_bytes)}${mediaSub} · 保留 ${f.retention_days} 天 · 点击行打开右侧抽屉`,
   );
   return [
     f.enabled === false && notice(L('Persistent audit logging is disabled (GATEWAY_AUDIT_ENABLED=0 or GATEWAY_AUDIT_RETENTION_DAYS=0).', '持久化審計日誌已停用（GATEWAY_AUDIT_ENABLED=0 或 GATEWAY_AUDIT_RETENTION_DAYS=0）。', '持久化审计日志已停用（GATEWAY_AUDIT_ENABLED=0 或 GATEWAY_AUDIT_RETENTION_DAYS=0）。'), 'amber'),
