@@ -18,7 +18,7 @@ import { resolvePromptToolLimitsEnv } from "./prompt-tool-schema.mjs";
 import { loadLocalEnvironment } from "./gateway/environment.mjs";
 import { parseRoutingAccountIds } from './gateway/routing-policy.mjs';
 import { HTTP2_PING_INTERVAL_ENV, parseHttp2PingIntervalEnv } from './gateway/native-transport.mjs';
-import { resolvePrefixCacheLimitsEnv } from './gateway/continuation-cache.mjs';
+import { resolvePrefixCacheLimitsEnv, resolvePrefixCacheTtlEnv } from './gateway/continuation-cache.mjs';
 
 async function closeBounded(instance, timeoutMs = 7000) {
   if (!instance) return { ok: true, timedOut: false };
@@ -130,7 +130,10 @@ try {
   const chatStreamThoughts = parseChatStreamThoughtsEnv(process.env.GATEWAY_CHAT_STREAM_THOUGHTS);
   // Fail fast on invalid HTTP/2 keepalive or prefix-cache capacity overrides.
   parseHttp2PingIntervalEnv(process.env[HTTP2_PING_INTERVAL_ENV]);
-  const prefixCacheLimits = resolvePrefixCacheLimitsEnv(process.env);
+  const prefixCacheLimits = {
+    ...resolvePrefixCacheLimitsEnv(process.env),
+    ...resolvePrefixCacheTtlEnv(process.env),
+  };
   store.ensureInitialized();
   app = createGateway({
     store,

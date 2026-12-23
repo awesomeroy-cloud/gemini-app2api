@@ -82,6 +82,7 @@ const assets = new Map([
   ["/admin/demo.js", "demo.js"],
   ["/admin/account-privacy.js", "account-privacy.js"],
   ["/admin/accounts.js", "accounts.js"],
+  ["/admin/requests.js", "requests.js"],
   ["/admin/views.js", "views.js"],
   ["/admin/audits.js", "audits.js"],
   ["/admin/app.js", "app.js"],

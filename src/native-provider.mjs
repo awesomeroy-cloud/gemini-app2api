@@ -551,6 +551,11 @@ export class NativeDirectProvider {
             if (info.outputShape.nativeCompletenessState !== undefined) outputShape.nativeCompletenessState = info.outputShape.nativeCompletenessState;
           }
           if (!info) continue;
+          if (info.quotaObservation) {
+            quotaFrames++;
+            if (quotaFrames > 16) quotaObservation = null;
+            else if (info.quotaObservation.source === 'official') quotaObservation = mergeQuotaObservation(quotaObservation, info.quotaObservation);
+          }
           observedFallback = info.fallback ?? observedFallback;
           downgradeReason = info.downgradeReason ?? downgradeReason;
           const frameMode = info.resolvedModeCategory;
@@ -708,11 +713,6 @@ export class NativeDirectProvider {
               readExit = 'deferred_tool_error';
               break;
             }
-          }
-          if (info.quotaObservation) {
-            quotaFrames++;
-            if (quotaFrames > 16) quotaObservation = null;
-            else if (info.quotaObservation.source === 'official') quotaObservation = mergeQuotaObservation(quotaObservation, info.quotaObservation);
           }
         } else if (event.type === 'end') {
           phase = 'end'; readExit = 'wire_end'; ended = true; grpc = event.grpcStatus; httpStatus = event.httpStatus;
@@ -936,6 +936,9 @@ export class NativeDirectProvider {
         frames, thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), renderedPrompt: messages[0]?.content ?? '', nativeEvidence: safe.nativeEvidence };
       else if (nonIncrementalDelivered) safe.partialResult = { ...identity, content: nonIncrementalDelivered.content, calls: nonIncrementalDelivered.calls,
         frames, thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), renderedPrompt: messages[0]?.content ?? '', nativeEvidence: safe.nativeEvidence };
+      if (quotaObservation && (safe.code === 'NATIVE_QUOTA_EXHAUSTED' || safe.code === 'NATIVE_QUOTA_INSUFFICIENT')) {
+        safe.quotaObservation = { ...quotaObservation, observedModel: body.model };
+      }
       if (!convIdConflict && observedConversationId) {
         Object.defineProperty(safe, 'conversationId', { value: observedConversationId, enumerable: false, configurable: true });
       }

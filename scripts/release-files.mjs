@@ -57,6 +57,7 @@ const fixed = [
   "src/admin-v2/demo.js",
   "src/admin-v2/account-privacy.js",
   "src/admin-v2/accounts.js",
+  "src/admin-v2/requests.js",
   "src/admin-v2/views.js",
   "src/admin-v2/audits.js",
   "src/admin-v2/app.js",
@@ -427,7 +428,7 @@ export function checkDockerRuntime({
       }
     }
   }
-  for (const name of ["bin/gemini-gateway", "src/gateway-server.mjs", "src/admin-v2/index.html", "src/admin-v2/i18n.js", "src/admin-v2/state.js", "src/admin-v2/demo.js", "src/admin-v2/account-privacy.js", "src/admin-v2/accounts.js", "src/admin-v2/views.js", "src/admin-v2/audits.js", "src/admin-v2/app.js", "src/admin-v2/styles.css", "src/admin-v2/logo.png"])
+  for (const name of ["bin/gemini-gateway", "src/gateway-server.mjs", "src/admin-v2/index.html", "src/admin-v2/i18n.js", "src/admin-v2/state.js", "src/admin-v2/demo.js", "src/admin-v2/account-privacy.js", "src/admin-v2/accounts.js", "src/admin-v2/requests.js", "src/admin-v2/views.js", "src/admin-v2/audits.js", "src/admin-v2/app.js", "src/admin-v2/styles.css", "src/admin-v2/logo.png"])
     assert(copied.has(name), "Missing Docker runtime asset: " + name);
   for (const [name, origin] of copied) {
     if (!/\.m?js$/.test(name) && name !== "bin/gemini-gateway") continue;

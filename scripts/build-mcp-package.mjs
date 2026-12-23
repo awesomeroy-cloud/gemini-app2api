@@ -38,6 +38,7 @@ export const ALLOWED_MCP_RUNTIME_FILES = Object.freeze([
   'extensions/mcp/auth-login.js',
   'extensions/mcp/direct-bridge-config.js',
   'extensions/mcp/direct-bridge.js',
+  'extensions/mcp/direct-bridge-quota.js',
   'extensions/mcp/direct-bridge-supervisor.js',
   'extensions/mcp/antigravity-routing.js',
   'extensions/mcp/antigravity-routing-io.js',

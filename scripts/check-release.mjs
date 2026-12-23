@@ -65,6 +65,7 @@ for (const name of [
   "src/admin-v2/demo.js",
   "src/admin-v2/account-privacy.js",
   "src/admin-v2/accounts.js",
+  "src/admin-v2/requests.js",
   "src/admin-v2/views.js",
   "src/admin-v2/app.js",
   "src/admin-v2/styles.css",
