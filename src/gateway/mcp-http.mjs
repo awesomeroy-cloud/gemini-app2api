@@ -560,7 +560,6 @@ export function createMcpHttpHandler({
               routableModels,
             });
             const text = formatGatewayPoolQuotaText(structuredContent);
-            recordStandaloneMcp({ status: 200, reply: text });
             return { content: [{ type: "text", text }], structuredContent };
           }
           recordStandaloneMcp({ status: 400, error: { code: "UNKNOWN_MCP_TOOL", message: `Unknown tool: ${name}` }, errorCode: "UNKNOWN_MCP_TOOL" });
