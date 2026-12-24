@@ -109,6 +109,10 @@ function renderInlineMd(text) {
   if (last < text.length) frag.append(document.createTextNode(text.slice(last)));
   return frag;
 }
+function prettyJsonText(raw) {
+  if (!raw) return '';
+  try { return JSON.stringify(JSON.parse(raw), null, 2); } catch { return raw; }
+}
 function renderHighlightedJson(raw) {
   const pre = el('pre', { tabindex: '0' });
   const formatted = prettyJsonText(raw);
