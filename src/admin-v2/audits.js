@@ -816,46 +816,6 @@ function auditsPage() {
     ]),
   ];
 }
-function modelOptions() { return (S.overview.models || []).map(model => [model, model]); }
-// gemini-auto lets upstream Auto decide thinking (caller hints are omitted).
-function playgroundThinkingLevel(model) { return model === 'gemini-auto' ? null : 2; }
-function snippet() {
-  const base = location.protocol === 'file:' ? '<GATEWAY_ORIGIN>/v1' : `${location.origin}/v1`;
-  const origin = location.protocol === 'file:' ? '<GATEWAY_ORIGIN>' : location.origin;
-  const mcpUrl = `${origin}/mcp`;
-  const model = S.clientModel || '<MODEL_ID>';
-  const thinkingLevel = playgroundThinkingLevel(model);
-  if (S.snippet === 'python') return `import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url=${JSON.stringify(base)},\n    api_key=os.environ["GEMINI_GATEWAY_KEY"],\n)\nresponse = client.chat.completions.create(\n    model=${JSON.stringify(model)},\n    messages=[{"role": "user", "content": "Hello"}],${thinkingLevel !== null ? `\n    extra_body={"thinking_level": ${thinkingLevel}},` : ''}\n)\nprint(response.choices[0].message.content)`;
-  if (S.snippet === 'javascript') return `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: ${JSON.stringify(base)},\n  apiKey: process.env.GEMINI_GATEWAY_KEY,\n});\nconst response = await client.chat.completions.create({\n  model: ${JSON.stringify(model)},\n  messages: [{ role: "user", content: "Hello" }],${thinkingLevel !== null ? `\n  thinking_level: ${thinkingLevel},` : ''}\n});\nconsole.log(response.choices[0].message.content);`;
-  if (S.snippet === 'mcp-http') return JSON.stringify({
-    mcpServers: {
-      'gemini-app': {
-        type: 'http',
-        url: mcpUrl,
-        headers: {
-          Authorization: 'Bearer ${GEMINI_GATEWAY_KEY}',
-        },
-      },
-    },
-  }, null, 2);
-  if (S.snippet === 'mcp-stdio') return JSON.stringify({
-    mcpServers: {
-      'gemini-app': {
-        command: 'node',
-        args: ['/absolute/path/to/gemini-app2api/bin/gemini-gateway', 'mcp'],
-        env: {
-          GEMINI_GATEWAY_URL: origin,
-          GEMINI_GATEWAY_API_KEY: '${GEMINI_GATEWAY_KEY}',
-        },
-      },
-    },
-  }, null, 2);
-  return `curl ${JSON.stringify(`${base}/chat/completions`)} \\\n  -H "Authorization: Bearer $GEMINI_GATEWAY_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify({ model, messages: [{ role: 'user', content: 'Hello' }], ...(thinkingLevel !== null ? { thinking_level: thinkingLevel } : {}) }, null, 2).replace(/'/g, "'\\''")}'`;
-}
-async function copyClientExample() {
-  if (await copy(snippet(), L('Example copied. Run it in your client; no connection was tested.', '已複製範例。請在客戶端執行；尚未進行連線測試。'))) { S.configCopied = true; hooks.updateContent(); }
-}
-
 function resetAuditsState() {
   clearTimeout(auditsSearchTimer);
   auditsSearchTimer = null;
