@@ -7,6 +7,11 @@ import {
   temporaryChatForMode,
 } from "../openai-contract.mjs";
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
+import { normalizeAnthropicMessagesRequest } from "../anthropic-contract.mjs";
+import {
+  GEMINI_REQUEST_META,
+  normalizeGeminiGenerateContentRequest,
+} from "../gemini-api-contract.mjs";
 import {
   GATEWAY_PRE_OUTPUT_CONTINUATION_FALLBACK_CODES,
   continuationProviderOptions,
@@ -18,6 +23,8 @@ import { safeNativeEvidence } from "./native-evidence.mjs";
 import { observeNative } from "./native-diagnostic.mjs";
 import { createRequestTimings } from "./request-timings.mjs";
 import { createResponseDelivery } from "./response-delivery.mjs";
+import { createAnthropicDelivery } from "./anthropic-delivery.mjs";
+import { createGeminiDelivery } from "./gemini-api-delivery.mjs";
 import { NO_OUTPUT_FAILURES, errorPayload, effectiveMaxImages } from "./http-utils.mjs";
 import { estimateUsage } from "../openai-usage.mjs";
 import { NATIVE_ORIGIN } from "./native-transport.mjs";
@@ -62,6 +69,23 @@ export function createChatExecutor({
       nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
       ...(effectiveToolLimits !== undefined ? { toolLimits: effectiveToolLimits } : {}),
     };
+    if (route === "anthropic" || route === "anthropic_count_tokens") {
+      return normalizeAnthropicMessagesRequest(body, {
+        ...shared,
+        allowRemoteImages: settings?.allowRemoteImages === true,
+        countTokensOnly: route === "anthropic_count_tokens",
+      });
+    }
+    if (route === "gemini" || route === "gemini_count_tokens") {
+      const meta = body?.[GEMINI_REQUEST_META];
+      return normalizeGeminiGenerateContentRequest(body, {
+        ...shared,
+        pathModel: meta?.pathModel,
+        stream: route === "gemini" && (meta?.stream === true || body?.stream === true),
+        allowRemoteImages: settings?.allowRemoteImages === true,
+        countTokensOnly: route === "gemini_count_tokens",
+      });
+    }
     return route === "responses"
       ? protocol.normalizeResponsesRequest(body, { ...shared, includePrompts: false }).body
       : protocol.normalizeChatRequest(body, shared);
@@ -128,16 +152,42 @@ export function createChatExecutor({
     timer.unref();
     state.controllers.add(controller);
     const requestTimings = createRequestTimings();
-    const delivery = createResponseDelivery(res, { route, stream: outputStreaming, model: canonical.model,
-      thinkingLevel: canonical.thinking_level, reasoningEffort: canonical.reasoning_effort ?? canonical.reasoning?.effort,
+    const commonDeliveryOptions = {
+      stream: outputStreaming,
+      model: canonical.model,
+      thinkingLevel: canonical.thinking_level,
+      reasoningEffort: canonical.reasoning_effort ?? canonical.reasoning?.effort,
       ignoredTokenParameters: ['max_tokens', 'max_completion_tokens'].filter(key => canonical[key] !== undefined),
-      includeUsage: body.stream_options?.include_usage === true, parallelToolCalls: canonical.parallel_tool_calls ?? true,
-      responseToolIdentities: canonical[RESPONSE_TOOL_IDENTITIES],
-      promptChars: canonical[CANONICAL_PROMPT_CHARS] ?? 0, imageCount: canonical[CANONICAL_IMAGE_COUNT] ?? 0,
+      promptChars: canonical[CANONICAL_PROMPT_CHARS] ?? 0,
+      imageCount: canonical[CANONICAL_IMAGE_COUNT] ?? 0,
       deferEmptyStart: !playground && !accountTestId && !canonical.native_search && !canonical.native_youtube,
-      signal: controller.signal, writeTimeoutMs: Math.min(settings.timeoutMs, 30000),
-      keepaliveHeadersDelayMs: route === 'chat' ? keepaliveHeadersDelayMs : 0,
-      onFirstPublishedText: () => observeNative(requestTimings, 'markFirstPublishedText') });
+      signal: controller.signal,
+      writeTimeoutMs: Math.min(settings.timeoutMs, 30000),
+      onFirstPublishedText: () => observeNative(requestTimings, 'markFirstPublishedText'),
+    };
+    const delivery = route === 'anthropic'
+      ? createAnthropicDelivery(res, {
+          ...commonDeliveryOptions,
+          responseModel: canonical.responseModel ?? canonical.model,
+          includeAnthropicThinking: Boolean(canonical.includeAnthropicThinking),
+          keepaliveHeadersDelayMs,
+        })
+      : route === 'gemini'
+        ? createGeminiDelivery(res, {
+            ...commonDeliveryOptions,
+            streamFormat: body?.[GEMINI_REQUEST_META]?.streamFormat ?? 'json',
+            responseModel: canonical.responseModel ?? canonical.model,
+            includeGeminiThoughts: Boolean(canonical.includeGeminiThoughts),
+            keepaliveHeadersDelayMs,
+          })
+        : createResponseDelivery(res, {
+            ...commonDeliveryOptions,
+            route,
+            includeUsage: body.stream_options?.include_usage === true,
+            parallelToolCalls: canonical.parallel_tool_calls ?? true,
+            responseToolIdentities: canonical[RESPONSE_TOOL_IDENTITIES],
+            keepaliveHeadersDelayMs: route === 'chat' ? keepaliveHeadersDelayMs : 0,
+          });
     let resolveInFlight;
     const inFlightPromise = new Promise((r) => { resolveInFlight = r; });
     state.inFlightTasks.add(inFlightPromise);
@@ -241,8 +291,9 @@ export function createChatExecutor({
         let attemptTiming = null;
         try { attemptTiming = requestTimings.startAttempt(); } catch {}
         const includeThoughts = Boolean(
-          chatStreamThoughts &&
-          route === "chat" &&
+          ((route === "chat" && chatStreamThoughts) ||
+            (route === "anthropic" && (chatStreamThoughts || Boolean(canonical.includeAnthropicThinking))) ||
+            (route === "gemini" && (chatStreamThoughts || Boolean(canonical.includeGeminiThoughts)))) &&
           !playground &&
           !mcp &&
           !accountTestId &&
@@ -493,6 +544,8 @@ export function createChatExecutor({
         path: accountTestId ? "/admin/api/accounts/test" : playground
           ? "/admin/api/playground"
           : mcp ? "/mcp"
+          : route === "anthropic" ? "/v1/messages"
+          : route === "gemini" ? (outputStreaming ? "/v1beta/models:streamGenerateContent" : "/v1beta/models:generateContent")
           : `/v1/${route === "responses" ? "responses" : "chat/completions"}`,
         model: canonical.model ?? "gemini-neon",
         accountId,
@@ -522,11 +575,13 @@ export function createChatExecutor({
       if (auditStore) try {
         const totalMs = Date.now() - at;
         const ttfbMs = firstByteAt !== null ? Math.max(0, firstByteAt - at) : totalMs;
-        const firstDataMs = delivery.firstDataAt !== null ? Math.max(0, delivery.firstDataAt - at) : 0;
-        const chunks = delivery.chunkCount;
+        const firstDataMs = typeof delivery.firstDataAt === "number" ? Math.max(0, delivery.firstDataAt - at) : 0;
+        const chunks = typeof delivery.chunkCount === "number" ? delivery.chunkCount : 0;
         const reqPath = accountTestId ? "/admin/api/accounts/test" : playground
           ? "/admin/api/playground"
           : mcp ? "/mcp"
+          : route === "anthropic" ? "/v1/messages"
+          : route === "gemini" ? (outputStreaming ? "/v1beta/models:streamGenerateContent" : "/v1beta/models:generateContent")
           : `/v1/${route === "responses" ? "responses" : "chat/completions"}`;
         const accountLabel = accountId ? (accounts.list().find((a) => a.id === accountId)?.label || accountId) : "";
         const toolCallBytes = capturedToolCalls.reduce((total, call) => total + Buffer.byteLength(JSON.stringify(call), "utf8"), 0);
@@ -594,6 +649,8 @@ export function createChatExecutor({
             ...(capturedReasoning ? { reasoningChars: capturedReasoning.length, reasoningContent: capturedReasoning } : {}),
             stream: outputStreaming,
             route,
+            ...(canonical.responseModel && canonical.responseModel !== canonical.model ? { responseModel: canonical.responseModel } : {}),
+            ...(route === "gemini" && body?.[GEMINI_REQUEST_META]?.streamFormat ? { streamFormat: body[GEMINI_REQUEST_META].streamFormat } : {}),
             ...(mcpContext ? { mcp: mcpContext } : {}),
             sessionSource: identity.source,
             proxy: outboundProxy,

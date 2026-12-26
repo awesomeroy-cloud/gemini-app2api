@@ -67,6 +67,8 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
     deleteConversation,
     now = Date.now,
     timeoutMs = undefined,
+    outputLimit = undefined,
+    modelOutputLimits = undefined,
     maxBodyBytes = MAX_BRIDGE_BODY_BYTES,
     maxTotalBodyBytes = Math.max(maxBodyBytes, MAX_BRIDGE_TOTAL_BODY_BYTES),
   } = deps;
@@ -119,6 +121,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
         ...(autoDeleteConversations !== undefined ? { autoDeleteConversations } : {}),
         ...(deleteConversation !== undefined ? { deleteConversation } : {}),
         env,
+        now,
         timeoutMs: effectiveTimeoutMs,
       });
 
@@ -262,7 +265,12 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
                 chunkTimeout: false,
               },
             },
-            models: buildOpenCodeV2Models({ providerID: PROVIDER_ID }),
+            models: buildOpenCodeV2Models({
+              providerID: PROVIDER_ID,
+              env,
+              outputLimit,
+              modelOutputLimits,
+            }),
           });
         });
         if (providerReg) registrations.push(providerReg);

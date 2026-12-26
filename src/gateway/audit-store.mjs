@@ -57,7 +57,7 @@ function parseMaxMediaBytes(overrideBytes) {
 }
 
 const DATA_URI_RE = /data:((?:(?:image|audio|video)\/[a-zA-Z0-9.+_-]+)|application\/pdf)(?:;[a-zA-Z0-9=_-]+)*;base64,[A-Za-z0-9+/=_\r\n-]+/g;
-const SENSITIVE_HEADERS = new Set(["authorization", "cookie", "set-cookie", "x-csrf-token", "x-api-key", "proxy-authorization"]);
+const SENSITIVE_HEADERS = new Set(["authorization", "cookie", "set-cookie", "x-csrf-token", "x-api-key", "x-goog-api-key", "proxy-authorization"]);
 const LIKE_ESCAPE_RE = /[\\%_]/g;
 
 function escapeLike(str) {
@@ -162,7 +162,7 @@ function stringifySanitizedBody(body) {
       value.length > 64
     ) {
       if (value.includes("data:") && value.includes(";base64,")) return sanitizeBase64(value);
-      const hint = String(this?.mime_type || this?.mimeType || (key === "file_data" ? "application/pdf" : "binary")).toLowerCase();
+      const hint = String(this?.mime_type || this?.mimeType || this?.media_type || (key === "file_data" ? "application/pdf" : "binary")).toLowerCase();
       return `[media:${hint} ${value.length} chars redacted]`;
     }
     if (
@@ -170,10 +170,10 @@ function stringifySanitizedBody(body) {
       value.length > 64 &&
       this &&
       typeof this === "object" &&
-      (typeof this.format === "string" || typeof this.mime_type === "string" || typeof this.mimeType === "string" || this.type === "input_audio" || this.type === "audio")
+      (typeof this.format === "string" || typeof this.mime_type === "string" || typeof this.mimeType === "string" || typeof this.media_type === "string" || this.type === "input_audio" || this.type === "audio")
     ) {
       if (value.includes("data:") && value.includes(";base64,")) return sanitizeBase64(value);
-      const fmt = (this.format || this.mime_type || this.mimeType || "binary").toLowerCase();
+      const fmt = (this.format || this.mime_type || this.mimeType || this.media_type || "binary").toLowerCase();
       const mime = fmt.includes("/") ? fmt : `audio/${fmt}`;
       return `[media:${mime} ${value.length} chars redacted]`;
     }
@@ -224,7 +224,7 @@ function compactJsonValue(val, maxStrBytes, depth = 0) {
 
 function buildCompactedRequestBody(parsed, origBytes, maxBytes, { instructionsCap, toolsCap, headCap, itemStrCap, extraFieldCap }) {
   const out = {};
-  const special = new Set(["messages", "input", "tools", "instructions", "prompt"]);
+  const special = new Set(["messages", "input", "contents", "tools", "instructions", "system", "systemInstruction", "system_instruction", "prompt"]);
   for (const [k, v] of Object.entries(parsed)) {
     if (special.has(k)) continue;
     let size = 0;
@@ -234,6 +234,16 @@ function buildCompactedRequestBody(parsed, origBytes, maxBytes, { instructionsCa
   }
   if (typeof parsed.instructions === "string") {
     out.instructions = clipStringUtf8(parsed.instructions, instructionsCap);
+  }
+  if (parsed.system !== undefined) {
+    out.system = typeof parsed.system === "string"
+      ? clipStringUtf8(parsed.system, instructionsCap)
+      : compactJsonValue(parsed.system, Math.max(512, Math.floor(instructionsCap / 2)));
+  }
+  for (const sysKey of ["systemInstruction", "system_instruction"]) {
+    if (parsed[sysKey] !== undefined) {
+      out[sysKey] = compactJsonValue(parsed[sysKey], Math.max(512, Math.floor(instructionsCap / 2)));
+    }
   }
   if (typeof parsed.prompt === "string") {
     out.prompt = clipStringUtf8(parsed.prompt, Math.max(instructionsCap, Math.floor(maxBytes * 0.5)));
@@ -257,7 +267,7 @@ function buildCompactedRequestBody(parsed, origBytes, maxBytes, { instructionsCa
       }
     }
   }
-  const listKey = Array.isArray(parsed.messages) ? "messages" : Array.isArray(parsed.input) ? "input" : null;
+  const listKey = Array.isArray(parsed.messages) ? "messages" : Array.isArray(parsed.input) ? "input" : Array.isArray(parsed.contents) ? "contents" : null;
   let totalItems = 0;
   let keptItems = 0;
   let omittedItems = 0;
@@ -301,7 +311,9 @@ function buildCompactedRequestBody(parsed, origBytes, maxBytes, { instructionsCa
     const marker = omittedItems > 0
       ? (listKey === "messages"
         ? { role: "system", content: `[audit: omitted ${omittedItems} of ${totalItems} earlier messages to keep valid JSON within ${Math.round(maxBytes / 1024)} KiB]` }
-        : { type: "message", role: "system", content: `[audit: omitted ${omittedItems} of ${totalItems} earlier input items to keep valid JSON within ${Math.round(maxBytes / 1024)} KiB]` })
+        : listKey === "contents"
+          ? { role: "user", parts: [{ text: `[audit: omitted ${omittedItems} of ${totalItems} earlier contents to keep valid JSON within ${Math.round(maxBytes / 1024)} KiB]` }] }
+          : { type: "message", role: "system", content: `[audit: omitted ${omittedItems} of ${totalItems} earlier input items to keep valid JSON within ${Math.round(maxBytes / 1024)} KiB]` })
       : null;
     out[listKey] = [...head, ...(marker ? [marker] : []), ...tail];
   } else if (typeof parsed.input === "string") {
@@ -378,8 +390,16 @@ function textFromContent(content) {
   for (const item of content) {
     if (typeof item === "string") parts.push(item);
     else if (typeof item?.text === "string") parts.push(item.text);
-    else if (item?.type === "image_url" || item?.type === "input_image") parts.push("[image]");
-    else if (item?.type === "input_audio" || item?.type === "audio") {
+    else if (item?.type === "image_url" || item?.type === "input_image" || item?.type === "image") parts.push("[image]");
+    else if (item?.type === "document") parts.push("[document]");
+    else if (item?.type === "tool_result") {
+      const nested = textFromContent(item.content);
+      if (nested) parts.push(nested);
+    } else if (item?.inlineData || item?.inline_data) {
+      const inline = item.inlineData || item.inline_data;
+      const mime = String(inline?.mimeType || inline?.mime_type || "media").toLowerCase();
+      parts.push(`[${mime}]`);
+    } else if (item?.type === "input_audio" || item?.type === "audio") {
       const fmt = item?.input_audio?.format || item?.format || "";
       parts.push(fmt ? `[audio:${String(fmt).toLowerCase()}]` : "[audio]");
     } else if (item?.type === "video_url" || item?.type === "input_video" || item?.type === "video") {
@@ -415,6 +435,17 @@ export function extractRequestPreview(body) {
         if (text) return text;
       }
     }
+  }
+  if (Array.isArray(body.contents)) {
+    for (let i = body.contents.length - 1; i >= 0; i--) {
+      const c = body.contents[i];
+      if (!c?.role || c.role === "user") {
+        const text = previewText(textFromContent(c?.parts));
+        if (text) return text;
+      }
+    }
+    const last = body.contents[body.contents.length - 1];
+    if (last) return previewText(textFromContent(last.parts));
   }
   if (typeof body.prompt === "string") return previewText(body.prompt);
   return "";

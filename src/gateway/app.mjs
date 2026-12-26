@@ -50,11 +50,17 @@ import {
   applySecurityHeaders,
   validateRequestTarget,
   writeErrorResponse,
+  isAnthropicMessagesPath,
+  writeAnthropicErrorResponse,
+  isGeminiApiPath,
+  writeGeminiErrorResponse,
 } from "./http-utils.mjs";
 import { createChatExecutor } from "./chat-execution.mjs";
 import { createMediaExecutor } from "./media-execution.mjs";
 import { createAdminRouteHandler } from "./admin-routes.mjs";
 import { createOpenAiRouteHandler } from "./openai-routes.mjs";
+import { createAnthropicRouteHandler } from "./anthropic-routes.mjs";
+import { createGeminiRouteHandler } from "./gemini-api-routes.mjs";
 import { createMcpHttpHandler } from "./mcp-http.mjs";
 import { AuditStore, extractClientIp } from "./audit-store.mjs";
 
@@ -407,12 +413,20 @@ export function createGateway({
     normalizeGatewayBody, execute, executeImageGeneration, executeMusicGeneration,
     executeVideoGeneration,
   });
+  const handleAnthropicRoute = createAnthropicRouteHandler({
+    ...sharedCtx, resumption, allowAutomaticRecovery, assertPromptByteLimit,
+    normalizeGatewayBody, execute,
+  });
+  const handleGeminiRoute = createGeminiRouteHandler({
+    ...sharedCtx, resumption, allowAutomaticRecovery, assertPromptByteLimit,
+    normalizeGatewayBody, execute,
+  });
   const handleMcpHttp = createMcpHttpHandler({
     ...sharedCtx, overview, packageVersion: PACKAGE_VERSION, execute,
     executeImageGeneration, executeMusicGeneration, executeVideoGeneration,
   });
   const server = http.createServer(async (req, res) => {
-    const reqCtx = { reqStartedAt: Date.now(), parsedBody: null, enteredExecute: false, apiOwner: "" };
+    const reqCtx = { reqStartedAt: Date.now(), parsedBody: null, enteredExecute: false, apiOwner: "", model: "", stream: null };
     const bodyBudget = createBodyBudget({
       getLimit: () =>
         Number.isSafeInteger(maxInFlightBodyBytes) && maxInFlightBodyBytes > 0
@@ -484,6 +498,12 @@ export function createGateway({
       if (p.startsWith("/admin/api/")) {
         return await handleAdminRoute(req, res, { p, url, adminAllowedOrigins, isAdminHost, bodyBudget });
       }
+      if (p === "/v1beta/models" || p.startsWith("/v1beta/models/")) {
+        return await handleGeminiRoute(req, res, { p, url, bodyBudget, reqCtx });
+      }
+      if (p === "/v1/messages" || p.startsWith("/v1/messages/")) {
+        return await handleAnthropicRoute(req, res, { p, url, bodyBudget, reqCtx });
+      }
       if (p.startsWith("/v1/")) {
         return await handleOpenAiRoute(req, res, { p, url, bodyBudget, reqCtx });
       }
@@ -492,23 +512,35 @@ export function createGateway({
       }
       throw fault("ENDPOINT_NOT_FOUND", 404);
     } catch (error) {
-      writeErrorResponse(res, error);
-      if (!reqCtx.enteredExecute && typeof req.url === "string" && (req.url.startsWith("/v1/") || req.url === "/mcp" || req.url.startsWith("/mcp?"))) {
+      if (isGeminiApiPath(req.url)) writeGeminiErrorResponse(res, error);
+      else if (isAnthropicMessagesPath(req.url)) writeAnthropicErrorResponse(res, error);
+      else writeErrorResponse(res, error);
+      const isAuditedPath = typeof req.url === "string" && (
+        req.url.startsWith("/v1/") ||
+        isGeminiApiPath(req.url) ||
+        req.url === "/mcp" ||
+        req.url.startsWith("/mcp?")
+      );
+      if (!reqCtx.enteredExecute && isAuditedPath) {
         try {
-          let reqPath = req.url;
+          let reqPath = req.url.split(/[?#]/, 1)[0];
           try { reqPath = new URL(req.url, origin || "http://localhost").pathname; } catch {}
+          const geminiMatch = /^\/v1beta\/models\/[^/:?#]+(?::(generateContent|streamGenerateContent|countTokens))?$/.exec(reqPath);
+          if (geminiMatch) reqPath = geminiMatch[1] ? `/v1beta/models:${geminiMatch[1]}` : "/v1beta/models";
           let resHeaders = null;
           try { resHeaders = res.getHeaders?.() ?? null; } catch {}
           const errStatus = Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599 ? error.status : 500;
           const errBody = errorPayload(error);
           const totalMs = Math.max(0, Date.now() - reqCtx.reqStartedAt);
+          const model = reqCtx.model || (typeof reqCtx.parsedBody?.model === "string" ? reqCtx.parsedBody.model : "");
+          const stream = typeof reqCtx.stream === "boolean" ? reqCtx.stream : reqCtx.parsedBody?.stream === true;
           auditStore.record({
             ts: reqCtx.reqStartedAt,
             clientIp: extractClientIp(req),
             method: req.method || "POST",
             path: reqPath,
-            model: typeof reqCtx.parsedBody?.model === "string" ? reqCtx.parsedBody.model : "",
-            stream: reqCtx.parsedBody?.stream === true,
+            model,
+            stream,
             status: errStatus,
             failed: true,
             ttfbMs: totalMs,

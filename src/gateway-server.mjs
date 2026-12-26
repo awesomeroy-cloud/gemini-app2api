@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /** Product entry. Does not import the legacy server, IPC bridge or account store. */
 import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   StateStore,
   validateSettings,
@@ -44,9 +46,10 @@ async function closeBounded(instance, timeoutMs = 7000) {
   }
 }
 
+export async function startGatewayServer({ allowCwdDotenv = true } = {}) {
 let store, app;
 try {
-  loadLocalEnvironment();
+  loadLocalEnvironment({ allowCwdDotenv });
   const nativeYoutubeDefault = parseNativeYoutubeEnv(process.env.GATEWAY_NATIVE_YOUTUBE);
   const prefixCacheDefault = parsePrefixCacheEnv(process.env.GATEWAY_PREFIX_CACHE);
   const autoDeleteConversationsDefault = parseAutoDeleteConversationsEnv(process.env.GATEWAY_AUTO_DELETE_CONVERSATIONS);
@@ -230,4 +233,19 @@ try {
     );
   } catch {}
   process.exit(1);
+}
+}
+
+const isDirectEntry =
+  Boolean(process.argv[1]) &&
+  (() => {
+    try {
+      return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+    } catch {
+      return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+    }
+  })();
+
+if (isDirectEntry) {
+  await startGatewayServer({ allowCwdDotenv: true });
 }

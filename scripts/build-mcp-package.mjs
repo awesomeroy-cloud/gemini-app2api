@@ -235,6 +235,7 @@ export function buildMcpPackage({
   });
   const manifest = {
     name: meta.name,
+    ...(meta.mcpName ? { mcpName: meta.mcpName } : {}),
     version: meta.version,
     description: meta.description,
     type: 'module',

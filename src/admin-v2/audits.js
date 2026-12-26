@@ -275,28 +275,48 @@ function extractAuditBlocks(d) {
       const body = JSON.parse(d.request_body);
       if (body && typeof body._audit_compacted === 'object') compacted = body._audit_compacted;
       if (typeof body.instructions === 'string' && body.instructions.trim()) systemPrompt = body.instructions;
+      else if (typeof body.system === 'string' && body.system.trim()) systemPrompt = body.system;
+      else if (Array.isArray(body.system)) {
+        const sysText = body.system.map(p => typeof p === 'string' ? p : typeof p?.text === 'string' ? p.text : '').filter(Boolean).join('\n');
+        if (sysText.trim()) systemPrompt = sysText;
+      } else {
+        const sysObj = body.systemInstruction || body.system_instruction;
+        if (Array.isArray(sysObj?.parts)) {
+          const sysText = sysObj.parts.map(p => typeof p?.text === 'string' ? p.text : '').filter(Boolean).join('\n');
+          if (sysText.trim()) systemPrompt = sysText;
+        }
+      }
       if (Array.isArray(body.messages)) {
         for (const m of body.messages) {
           const role = m?.role || 'user';
           const hasCalls = Array.isArray(m?.tool_calls) && m.tool_calls.length > 0;
           let text = '';
+          const blockExtras = [];
           if (typeof m?.content === 'string') {
             text = m.content;
           } else if (Array.isArray(m?.content)) {
-            text = m.content.map(p => {
-              if (typeof p === 'string') return p;
-              if (typeof p?.text === 'string') return p.text;
-              if (p?.type === 'image_url' || p?.type === 'input_image') return '[image]';
-              if (p?.type === 'input_audio' || p?.type === 'audio') return `[audio${p?.input_audio?.format ? `:${p.input_audio.format}` : ''}]`;
-              if (p?.type === 'video_url' || p?.type === 'input_video' || p?.type === 'video') return '[video]';
-              return JSON.stringify(p);
-            }).join('\n');
+            const parts = [];
+            for (const p of m.content) {
+              if (typeof p === 'string') parts.push(p);
+              else if (typeof p?.text === 'string') parts.push(p.text);
+              else if (p?.type === 'image_url' || p?.type === 'input_image' || p?.type === 'image') parts.push('[image]');
+              else if (p?.type === 'document') parts.push('[document]');
+              else if (p?.type === 'input_audio' || p?.type === 'audio') parts.push(`[audio${p?.input_audio?.format ? `:${p.input_audio.format}` : ''}]`);
+              else if (p?.type === 'video_url' || p?.type === 'input_video' || p?.type === 'video') parts.push('[video]');
+              else if (p?.type === 'tool_use') blockExtras.push({ type: 'tool_call', role: 'assistant', name: p.name || 'tool_use', args: JSON.stringify(p.input ?? {}, null, 2) });
+              else if (p?.type === 'tool_result') {
+                const trText = typeof p.content === 'string' ? p.content : Array.isArray(p.content) ? p.content.map(sp => typeof sp === 'string' ? sp : typeof sp?.text === 'string' ? sp.text : sp?.type === 'image' ? '[image]' : sp?.type === 'document' ? '[document]' : JSON.stringify(sp)).join('\n') : JSON.stringify(p.content ?? '', null, 2);
+                blockExtras.push({ type: 'tool_result', role: 'tool', name: p.tool_use_id || '', text: trText });
+              } else parts.push(JSON.stringify(p));
+            }
+            text = parts.join('\n');
           } else if (m?.content != null && !hasCalls) {
             text = JSON.stringify(m.content, null, 2);
           }
-          if (text || !hasCalls) {
+          if (text || (!hasCalls && !blockExtras.length)) {
             reqBlocks.push({ type: role === 'tool' ? 'tool_result' : 'text', role, name: m?.name || '', text });
           }
+          for (const extra of blockExtras) reqBlocks.push(extra);
           if (hasCalls) {
             for (const c of m.tool_calls) {
               const name = c?.name || c?.function?.name || 'tool_call';
@@ -328,6 +348,30 @@ function extractAuditBlocks(d) {
               : JSON.stringify(item, null, 2);
             reqBlocks.push({ type: 'text', role, text });
           }
+        }
+      } else if (Array.isArray(body.contents)) {
+        for (const c of body.contents) {
+          const role = c?.role === 'model' ? 'assistant' : (c?.role || 'user');
+          const parts = Array.isArray(c?.parts) ? c.parts : [];
+          const textParts = [];
+          const extras = [];
+          for (const p of parts) {
+            if (typeof p?.text === 'string') textParts.push(p.text);
+            else if (p?.inlineData || p?.inline_data) {
+              const inline = p.inlineData || p.inline_data;
+              textParts.push(`[${String(inline?.mimeType || inline?.mime_type || 'media').toLowerCase()}]`);
+            } else if (p?.functionCall || p?.function_call) {
+              const fc = p.functionCall || p.function_call;
+              extras.push({ type: 'tool_call', role: 'assistant', name: fc.name || 'functionCall', args: JSON.stringify(fc.args ?? {}, null, 2) });
+            } else if (p?.functionResponse || p?.function_response) {
+              const fr = p.functionResponse || p.function_response;
+              extras.push({ type: 'tool_result', role: 'tool', name: fr.name || fr.id || '', text: JSON.stringify(fr.response ?? {}, null, 2) });
+            } else if (p != null) {
+              textParts.push(JSON.stringify(p));
+            }
+          }
+          if (textParts.length || !extras.length) reqBlocks.push({ type: 'text', role, text: textParts.join('\n') });
+          for (const extra of extras) reqBlocks.push(extra);
         }
       } else if (typeof body.prompt === 'string' && body.prompt.trim()) {
         reqBlocks.push({ type: 'text', role: 'user', text: body.prompt });

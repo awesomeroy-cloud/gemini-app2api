@@ -301,6 +301,9 @@ export class NativeDirectProvider {
     const liveStream = createLiveStreamBuffer({
       incremental,
       deferToolCalls: context.deferToolCalls === true,
+      rejectParallelCallSalvage: context.rejectParallelCallSalvage === true,
+      holdSoftErrorPrefix: incremental && context.holdSoftErrorPrefix === true,
+      isSoftErrorText: (text, callCount) => !outputShape.nativeStructuredOutputPresent && Boolean(softErrorReason(text, body, callCount)),
       parallelToolCalls: body.parallel_tool_calls,
       postToolIdleMs,
       outputMode: context.outputMode,
@@ -854,6 +857,9 @@ export class NativeDirectProvider {
         ...(implicitGoogleReports > 0 ? { implicitGoogleReports } : {}),
         nativeResponseRevisions: revisionCount, nativeResponseIdentityVerified: snapshotId !== null });
       phase = 'output';
+      if (incremental) {
+        await liveStream.publish([], { final: true, releaseSoftErrorHold: true });
+      }
       if (!incremental && includeThoughts && reasoningContent && context.incrementalOutput === true) {
         await deliver({ reasoning_content: reasoningContent, response: { ...identity, thinkingLevel: observedThinking } });
       }
@@ -866,13 +872,15 @@ export class NativeDirectProvider {
       // Only an accepted snapshot may authorize releasing held tool calls; a rejected
       // frame (wrong identity or failed rebase) must never promote old draft calls.
       const snapshotAccepted = !['NON_MONOTONIC_NATIVE_RESPONSE', 'INVALID_NATIVE_RESPONSE'].includes(error?.code);
+      const isSoftError = error?.code === 'NATIVE_SOFT_ERROR_RESPONSE';
       const releaseHeld = snapshotAccepted && (error?.postToolIdleStall === true || modelComplete || error?.code === 'NATIVE_TURN_TIMEOUT');
-      if (incremental && !liveStream.toolError && modeVerified && !sinkFailed) {
-        try { await liveStream.flush({ interrupted: true, final: releaseHeld }); }
+      const releaseSoftErrorMode = releaseHeld && !isSoftError ? 'if_not_soft_error' : false;
+      if (incremental && !isSoftError && !liveStream.toolError && modeVerified && !sinkFailed) {
+        try { await liveStream.flush({ interrupted: true, final: releaseHeld, releaseSoftErrorHold: releaseSoftErrorMode }); }
         catch (flushError) {
-          if (sinkFailed) error = flushError;
+          if (sinkFailed || flushError?.code === 'PARALLEL_TOOL_CALLS_DISABLED') error = flushError;
           else if (releaseHeld && liveStream.deferCalls) {
-            try { await liveStream.publish([], { final: true }); } catch (releaseError) { if (sinkFailed) error = releaseError; }
+            try { await liveStream.publish([], { final: true, releaseSoftErrorHold: releaseSoftErrorMode }); } catch (releaseError) { if (sinkFailed || releaseError?.code === 'PARALLEL_TOOL_CALLS_DISABLED') error = releaseError; }
           }
           /* Otherwise (e.g. TRUNCATED_TOOL_CALL / parse error): retain already-published text without releasing an invalid/incomplete tool body. */
         }
@@ -881,7 +889,7 @@ export class NativeDirectProvider {
       // earlier validated calls from the same accepted snapshot eligible for salvage.
       if (liveStream.deferCalls && modeVerified && !sinkFailed && snapshotAccepted && liveStream.publishedCalls < liveStream.calls.length &&
           (TOOL_ERRORS.has(error?.code) || releaseHeld)) {
-        try { await liveStream.publish([], { final: true }); } catch (releaseError) { if (sinkFailed) error = releaseError; }
+        try { await liveStream.publish([], { final: true }); } catch (releaseError) { if (sinkFailed || releaseError?.code === 'PARALLEL_TOOL_CALLS_DISABLED') error = releaseError; }
       }
       if (incremental && error?.postToolIdleStall && liveStream.publishedCalls === 0) delete error.postToolIdleStall;
       if (incremental && error?.postOutputIdleStall && !liveStream.publishedContent.trim().length) delete error.postOutputIdleStall;

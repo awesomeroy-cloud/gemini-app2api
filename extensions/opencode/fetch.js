@@ -26,6 +26,7 @@ import {
   jsonErrorResponse,
   measurePromptChars,
   readRequestJson,
+  resolveQuotaRetryAfterSeconds,
 } from './fetch-http.js';
 import {
   clearAllGeminiConversations,
@@ -35,6 +36,7 @@ import {
 import {
   DEFAULT_SSE_HIGH_WATER_BYTES,
   DEFAULT_SSE_MAX_BUFFERED_BYTES,
+  DEFAULT_SSE_PREFIX_BUFFER_BYTES,
   KEEPALIVE_INTERVAL_MS,
   createOpenCodeSseResponse,
 } from './fetch-sse.js';
@@ -43,6 +45,7 @@ export const DEFAULT_OPENCODE_TIMEOUT_MS = 300_000;
 const DEFAULT_TIMEOUT_MS = DEFAULT_OPENCODE_TIMEOUT_MS;
 
 export {
+  DEFAULT_SSE_PREFIX_BUFFER_BYTES,
   resolveOpenCodeAutoDeleteConversations,
   createOpenCodeAutoCleanup,
   clearAllGeminiConversations,
@@ -54,6 +57,8 @@ export function createOpenCodeFetch({
   getAccountEpoch = null,
   getActiveRuntime = null,
   getClientInstanceId = null,
+  getCachedUsage = null,
+  now = Date.now,
   openTurn = defaultOpenDirectTurn,
   uploadImages,
   automaticRecoveryKind = defaultAutomaticRecoveryKind,
@@ -62,6 +67,7 @@ export function createOpenCodeFetch({
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
   sseHighWaterBytes = DEFAULT_SSE_HIGH_WATER_BYTES,
   sseMaxBufferedBytes = DEFAULT_SSE_MAX_BUFFERED_BYTES,
+  ssePrefixBufferBytes = DEFAULT_SSE_PREFIX_BUFFER_BYTES,
   streamThoughts = false,
   prefixCache = true,
   continuationCache: providedContinuationCache = null,
@@ -75,6 +81,10 @@ export function createOpenCodeFetch({
     throw new TypeError('resolveAccessToken is required');
   }
   const blobCache = providedBlobCache || createImageBlobCache();
+  const effectiveOpenTurn =
+    openTurn === defaultOpenDirectTurn
+      ? (token, turnOpts) => defaultOpenDirectTurn(token, turnOpts, { env })
+      : openTurn;
   const prefixCacheEnabled = Boolean(prefixCache);
   let continuationCache = providedContinuationCache;
   const managedCleanup = providedAutoCleanup
@@ -158,13 +168,16 @@ export function createOpenCodeFetch({
     magpieEffort = '',
     signal,
     onDelta,
+    onAttemptReset,
     getOutputCommitState,
     onModelResolved,
     onContinuationTurn,
     onObservedConversation,
     onResolvedCredential,
+    onProviderAttempt,
   }) {
     let attempts = 0;
+    let providerAttempts = 0;
     let recoveryCode;
     let recoveryReason;
     let authRefreshed = false;
@@ -351,7 +364,9 @@ export function createOpenCodeFetch({
               fallbackCodes: PLUGIN_PRE_OUTPUT_CONTINUATION_FALLBACK_CODES,
               delivery: {
                 isReplayBlocked: () => isCommitted(),
-                discard: () => {},
+                discard: () => {
+                  onAttemptReset?.();
+                },
               },
             });
             onContinuationTurn?.(continuationTurn, activeCanonical?.[CANONICAL_PROMPT_CHARS] ?? null);
@@ -364,7 +379,7 @@ export function createOpenCodeFetch({
         const provider = new NativeDirectProvider(
           { getValidAccessToken: async () => currentToken },
           {
-            openTurn,
+            openTurn: effectiveOpenTurn,
             ...(uploadImages ? { uploadImages } : {}),
             blobCache: activeBlobCache,
             ...(resolvedClientInstanceId ? { clientInstanceId: resolvedClientInstanceId } : {}),
@@ -407,12 +422,16 @@ export function createOpenCodeFetch({
                 return { accountId: nextOwner, canSeed: true };
               },
               dispatch: async (wireOptions) => {
+                providerAttempts++;
+                onProviderAttempt?.(providerAttempts);
                 try {
                   const turnResult = await provider.runTurn(owner, activeCanonical, onDelta, {
                     preNormalized: true,
                     incrementalOutput: Boolean(payload.stream),
+                    holdSoftErrorPrefix: Boolean(payload.stream),
                     includeThoughts: Boolean(streamThoughts),
                     deferToolCalls: true,
+                    rejectParallelCallSalvage: true,
                     signal,
                     recoveryCode,
                     recoveryReason,
@@ -429,11 +448,15 @@ export function createOpenCodeFetch({
               },
             });
           } else {
+            providerAttempts++;
+            onProviderAttempt?.(providerAttempts);
             try {
               result = await provider.runTurn('opencode-session', payload, onDelta, {
                 incrementalOutput: Boolean(payload.stream),
+                holdSoftErrorPrefix: Boolean(payload.stream),
                 includeThoughts: Boolean(streamThoughts),
                 deferToolCalls: true,
+                rejectParallelCallSalvage: true,
                 signal,
                 recoveryCode,
                 recoveryReason,
@@ -450,15 +473,30 @@ export function createOpenCodeFetch({
             result,
             continuationTurn,
             canonicalPromptChars: activeCanonical?.[CANONICAL_PROMPT_CHARS] ?? null,
+            providerAttempts,
           };
         } catch (err) {
           if (err?.code === 'NATIVE_TURN_TIMEOUT' && err.nativeEvidence?.phase) {
             err.message = `Gemini turn timed out during ${err.nativeEvidence.phase}.`;
           }
+          if (err?.code === 'NATIVE_QUOTA_EXHAUSTED') {
+            const cachedUsageWindows =
+              typeof credSnap?.runtime?.getCachedUsage === 'function'
+                ? credSnap.runtime.getCachedUsage()
+                : typeof getCachedUsage === 'function' && credSnap?.isCurrent?.() !== false
+                  ? getCachedUsage()
+                  : null;
+            err.retryAfterSeconds = resolveQuotaRetryAfterSeconds(err, {
+              effectiveModel: payload.model,
+              cachedUsageWindows,
+              nowMs: now(),
+            });
+          }
           const committed = isCommitted();
           if (!committed && !signal?.aborted) {
             if ((err?.code === 'NATIVE_PERMISSION_OR_AUTH' || err?.code === 'NATIVE_AUTH_REJECTED') && !authRefreshed) {
               authRefreshed = true;
+              onAttemptReset?.();
               continue;
             }
             const kind = automaticRecoveryKind(err, payload.model, { allowAutoModel: isAuto });
@@ -467,7 +505,11 @@ export function createOpenCodeFetch({
               attempts++;
               recoveryCode = err.code;
               recoveryReason = err.toolProtocolReason ?? err.nativeEvidence?.toolProtocolReason ?? null;
+              onAttemptReset?.();
               continue;
+            }
+            if (kind && kind !== 'quota' && kind !== 'transport' && attempts >= maxRetries) {
+              err.recoveryExhausted = true;
             }
           }
           throw err;
@@ -475,6 +517,9 @@ export function createOpenCodeFetch({
       }
     } catch (err) {
       continuationTurn?.dispose();
+      if (err && typeof err === 'object' && providerAttempts > 0) {
+        err.providerAttempts = providerAttempts;
+      }
       throw err;
     }
   }
@@ -543,7 +588,7 @@ export function createOpenCodeFetch({
         jsonDeadlineTimer.unref?.();
       }
       try {
-        const { result, continuationTurn, canonicalPromptChars } = await runWithRetry({
+        const { result, continuationTurn, canonicalPromptChars, providerAttempts } = await runWithRetry({
           rawBody,
           requestedModel,
           magpieEffort,
@@ -567,6 +612,7 @@ export function createOpenCodeFetch({
           effectivePromptChars: resolveEffectivePromptChars(continuationTurn, canonicalPromptChars),
           imageCount,
           continuationTurn,
+          providerAttempts,
         });
         continuationTurn?.commit(result, { incomplete: Boolean(result.incomplete) });
         return response;
@@ -575,6 +621,9 @@ export function createOpenCodeFetch({
           return jsonErrorResponse(Object.assign(new Error(err?.message || 'OpenCode request timeout'), {
             code: 'NATIVE_TURN_TIMEOUT',
             status: 504,
+            ...(Number.isSafeInteger(err?.providerAttempts) && err.providerAttempts > 0
+              ? { providerAttempts: err.providerAttempts }
+              : {}),
           }));
         }
         return jsonErrorResponse(err);
@@ -596,6 +645,7 @@ export function createOpenCodeFetch({
       keepaliveMs,
       sseHighWaterBytes,
       sseMaxBufferedBytes,
+      ssePrefixBufferBytes,
       streamThoughts,
       includeUsage,
       promptChars,
