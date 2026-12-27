@@ -2,6 +2,14 @@
 
 Release notes for Gemini App2API.
 
+## Extension Patches — 2026-12-27
+
+### Native Status Report Reason Classification & Accurate Guidance (#82) (`opencode-gemini-app@0.1.33`)
+
+- **Accurate `UNSUPPORTED_NATIVE_TOOL_REPORT` Guidance Without False Built-In Tool Claims (Fixes #82 — thanks `@WhiCCX0`)** (`native-wire/robin-current.mjs`, `src/gateway/{native-frame,native-tool-guidance,http-utils,response-delivery,mcp-http,native-search-diagnostic,native-media-turn}.mjs`, `src/admin-v2/state.js`, `extensions/mcp/{gateway-client,direct-bridge,tools-definitions}.js`, `extensions/opencode/fetch-http.js`, `extensions/pi/stream-support.js`):
+  - Separated established native tool invocations / mutations (`unexpected_tool`) from unverified status reports (`unverified_report`), exceeded report budgets (`report_limit`), and invalid wire reports (`invalid_report`) while preserving fail-closed validation, `UNSUPPORTED_NATIVE_TOOL_REPORT`, HTTP `422`/`502`, `x-should-retry: false`, and zero leaked tool calls across all surfaces.
+  - Replaced misleading built-in native-tool / media-endpoint copy on unverified, invalid, and over-limit reports with neutral guidance across OpenCode (JSON + SSE), Gateway (OpenAI / Anthropic / Gemini / `/mcp` / Admin Playground), Direct Bridge, MCP, CLI, Pi, and OpenClaw.
+
 ## Extension Patches — 2026-12-25
 
 ### OpenCode SSE Tool-Batch Atomicity (#81), UTF-8 CJK Usage Parity (#72), and Hard-Quota / Recovery HTTP Signaling (#74, #73) (`opencode-gemini-app@0.1.32`, `pi-gemini-app@0.1.39`)

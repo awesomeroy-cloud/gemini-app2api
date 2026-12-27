@@ -11,6 +11,7 @@ import {
 import {
   formatUnsupportedNativeToolGuidance,
   isUnsupportedNativeToolError,
+  normalizeNativeToolReportReason,
 } from "./native-tool-guidance.mjs";
 import {
   SUPPORTED_MCP_PROTOCOL_VERSIONS,
@@ -178,7 +179,15 @@ export function createMcpHttpHandler({
       if (capture.statusCode >= 400) {
         const code = parsed?.error?.code || `GATEWAY_HTTP_${capture.statusCode}`;
         const msg = parsed?.error?.message || `Gateway returned HTTP ${capture.statusCode}`;
-        throw Object.assign(new Error(msg), { code, status: capture.statusCode });
+        const nativeToolReportReason =
+          code === "UNSUPPORTED_NATIVE_TOOL_REPORT"
+            ? normalizeNativeToolReportReason(parsed?.error?.native_tool_report_reason)
+            : null;
+        throw Object.assign(new Error(msg), {
+          code,
+          status: capture.statusCode,
+          ...(nativeToolReportReason ? { nativeToolReportReason } : {}),
+        });
       }
       const msg = parsed?.choices?.[0]?.message;
       const incomplete = parsed?.status === "incomplete" || Boolean(parsed?.error);
@@ -576,17 +585,30 @@ export function createMcpHttpHandler({
           }
           const code = err?.code || "";
           const errStatus = Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599 ? err.status : 502;
-          recordStandaloneMcp({
-            status: errStatus,
-            error: { code: code || "MCP_TOOL_ERROR", message: err?.publicMessage || err?.message || "Tool execution failed" },
-            errorCode: code || "MCP_TOOL_ERROR",
-          });
+          const nativeToolReportReason =
+            code === "UNSUPPORTED_NATIVE_TOOL_REPORT"
+              ? normalizeNativeToolReportReason(err?.nativeToolReportReason)
+              : null;
           const text = unsupportedNativeTool
-            ? `[${code}] ${formatUnsupportedNativeToolGuidance("mcp", { nativeToolTurn: name !== "ask_gemini" || err?.nativeToolTurn === true })}`
+            ? `[${code}] ${formatUnsupportedNativeToolGuidance("mcp", {
+                nativeToolTurn: name !== "ask_gemini" || err?.nativeToolTurn === true,
+                reportReason: nativeToolReportReason,
+              })}`
             : (() => {
                 const msg = err?.publicMessage || err?.message || "Tool execution failed";
                 return code && !msg.includes(code) ? `[${code}] ${msg}` : msg;
               })();
+          recordStandaloneMcp({
+            status: errStatus,
+            error: {
+              code: code || "MCP_TOOL_ERROR",
+              message: unsupportedNativeTool
+                ? text
+                : (err?.publicMessage || err?.message || "Tool execution failed"),
+              ...(nativeToolReportReason ? { native_tool_report_reason: nativeToolReportReason } : {}),
+            },
+            errorCode: code || "MCP_TOOL_ERROR",
+          });
           return {
             isError: true,
             content: [{ type: "text", text }],

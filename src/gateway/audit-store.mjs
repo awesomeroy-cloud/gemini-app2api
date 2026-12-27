@@ -637,7 +637,11 @@ export class AuditStore {
         const names = entry.toolCalls.map((c) => c?.name || c?.function?.name || "tool").slice(0, 5).join(", ");
         replyPreview = `[tool_calls: ${names}]`;
       }
-      const errorPreview = previewText(entry.errorCode || (typeof entry.error === "string" ? entry.error : entry.error?.code || entry.error?.message || ""));
+      const rawErrorPreview = entry.errorCode || (typeof entry.error === "string" ? entry.error : entry.error?.code || entry.error?.message || "");
+      const reportReason = entry.error && typeof entry.error === "object" && typeof entry.error.native_tool_report_reason === "string"
+        ? entry.error.native_tool_report_reason
+        : "";
+      const errorPreview = previewText(reportReason && rawErrorPreview && !rawErrorPreview.includes(reportReason) ? `${rawErrorPreview} (${reportReason})` : rawErrorPreview);
       const rawBytes = reqCap.bytes + replyCap.bytes + renderedPromptCap.bytes + toolsCap.bytes + errCap.bytes + annotationsCap.bytes + failoverChainCap.bytes + nativeEvidenceCap.bytes;
       const rawTruncated = reqCap.truncated || replyCap.truncated || renderedPromptCap.truncated || toolsCap.truncated || errCap.truncated || resHeadersCap.truncated || annotationsCap.truncated || failoverChainCap.truncated || nativeEvidenceCap.truncated ? 1 : 0;
       const thinkingLevel = Number.isSafeInteger(entry.thinkingLevel) ? entry.thinkingLevel : -1;

@@ -107,6 +107,7 @@ export function formatOpenCodeErrorMessage(code, error, upstreamMessage = extrac
   if (isUnsupportedNativeToolCode(code)) {
     return `[${code}] ${formatUnsupportedNativeToolGuidance('opencode', {
       nativeToolTurn: error?.nativeToolTurn === true,
+      reportReason: code === 'UNSUPPORTED_NATIVE_TOOL_REPORT' ? error?.nativeToolReportReason : null,
     })}`;
   }
   return upstreamMessage

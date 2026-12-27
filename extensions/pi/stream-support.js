@@ -58,6 +58,7 @@ export function formatFriendlyError(error, isAborted, modelId) {
   if (isUnsupportedNativeToolCode(code)) {
     return `${formatUnsupportedNativeToolGuidance('pi', {
       nativeToolTurn: error?.nativeToolTurn === true,
+      reportReason: code === 'UNSUPPORTED_NATIVE_TOOL_REPORT' ? error?.nativeToolReportReason : null,
     })} [${code}]`;
   }
   const param = typeof error?.param === 'string' && error.param.length > 0 ? ` (param: ${error.param})` : '';
