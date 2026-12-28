@@ -441,6 +441,9 @@ export function createChatExecutor({
         }
         if (Number.isSafeInteger(result.resolvedModeCategory)) res.setHeader("X-Native-Mode", String(result.resolvedModeCategory));
         if (result.thinkingLevel !== null && result.thinkingLevel !== undefined) res.setHeader("X-Thinking-Level", String(result.thinkingLevel));
+        if (typeof result.nativeSearch?.grounding_verified === "boolean") {
+          res.setHeader("X-Gemini-Grounding-Verified", String(result.nativeSearch.grounding_verified));
+        }
       }
       await delivery.complete(result);
       continuationTurn.commit(result, { incomplete: outputIncomplete });
@@ -598,6 +601,9 @@ export function createChatExecutor({
         const finishReason = status >= 400 ? "error" : (outputIncomplete && !isSoftIdleTimeout) ? "incomplete" : capturedToolCalls.length ? "tool_calls" : "stop";
         let resHeaders = null;
         try { resHeaders = res.getHeaders?.() ?? null; } catch {}
+        if (!mcp && typeof capturedNativeSearch?.grounding_verified === "boolean" && !("x-gemini-grounding-verified" in (resHeaders || {}))) {
+          resHeaders = { ...(resHeaders || {}), "x-gemini-grounding-verified": String(capturedNativeSearch.grounding_verified) };
+        }
         const proxyUrl = resolveOutboundProxy(NATIVE_ORIGIN);
         const outboundProxy = proxyUrl ? `${proxyUrl.protocol}//${proxyUrl.host}` : "direct";
         const cancellationSource = controller.signal.aborted
@@ -644,6 +650,7 @@ export function createChatExecutor({
             thinking_level: canonical.thinking_level,
             reasoning_effort: canonical.reasoning_effort ?? canonical.reasoning?.effort ?? null,
             native_search: canonical.native_search || false,
+            ...(typeof capturedNativeSearch?.grounding_verified === "boolean" ? { grounding_verified: capturedNativeSearch.grounding_verified } : {}),
             native_youtube: Boolean(canonical.native_youtube),
             ...(capturedNativeYoutube ? { nativeYoutube: capturedNativeYoutube } : {}),
             ...(capturedReasoning ? { reasoningChars: capturedReasoning.length, reasoningContent: capturedReasoning } : {}),

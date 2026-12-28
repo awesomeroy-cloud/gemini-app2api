@@ -467,6 +467,16 @@ function renderAuditDrawer() {
     ? d.media_mime
     : (generatedImg?.mimeType || generatedMusic?.mimeType || generatedVideo?.mimeType || '');
   const hasMediaBlock = hasMedia || Boolean(generatedImg || generatedMusic || generatedVideo);
+  let parsedAnnotations = null;
+  if (d.annotations) { try { parsedAnnotations = JSON.parse(d.annotations); } catch {} }
+  const nativeSearchMeta = parsedAnnotations && typeof parsedAnnotations === 'object' && !Array.isArray(parsedAnnotations) && parsedAnnotations.nativeSearch && typeof parsedAnnotations.nativeSearch === 'object'
+    ? parsedAnnotations.nativeSearch
+    : null;
+  const groundingVerified = typeof nativeSearchMeta?.grounding_verified === 'boolean'
+    ? nativeSearchMeta.grounding_verified
+    : typeof parsedParams.grounding_verified === 'boolean'
+      ? parsedParams.grounding_verified
+      : null;
   const citations = extractAuditCitations(d.annotations);
   const failoverChain = extractAuditFailoverChain(d.failover_chain);
 
@@ -503,6 +513,8 @@ function renderAuditDrawer() {
         if (finite(generatedVideo.bytes) && generatedVideo.bytes > 0) metaParts.push(formatBytes(generatedVideo.bytes));
       }
       if (parsedParams.aspectRatio) metaParts.push(parsedParams.aspectRatio);
+      if (finite(parsedParams.referenceImageCount) && parsedParams.referenceImageCount > 0) metaParts.push(`refImages=${parsedParams.referenceImageCount}`);
+      if (finite(parsedParams.referenceVideoCount) && parsedParams.referenceVideoCount > 0) metaParts.push(`refVideos=${parsedParams.referenceVideoCount}`);
       if (parsedParams.attribution) metaParts.push(parsedParams.attribution);
       const previewEl = !hasMedia
         ? el('div', { class: 'audit-media-missing muted' }, L('Media binary not stored for this record (older record, over budget, or media storage disabled).', '此紀錄未保存媒體檔案（歷史紀錄、超出上限或已停用媒體存儲）。', '此记录未保存媒体文件（历史记录、超出上限或已停用媒体存储）。'))
@@ -672,6 +684,9 @@ function renderAuditDrawer() {
         ['Thinking / Tools', `${finite(d.thinking_level) && d.thinking_level >= 0 ? d.thinking_level : '-'} / ${num(d.tool_call_count)}`],
         ['Issue / Finish', `${isSoftIdleTimeoutDetail ? '-' : (d.issue || '-')} / ${isSoftIdleTimeoutDetail ? (d.tool_call_count > 0 ? 'tool_calls' : 'stop') : (d.finish_reason || '-')}`],
         ['Cache / Session', `${parsedParams.prefixCache || '-'} / ${parsedParams.sessionSource || '-'}`],
+        ...(groundingVerified !== null
+          ? [['Search Grounding', groundingVerified ? badge(L('Verified', '已驗證', '已验证'), 'teal') : badge(L('Unverified', '未驗證', '未验证'), 'amber')]]
+          : []),
         ['Resp ID / Key FP', `${d.req_id || '-'} / ${d.key_fp || '-'}`],
         ['User-Agent', d.user_agent || '-'],
       ]),

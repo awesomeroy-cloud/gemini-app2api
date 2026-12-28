@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { fault } from "./state.mjs";
-import { errorPayload, effectiveImageGenMaxRefs, effectiveVideoGenMaxRefs } from "./http-utils.mjs";
+import { errorPayload, effectiveImageGenMaxRefs, effectiveMaxImages, effectiveVideoGenMaxRefs } from "./http-utils.mjs";
 import {
   normalizeImageGenerationRequest,
   resolveImageQualityRouting,
@@ -523,6 +523,7 @@ export function createMediaExecutor({
     const normalized = preNormalized ?? normalizeVideoGenerationRequest(body, {
       maxPromptBytes,
       maxReferenceImages: effectiveVideoGenMaxRefs(settings),
+      maxTotalAttachments: effectiveMaxImages(settings),
     });
     return await executeCommittedNativeMedia(req, res, {
       owner,
@@ -536,19 +537,21 @@ export function createMediaExecutor({
       routingModel: normalized.modelSpec.routingModel,
       excludeConfirmedFree: true,
       preferTierOrder: "lowest_first",
-      imageCount: normalized.images.length,
+      imageCount: normalized.images.length + (normalized.videos?.length ?? 0),
       requestBody: body ?? {
         prompt: normalized.prompt,
         model: normalized.model,
         ...(normalized.format ? { format: normalized.format } : {}),
         ...(normalized.aspectRatio ? { aspect_ratio: normalized.aspectRatio } : {}),
         ...(normalized.images.length ? { reference_images: normalized.images.length } : {}),
+        ...(normalized.videos?.length ? { reference_videos: normalized.videos.length } : {}),
       },
       renderedPrompt: normalized.effectivePrompt || normalized.prompt || "",
       auditParams: {
         ...(normalized.format ? { requestedFormat: normalized.format } : {}),
         ...(normalized.aspectRatio ? { aspectRatio: normalized.aspectRatio } : {}),
         referenceImageCount: normalized.images.length,
+        referenceVideoCount: normalized.videos?.length ?? 0,
       },
       extractAuditResult: (result) => {
         const first = result?.videos?.[0] || null;

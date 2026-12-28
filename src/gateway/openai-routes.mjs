@@ -8,6 +8,7 @@ import {
   json,
   readJson,
   effectiveImageGenMaxRefs,
+  effectiveMaxImages,
   effectiveVideoGenMaxRefs,
 } from "./http-utils.mjs";
 import {
@@ -276,6 +277,7 @@ export function createOpenAiRouteHandler({
       const normalized = normalizeVideoGenerationRequest(body, {
         maxPromptBytes,
         maxReferenceImages: effectiveVideoGenMaxRefs(settings),
+        maxTotalAttachments: effectiveMaxImages(settings),
       });
       const result = await executeVideoGeneration(req, res, body, {
         owner,
