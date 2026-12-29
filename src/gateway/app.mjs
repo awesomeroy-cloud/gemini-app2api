@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import * as protocol from "../native-provider.mjs";
 import {
   resolveNativeSearchMaxPromptBytes,
+  resolveDefaultThinkingLevelEnv,
   MODEL_MODES,
   temporaryChatForMode,
 } from "../openai-contract.mjs";
@@ -113,6 +114,8 @@ export function createGateway({
   allowQuotaFailover = false,
   allowEmptyResponseFailover = false,
   allowAutomaticRecovery = false,
+  defaultReasoningEffort = undefined,
+  maxRecoveryRetries = undefined,
   routingAccountIds = null,
   probeHosts = null,
   secureCookies = false,
@@ -144,6 +147,10 @@ export function createGateway({
     nativeSearchMaxPromptBytes ?? process.env.GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES,
   );
   const effectiveToolLimits = toolLimits === undefined ? undefined : resolvePromptToolLimits(toolLimits);
+  const effectiveDefaultThinkingLevel =
+    defaultReasoningEffort !== undefined
+      ? resolveDefaultThinkingLevelEnv(process.env, defaultReasoningEffort)
+      : undefined;
   if (queueWaitMs !== undefined && (!Number.isSafeInteger(queueWaitMs) || (queueWaitMs !== 0 && (queueWaitMs < 100 || queueWaitMs > 90000)))) {
     throw fault("INVALID_QUEUE_WAIT_MS");
   }
@@ -240,6 +247,7 @@ export function createGateway({
     allowQuotaFailover,
     allowEmptyResponseFailover,
     allowAutomaticRecovery,
+    maxRecoveryRetries,
     downgradeBackoffRetries: liveDowngradeBackoffRetries(),
     getDowngradeBackoffRetries: liveDowngradeBackoffRetries,
     downgradeBackoffScheduleMs,
@@ -397,7 +405,7 @@ export function createGateway({
   };
   const { execute, normalizeGatewayBody, assertPromptByteLimit } = createChatExecutor({
     ...sharedCtx, nativeDiagnostic, effectiveNativeSearchMaxPromptBytes,
-    effectiveToolLimits, chatStreamThoughts, keepaliveHeadersDelayMs,
+    effectiveToolLimits, effectiveDefaultThinkingLevel, chatStreamThoughts, keepaliveHeadersDelayMs,
   });
   const { executeImageGeneration, executeMusicGeneration, executeVideoGeneration } = createMediaExecutor({
     ...sharedCtx, openTurn, uploadImages, downloadGeneratedImage, downloadGeneratedMusic,

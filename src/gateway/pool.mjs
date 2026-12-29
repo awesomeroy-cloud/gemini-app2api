@@ -3,7 +3,14 @@ import { fault } from "./state.mjs";
 import { normalizeRoutingAccountIds } from './routing-policy.mjs';
 import { isExplicitQuotaFailure, isTransientQuotaDowngrade } from './quota-failover.mjs';
 import { isVerifiedEmptyResponse } from './output-recovery.mjs';
-import { TOOL_ERRORS, automaticRecoveryKind } from './automatic-recovery.mjs';
+import {
+  NON_TRANSPORT_RECOVERY_KINDS,
+  TOOL_ERRORS,
+  TRANSPORT_ERRORS,
+  automaticRecoveryKind,
+  maxAutomaticRecoveryRetries,
+  resolveMaxRecoveryRetriesEnv,
+} from './automatic-recovery.mjs';
 import {
   isUnsupportedNativeToolError,
   isTextChatUnsupportedNativeToolError,
@@ -92,9 +99,15 @@ function computeBackoffDelayMs(attemptIndex, scheduleMs, jitter, random = Math.r
 export function planRetry(failure, ledger, policy, availability) {
   const { error, kind, rawAutomaticKind, verifiedEmpty, explicitQuota, transientQuotaDowngrade = isTransientQuotaDowngrade(error) } = failure;
   if (error?.responseStarted === true || error?.generationCommitted === true || isUnsupportedNativeToolError(error)) return { action: 'stop' };
+  const recoveryCap = policy.maxRecoveryRetries ?? null;
+  const nonTransportUsed = ledger.nonTransportRecoveries ?? 0;
+  const nonTransportCapped = recoveryCap !== null && nonTransportUsed >= recoveryCap;
   const isToolError = TOOL_ERRORS.has(error?.code);
-  const toolProtocolCapped = isToolError && ledger.toolProtocolRecoveries >= 2;
-  const automaticKind = policy.allowAutomaticRecovery && !(toolProtocolCapped && rawAutomaticKind === 'tool_protocol')
+  const toolCap = maxAutomaticRecoveryRetries('tool_protocol', recoveryCap);
+  const toolProtocolCapped = isToolError && ledger.toolProtocolRecoveries >= toolCap;
+  const rawKindIsNonTransport = NON_TRANSPORT_RECOVERY_KINDS.has(rawAutomaticKind);
+  const automaticCapped = rawKindIsNonTransport && nonTransportCapped;
+  const automaticKind = policy.allowAutomaticRecovery && !(toolProtocolCapped && rawAutomaticKind === 'tool_protocol') && !automaticCapped
     ? rawAutomaticKind
     : null;
   const quotaRetry = (policy.allowQuotaFailover || policy.allowAutomaticRecovery) && explicitQuota;
@@ -107,12 +120,22 @@ export function planRetry(failure, ledger, policy, availability) {
     downgradeBackoffLimit > 0 &&
     transientQuotaDowngrade &&
     usedDowngradeBackoffs < downgradeBackoffLimit;
-  const emptyRetry = policy.allowEmptyResponseFailover && verifiedEmpty && ledger.emptyRecoveries === 0;
+  const emptyRetry =
+    policy.allowEmptyResponseFailover &&
+    verifiedEmpty &&
+    ledger.emptyRecoveries === 0 &&
+    !nonTransportCapped;
   // A turn interrupted before showing usable output may be replaced once without splicing,
   // except on terminal refusal/auth/precondition/downgrade or unpermitted quota failures.
   const quotaAllowed = policy.allowFailover || policy.allowQuotaFailover || policy.allowAutomaticRecovery;
+  const isTransportOrQuota =
+    ['quota', 'transient'].includes(kind) ||
+    rawAutomaticKind === 'transport' ||
+    TRANSPORT_ERRORS.has(error?.code);
+  const shortOutputBlockedByCap = !isTransportOrQuota && nonTransportCapped;
   const shortOutputRetry =
     !toolProtocolCapped &&
+    !shortOutputBlockedByCap &&
     error?.shortOutput === true &&
     error?.code !== 'NATIVE_RESPONSE_REFUSED' &&
     error?.code !== 'MODEL_DOWNGRADE_REJECTED' &&
@@ -129,11 +152,16 @@ export function planRetry(failure, ledger, policy, availability) {
   ) {
     return { action: 'stop', quotaFailuresDelta };
   }
+  const isNonTransportRecovery =
+    NON_TRANSPORT_RECOVERY_KINDS.has(automaticKind) ||
+    emptyRetry ||
+    (shortOutputRetry && !isTransportOrQuota);
   const budgetDelta = {
     quotaFailures: quotaFailuresDelta,
     emptyRecoveries: emptyRetry ? 1 : 0,
     shortOutputRecoveries: shortOutputRetry ? 1 : 0,
     toolProtocolRecoveries: (automaticKind === 'tool_protocol' || (isToolError && shortOutputRetry)) ? 1 : 0,
+    nonTransportRecoveries: isNonTransportRecovery ? 1 : 0,
     downgradeBackoffRetries: downgradeBackoffDelta,
   };
   const reason = automaticKind ?? (emptyRetry ? 'empty_response' : shortOutputRetry ? 'short_output' : (downgradeBackoff && !availability.hasAlternative ? 'quota_downgrade_backoff' : kind));
@@ -193,6 +221,8 @@ export class AccountPool {
     settings = () => ({ maxSessions: 256, sessionTtlMs: 3600000 }),
     now = Date.now, allowFailover = true, allowQuotaFailover = false,
     allowEmptyResponseFailover = false, allowAutomaticRecovery = false,
+    maxRecoveryRetries = undefined,
+    env = process.env,
     sameAccountRetryDelayMs = 250,
     downgradeBackoffRetries = 0,
     getDowngradeBackoffRetries = null,
@@ -208,6 +238,7 @@ export class AccountPool {
     this.allowQuotaFailover = allowQuotaFailover === true;
     this.allowEmptyResponseFailover = allowEmptyResponseFailover === true;
     this.allowAutomaticRecovery = allowAutomaticRecovery === true;
+    this.maxRecoveryRetries = resolveMaxRecoveryRetriesEnv(env, maxRecoveryRetries);
     this.sameAccountRetryDelayMs = Number.isInteger(sameAccountRetryDelayMs) && sameAccountRetryDelayMs >= 0 ? sameAccountRetryDelayMs : 250;
     this.#staticDowngradeBackoffRetries = Number.isInteger(downgradeBackoffRetries) && downgradeBackoffRetries >= 0
       ? Math.min(MAX_DOWNGRADE_BACKOFF_RETRIES, downgradeBackoffRetries)
@@ -606,7 +637,7 @@ export class AccountPool {
     // each other's route or require a single request to own the session.
     const preferredId = preferredAccountId || session.accountId, previousModel = session.model, remembered = session.lastFailure;
     const tried = new Set();
-    let previous = null, emptyRecoveries = 0, shortOutputRecoveries = 0, toolProtocolRecoveries = 0, sameAccountRetries = 0, downgradeBackoffRetries = 0, sameAccountRetryId = null, retryDelayMs = 0, formatRecoveryCode = null, formatRecoveryReason = null, quotaFailures = 0, outcome = null;
+    let previous = null, emptyRecoveries = 0, shortOutputRecoveries = 0, toolProtocolRecoveries = 0, nonTransportRecoveries = 0, sameAccountRetries = 0, downgradeBackoffRetries = 0, sameAccountRetryId = null, retryDelayMs = 0, formatRecoveryCode = null, formatRecoveryReason = null, quotaFailures = 0, outcome = null;
     let heldSlot = null;
     let pendingDowngradeError = null;
     const maxAttempts = this.allowAutomaticRecovery || this.allowQuotaFailover || this.allowEmptyResponseFailover ? 4 : 3;
@@ -761,12 +792,13 @@ export class AccountPool {
               explicitQuota: isExplicitQuotaFailure(error),
               transientQuotaDowngrade: isTransientQuotaDowngrade(error),
             },
-            { attempt, maxAttempts, quotaFailures, emptyRecoveries, shortOutputRecoveries, toolProtocolRecoveries, sameAccountRetries, downgradeBackoffRetries, triedCount: tried.size },
+            { attempt, maxAttempts, quotaFailures, emptyRecoveries, shortOutputRecoveries, toolProtocolRecoveries, nonTransportRecoveries, sameAccountRetries, downgradeBackoffRetries, triedCount: tried.size },
             {
               allowFailover: this.allowFailover,
               allowQuotaFailover: this.allowQuotaFailover,
               allowEmptyResponseFailover: this.allowEmptyResponseFailover,
               allowAutomaticRecovery: this.allowAutomaticRecovery,
+              maxRecoveryRetries: this.maxRecoveryRetries,
               sameAccountRetryDelayMs: this.sameAccountRetryDelayMs,
               downgradeBackoffRetries: this.downgradeBackoffRetries,
               downgradeBackoffScheduleMs: this.downgradeBackoffScheduleMs,
@@ -796,6 +828,7 @@ export class AccountPool {
           emptyRecoveries += decision.budgetDelta.emptyRecoveries;
           shortOutputRecoveries += decision.budgetDelta.shortOutputRecoveries;
           toolProtocolRecoveries += decision.budgetDelta.toolProtocolRecoveries;
+          nonTransportRecoveries += decision.budgetDelta.nonTransportRecoveries ?? 0;
           downgradeBackoffRetries += decision.budgetDelta.downgradeBackoffRetries ?? 0;
           if (decision.nextRecoveryCode !== undefined) {
             formatRecoveryCode = decision.nextRecoveryCode;
