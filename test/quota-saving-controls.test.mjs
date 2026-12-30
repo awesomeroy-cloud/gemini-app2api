@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   DEFAULT_THINKING_LEVEL,
   normalizeChatRequest,
@@ -7,6 +10,10 @@ import {
   resolveDefaultThinkingLevel,
   resolveDefaultThinkingLevelEnv,
 } from '../src/openai-contract.mjs';
+import { StateStore, validateSettings } from '../src/gateway/state.mjs';
+import { createGateway } from '../src/gateway/app.mjs';
+import { fixture } from './gateway-fixture.mjs';
+import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.mjs';
 import {
   maxAutomaticRecoveryRetries,
   parseMaxRecoveryRetries,
@@ -471,4 +478,168 @@ test('Direct Bridge emits X-Gemini-Prefix-Cache / X-Gemini-Prefix-Cache-Reason h
   assert.equal(errRes.status, 502);
   assert.equal(errRes.headers['x-gemini-prefix-cache'], undefined);
   assert.equal(errRes.headers['x-gemini-prefix-cache-reason'], undefined);
+});
+
+test('Gateway Admin Panel hot-swappable runtime settings: validation, live PATCH, /health, /diagnostics, liveValidation lock, and runtimeFacts', async (t) => {
+  // 1. Schema validation & StateStore env-default inheritance
+  assert.throws(() => validateSettings({ defaultReasoningEffort: '3' }, { partial: true }), { code: 'INVALID_SETTINGS' });
+  assert.throws(() => validateSettings({ defaultReasoningEffort: 'deep_think' }, { partial: true }), { code: 'INVALID_SETTINGS' });
+  assert.throws(() => validateSettings({ maxRecoveryRetries: 3 }, { partial: true }), { code: 'INVALID_SETTINGS' });
+  assert.throws(() => validateSettings({ maxRecoveryRetries: '1' }, { partial: true }), { code: 'INVALID_SETTINGS' });
+  assert.throws(() => validateSettings({ chatStreamThoughts: '1' }, { partial: true }), { code: 'INVALID_SETTINGS' });
+  assert.throws(() => validateSettings({ quotaFailoverEnabled: 1 }, { partial: true }), { code: 'INVALID_SETTINGS' });
+
+  const seenTurns = [];
+  const f = await fixture({ accountCount: 1, allowFailover: true });
+  t.after(() => f.close());
+  f.app.provider.openTurn = (_token, opts) => {
+    seenTurns.push({ thinkingLevel: opts.thinkingLevel });
+    const thoughtFrame = m(
+      1003,
+      m(
+        1,
+        Buffer.concat([
+          m(1, Buffer.concat([
+            m(2, m(1, Buffer.from('answer text'))),
+            m(12, m(1, Buffer.from('step-by-step thought'))),
+          ])),
+          m(2, m(1, Buffer.from('c_hot_1'))),
+          v(9, 1),
+          v(11, 0),
+          m(30, Buffer.from('Used 4 Neon High model')),
+          v(31, 0),
+          v(41, 3),
+          v(42, opts.thinkingLevel ?? 2),
+        ]),
+      ),
+    );
+    return {
+      cancel() {},
+      events: (async function* () {
+        yield { type: 'frame', bytes: thoughtFrame };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+    };
+  };
+
+  // Initial GET /admin/api/settings includes new fields + sanitized runtimeFacts
+  const initSettings = await (await f.admin('settings')).json();
+  assert.equal(initSettings.defaultReasoningEffort, '');
+  assert.equal(initSettings.maxRecoveryRetries, null);
+  assert.equal(initSettings.chatStreamThoughts, false);
+  assert.equal(initSettings.quotaFailoverEnabled, false);
+  assert.equal(initSettings.liveValidationLocked, false);
+  assert.equal(initSettings.runtimeFacts.maxTools, 256);
+  assert.equal(initSettings.runtimeFacts.routingPolicyMode, 'all_eligible_accounts');
+
+  // Hot-update all 6 settings via PATCH /admin/api/settings
+  const patchRes = await f.admin('settings', {
+    method: 'PATCH',
+    body: {
+      defaultReasoningEffort: 'LOW',
+      maxRecoveryRetries: 0,
+      chatStreamThoughts: true,
+      quotaFailoverEnabled: true,
+      emptyResponseFailoverEnabled: true,
+      automaticRecoveryEnabled: true,
+    },
+  });
+  assert.equal(patchRes.status, 200);
+  const updated = await patchRes.json();
+  assert.equal(updated.defaultReasoningEffort, 'low');
+  assert.equal(updated.effectiveDefaultReasoningEffort, 'low');
+  assert.equal(updated.maxRecoveryRetries, 0);
+  assert.equal(updated.effectiveMaxRecoveryRetries, 0);
+  assert.equal(updated.chatStreamThoughts, true);
+  assert.equal(updated.quotaFailoverEnabled, true);
+  assert.equal(updated.emptyResponseFailoverEnabled, true);
+  assert.equal(updated.automaticRecoveryEnabled, true);
+
+  // /health & /admin/api/diagnostics reflect live changes immediately
+  const health = await (await fetch(`${f.base}/health`)).json();
+  assert.equal(health.quotaFailoverEnabled, true);
+  assert.equal(health.emptyResponseFailoverEnabled, true);
+  assert.equal(health.automaticRecoveryEnabled, true);
+
+  const diag = await (await f.admin('diagnostics')).json();
+  assert.equal(diag.settings.defaultReasoningEffort, 'low');
+  assert.equal(diag.settings.effectiveDefaultReasoningEffort, 'low');
+  assert.equal(diag.settings.maxRecoveryRetries, 0);
+  assert.equal(diag.settings.chatStreamThoughts, true);
+  assert.equal(diag.settings.quotaFailoverEnabled, true);
+
+  // Next /v1/chat/completions turn immediately picks up thinkingLevel=1 (low) and streams reasoning_content
+  const chatRes = await f.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { model: 'gemini-neon', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(chatRes.status, 200);
+  const chatJson = await chatRes.json();
+  assert.equal(seenTurns[0].thinkingLevel, 1);
+  assert.equal(chatJson.choices[0].message.reasoning_content, 'step-by-step thought');
+
+  // Resetting to inherit ('', null) succeeds cleanly
+  const resetRes = await f.admin('settings', {
+    method: 'PATCH',
+    body: { defaultReasoningEffort: '', maxRecoveryRetries: null },
+  });
+  assert.equal(resetRes.status, 200);
+  const resetJson = await resetRes.json();
+  assert.equal(resetJson.defaultReasoningEffort, '');
+  assert.equal(resetJson.maxRecoveryRetries, null);
+
+  // Live-validation mode locks failover/recovery switches ON with 409 LIVE_VALIDATION_LOCKED
+  const dir2 = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'gateway-liveval-lock-'));
+  t.after(() => fs.rmSync(dir2, { recursive: true, force: true }));
+  const lockedStore = new StateStore({ directory: dir2, adminPassword: 'test-admin-password-1234' });
+  const lockedApp = createGateway({ store: lockedStore, allowFailover: false });
+  const lockedOrigin = await lockedApp.listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => lockedApp.close());
+  const lockedLogin = await fetch(`${lockedOrigin}/admin/api/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: lockedOrigin },
+    body: JSON.stringify({ password: 'test-admin-password-1234' }),
+  });
+  const lockedCookie = lockedLogin.headers.get('set-cookie').split(';')[0];
+  const { csrf: lockedCsrf } = await lockedLogin.json();
+  const lockedHeaders = { cookie: lockedCookie, 'x-csrf-token': lockedCsrf, origin: lockedOrigin, 'content-type': 'application/json' };
+  const blockedRes = await fetch(`${lockedOrigin}/admin/api/settings`, {
+    method: 'PATCH',
+    headers: lockedHeaders,
+    body: JSON.stringify({ quotaFailoverEnabled: true }),
+  });
+  assert.equal(blockedRes.status, 409);
+  assert.equal((await blockedRes.json()).error.code, 'LIVE_VALIDATION_LOCKED');
+
+  const allowedRes = await fetch(`${lockedOrigin}/admin/api/settings`, {
+    method: 'PATCH',
+    headers: lockedHeaders,
+    body: JSON.stringify({ defaultReasoningEffort: 'medium' }),
+  });
+  assert.equal(allowedRes.status, 200);
+  assert.equal((await allowedRes.json()).effectiveDefaultReasoningEffort, 'medium');
+
+  // StateStore startup failover defaults unlock liveValidationLocked even when createGateway omits allowQuotaFailover
+  const dir3 = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'gateway-store-default-unlock-'));
+  t.after(() => fs.rmSync(dir3, { recursive: true, force: true }));
+  const unlockedStore = new StateStore({
+    directory: dir3,
+    adminPassword: 'test-admin-password-1234',
+    quotaFailoverDefault: true,
+  });
+  const unlockedApp = createGateway({ store: unlockedStore, allowFailover: false, defaultReasoningEffort: 'minimal' });
+  const unlockedOrigin = await unlockedApp.listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => unlockedApp.close());
+  const unlockedHealth = await (await fetch(`${unlockedOrigin}/health`)).json();
+  assert.equal(unlockedHealth.quotaFailoverEnabled, true);
+  assert.equal(unlockedHealth.liveValidation, false);
+  const unlockedLogin = await fetch(`${unlockedOrigin}/admin/api/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: unlockedOrigin },
+    body: JSON.stringify({ password: 'test-admin-password-1234' }),
+  });
+  const unlockedCookie = unlockedLogin.headers.get('set-cookie').split(';')[0];
+  const unlockedSettings = await (await fetch(`${unlockedOrigin}/admin/api/settings`, { headers: { cookie: unlockedCookie } })).json();
+  assert.equal(unlockedSettings.liveValidationLocked, false);
+  assert.equal(unlockedSettings.effectiveDefaultReasoningEffort, 'minimal');
 });

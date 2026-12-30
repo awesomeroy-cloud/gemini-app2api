@@ -221,7 +221,11 @@ export class AccountPool {
     settings = () => ({ maxSessions: 256, sessionTtlMs: 3600000 }),
     now = Date.now, allowFailover = true, allowQuotaFailover = false,
     allowEmptyResponseFailover = false, allowAutomaticRecovery = false,
+    getAllowQuotaFailover = null,
+    getAllowEmptyResponseFailover = null,
+    getAllowAutomaticRecovery = null,
     maxRecoveryRetries = undefined,
+    getMaxRecoveryRetries = null,
     env = process.env,
     sameAccountRetryDelayMs = 250,
     downgradeBackoffRetries = 0,
@@ -235,10 +239,14 @@ export class AccountPool {
     this.settings = settings;
     this.now = now;
     this.allowFailover = allowFailover;
-    this.allowQuotaFailover = allowQuotaFailover === true;
-    this.allowEmptyResponseFailover = allowEmptyResponseFailover === true;
-    this.allowAutomaticRecovery = allowAutomaticRecovery === true;
-    this.maxRecoveryRetries = resolveMaxRecoveryRetriesEnv(env, maxRecoveryRetries);
+    this.#staticAllowQuotaFailover = allowQuotaFailover === true;
+    this.#staticAllowEmptyResponseFailover = allowEmptyResponseFailover === true;
+    this.#staticAllowAutomaticRecovery = allowAutomaticRecovery === true;
+    this.#getAllowQuotaFailover = typeof getAllowQuotaFailover === "function" ? getAllowQuotaFailover : null;
+    this.#getAllowEmptyResponseFailover = typeof getAllowEmptyResponseFailover === "function" ? getAllowEmptyResponseFailover : null;
+    this.#getAllowAutomaticRecovery = typeof getAllowAutomaticRecovery === "function" ? getAllowAutomaticRecovery : null;
+    this.#staticMaxRecoveryRetries = resolveMaxRecoveryRetriesEnv(env, maxRecoveryRetries);
+    this.#getMaxRecoveryRetries = typeof getMaxRecoveryRetries === "function" ? getMaxRecoveryRetries : null;
     this.sameAccountRetryDelayMs = Number.isInteger(sameAccountRetryDelayMs) && sameAccountRetryDelayMs >= 0 ? sameAccountRetryDelayMs : 250;
     this.#staticDowngradeBackoffRetries = Number.isInteger(downgradeBackoffRetries) && downgradeBackoffRetries >= 0
       ? Math.min(MAX_DOWNGRADE_BACKOFF_RETRIES, downgradeBackoffRetries)
@@ -264,11 +272,53 @@ export class AccountPool {
     this.failovers = [];
     this.cursor = 0;
   }
+  #staticAllowQuotaFailover = false;
+  #staticAllowEmptyResponseFailover = false;
+  #staticAllowAutomaticRecovery = false;
+  #staticMaxRecoveryRetries = null;
+  #getAllowQuotaFailover = null;
+  #getAllowEmptyResponseFailover = null;
+  #getAllowAutomaticRecovery = null;
+  #getMaxRecoveryRetries = null;
   #staticDowngradeBackoffRetries = 0;
   #getDowngradeBackoffRetries = null;
+  get allowQuotaFailover() {
+    return this.#getAllowQuotaFailover ? this.#getAllowQuotaFailover() === true : this.#staticAllowQuotaFailover;
+  }
+  set allowQuotaFailover(value) {
+    this.#getAllowQuotaFailover = null;
+    this.#staticAllowQuotaFailover = Boolean(value);
+  }
+  get allowEmptyResponseFailover() {
+    return this.#getAllowEmptyResponseFailover ? this.#getAllowEmptyResponseFailover() === true : this.#staticAllowEmptyResponseFailover;
+  }
+  set allowEmptyResponseFailover(value) {
+    this.#getAllowEmptyResponseFailover = null;
+    this.#staticAllowEmptyResponseFailover = Boolean(value);
+  }
+  get allowAutomaticRecovery() {
+    return this.#getAllowAutomaticRecovery ? this.#getAllowAutomaticRecovery() === true : this.#staticAllowAutomaticRecovery;
+  }
+  set allowAutomaticRecovery(value) {
+    this.#getAllowAutomaticRecovery = null;
+    this.#staticAllowAutomaticRecovery = Boolean(value);
+  }
+  get maxRecoveryRetries() {
+    if (!this.#getMaxRecoveryRetries) return this.#staticMaxRecoveryRetries;
+    const raw = this.#getMaxRecoveryRetries();
+    return raw === null || raw === undefined ? null : resolveMaxRecoveryRetriesEnv({}, raw);
+  }
+  set maxRecoveryRetries(value) {
+    this.#getMaxRecoveryRetries = null;
+    this.#staticMaxRecoveryRetries = value === null || value === undefined ? null : resolveMaxRecoveryRetriesEnv({}, value);
+  }
   get downgradeBackoffRetries() {
     const raw = this.#getDowngradeBackoffRetries ? this.#getDowngradeBackoffRetries() : this.#staticDowngradeBackoffRetries;
     return Number.isInteger(raw) && raw >= 0 ? Math.min(MAX_DOWNGRADE_BACKOFF_RETRIES, raw) : 0;
+  }
+  set downgradeBackoffRetries(value) {
+    this.#getDowngradeBackoffRetries = null;
+    this.#staticDowngradeBackoffRetries = Number.isInteger(value) && value >= 0 ? Math.min(MAX_DOWNGRADE_BACKOFF_RETRIES, value) : 0;
   }
   routingAllowed(id) { return this.#routingAccountIds === null || this.#routingAccountIds.has(id); }
   routingPolicy() {
@@ -278,7 +328,7 @@ export class AccountPool {
     return this.#telemetry.snapshot();
   }
   stats(id) {
-    if (!this.runtime.has(id)) this.runtime.set(id, { inFlight: 0, requests: 0, failures: 0, lastUsedAt: null });
+    if (!this.runtime.has(id)) this.runtime.set(id, { inFlight: 0, requests: 0, successes: 0, failures: 0, lastUsedAt: null });
     return this.runtime.get(id);
   }
   #pacingKey(accountId, model) {
@@ -580,11 +630,18 @@ export class AccountPool {
     this.#telemetry.start(accountId, model, { isRetry: false });
     try {
       const result = await execute(accountId, { owner: "admin-account-test", sessionId: null, signal, failover: false, accountTest: true });
+      stat.successes++;
       this.#telemetry.succeed(accountId, model, result);
       return { result, accountId, sessionId: crypto.randomUUID() };
     } catch (error) {
-      stat.failures++;
-      this.#telemetry.fail(accountId, model, error);
+      const benignPostIdle = error?.postToolIdleStall === true || error?.postOutputIdleStall === true;
+      if (!benignPostIdle) {
+        stat.failures++;
+        this.#telemetry.fail(accountId, model, error);
+      } else {
+        stat.successes++;
+        this.#telemetry.succeed(accountId, model, error?.partialResult ?? {});
+      }
       // A generation error is not proof that the stored OAuth grant is invalid.
       if (classifyFailure(error) === "auth") this.accounts.invalidate?.(accountId);
       throw error;
@@ -756,6 +813,7 @@ export class AccountPool {
           const result = await execute(account.id, { owner, sessionId: sessionId ?? null, responseSessionId: id, signal,
             ...(effectivePreferTierOrder === 'high_first' && subscriptionPolicy(account).skipImageUpscale ? { skipImageUpscale: true } : {}),
             failover: previous !== null, failoverReason: previous?.reason ?? null, recoveryCode: formatRecoveryCode, recoveryReason: formatRecoveryReason });
+          stat.successes++;
           this.#telemetry.succeed(account.id, model, result);
           outcome = { accountId: account.id, model, lastFailure: null };
           session.turns++;
@@ -766,6 +824,7 @@ export class AccountPool {
             stat.failures++;
             this.#telemetry.fail(account.id, model, error);
           } else {
+            stat.successes++;
             this.#telemetry.succeed(account.id, model, error?.partialResult ?? {});
             session.turns++;
           }
@@ -782,6 +841,7 @@ export class AccountPool {
             model,
             lastFailure: (!benignPostIdle && !promptTriggeredToolRejection && recoveryKind) ? { accountId: account.id, model, kind: recoveryKind } : null,
           };
+          if (benignPostIdle) throw error;
           const hasAlternative = this.available(model, eligibility).some(a => !tried.has(a.id));
           const decision = planRetry(
             {

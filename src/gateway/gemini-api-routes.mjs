@@ -102,7 +102,8 @@ export function createGeminiRouteHandler({
   continuationCache,
   conversationAutoCleanup,
   getAccountAccessToken,
-  allowAutomaticRecovery,
+  allowAutomaticRecovery = false,
+  getAllowAutomaticRecovery = null,
   assertPromptByteLimit,
   normalizeGatewayBody,
   execute,
@@ -183,7 +184,8 @@ export function createGeminiRouteHandler({
       const targetInfo = resolveGeminiApiModel(parsed.rawModel);
       if (reqCtx) reqCtx.model = targetInfo.canonicalModel;
       const resumptionRoute = `gemini:${targetInfo.responseModel}:${isStream ? streamFormat : "unary"}`;
-      const bodyScope = allowAutomaticRecovery ? resumption.scopeBody(body) : null;
+      const autoRecoveryActive = typeof getAllowAutomaticRecovery === "function" ? getAllowAutomaticRecovery() === true : Boolean(allowAutomaticRecovery);
+      const bodyScope = autoRecoveryActive ? resumption.scopeBody(body) : null;
       const explicitIdentity = resolveSessionIdentity(req.headers, null);
 
       const runResumableLeader = (input, output, opts) => {
@@ -215,7 +217,7 @@ export function createGeminiRouteHandler({
       };
 
       if (
-        allowAutomaticRecovery &&
+        autoRecoveryActive &&
         resumption.size > 0 &&
         explicitIdentity.sessionId !== undefined &&
         resumption.has({ owner, sessionId: explicitIdentity.sessionId, route: resumptionRoute, body, bodyScope })
@@ -243,7 +245,7 @@ export function createGeminiRouteHandler({
         explicitIdentity.sessionId !== undefined
           ? explicitIdentity
           : resolveSessionIdentity(req.headers, canonical);
-      const isResumable = allowAutomaticRecovery && identity.sessionId !== undefined;
+      const isResumable = autoRecoveryActive && identity.sessionId !== undefined;
       const canAttachFollower = isResumable
         ? () => resumption.has({ owner, sessionId: identity.sessionId, route: resumptionRoute, body, bodyScope })
         : null;

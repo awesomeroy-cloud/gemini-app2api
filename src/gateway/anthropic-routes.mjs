@@ -37,7 +37,8 @@ export function createAnthropicRouteHandler({
   continuationCache,
   conversationAutoCleanup,
   getAccountAccessToken,
-  allowAutomaticRecovery,
+  allowAutomaticRecovery = false,
+  getAllowAutomaticRecovery = null,
   assertPromptByteLimit,
   normalizeGatewayBody,
   execute,
@@ -76,7 +77,8 @@ export function createAnthropicRouteHandler({
       if (req.aborted || res.destroyed) return;
       assertPromptByteLimit(body);
       const route = "anthropic";
-      const bodyScope = allowAutomaticRecovery ? resumption.scopeBody(body) : null;
+      const autoRecoveryActive = typeof getAllowAutomaticRecovery === "function" ? getAllowAutomaticRecovery() === true : Boolean(allowAutomaticRecovery);
+      const bodyScope = autoRecoveryActive ? resumption.scopeBody(body) : null;
       const explicitIdentity = resolveSessionIdentity(req.headers, null);
 
       const runResumableLeader = (input, output, opts) => {
@@ -108,7 +110,7 @@ export function createAnthropicRouteHandler({
       };
 
       if (
-        allowAutomaticRecovery &&
+        autoRecoveryActive &&
         resumption.size > 0 &&
         explicitIdentity.sessionId !== undefined &&
         resumption.has({ owner, sessionId: explicitIdentity.sessionId, route, body, bodyScope })
@@ -120,7 +122,7 @@ export function createAnthropicRouteHandler({
       }
 
       const maybeMetadataResumptionFollower =
-        allowAutomaticRecovery &&
+        autoRecoveryActive &&
         resumption.size > 0 &&
         explicitIdentity.sessionId === undefined &&
         typeof body?.metadata?.user_id === "string" &&
@@ -145,7 +147,7 @@ export function createAnthropicRouteHandler({
         explicitIdentity.sessionId !== undefined
           ? explicitIdentity
           : resolveSessionIdentity(req.headers, canonical);
-      const isResumable = allowAutomaticRecovery && identity.sessionId !== undefined;
+      const isResumable = autoRecoveryActive && identity.sessionId !== undefined;
       const canAttachFollower = isResumable
         ? () => resumption.has({ owner, sessionId: identity.sessionId, route, body, bodyScope })
         : null;
