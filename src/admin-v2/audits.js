@@ -250,6 +250,12 @@ function auditCodePanel(title, text) {
     el('div', { class: 'code-panel__body' }, bodyNode),
   );
 }
+function formatAuditFileLabel(part) {
+  const fileName = typeof part?.file?.filename === 'string' && part.file.filename.trim()
+    ? part.file.filename.trim()
+    : (typeof part?.filename === 'string' ? part.filename.trim() : '');
+  return fileName ? `[file:${fileName.slice(0, 64)}]` : '[file]';
+}
 function extractAuditBlocks(d) {
   const resBlocks = [];
   if (d.reply) resBlocks.push({ type: 'text', role: 'assistant', text: d.reply });
@@ -301,11 +307,12 @@ function extractAuditBlocks(d) {
               else if (typeof p?.text === 'string') parts.push(p.text);
               else if (p?.type === 'image_url' || p?.type === 'input_image' || p?.type === 'image') parts.push('[image]');
               else if (p?.type === 'document') parts.push('[document]');
+              else if (p?.type === 'file' || p?.type === 'input_file') parts.push(formatAuditFileLabel(p));
               else if (p?.type === 'input_audio' || p?.type === 'audio') parts.push(`[audio${p?.input_audio?.format ? `:${p.input_audio.format}` : ''}]`);
               else if (p?.type === 'video_url' || p?.type === 'input_video' || p?.type === 'video') parts.push('[video]');
               else if (p?.type === 'tool_use') blockExtras.push({ type: 'tool_call', role: 'assistant', name: p.name || 'tool_use', args: JSON.stringify(p.input ?? {}, null, 2) });
               else if (p?.type === 'tool_result') {
-                const trText = typeof p.content === 'string' ? p.content : Array.isArray(p.content) ? p.content.map(sp => typeof sp === 'string' ? sp : typeof sp?.text === 'string' ? sp.text : sp?.type === 'image' ? '[image]' : sp?.type === 'document' ? '[document]' : JSON.stringify(sp)).join('\n') : JSON.stringify(p.content ?? '', null, 2);
+                const trText = typeof p.content === 'string' ? p.content : Array.isArray(p.content) ? p.content.map(sp => typeof sp === 'string' ? sp : typeof sp?.text === 'string' ? sp.text : sp?.type === 'image' ? '[image]' : sp?.type === 'document' ? '[document]' : (sp?.type === 'file' || sp?.type === 'input_file') ? formatAuditFileLabel(sp) : JSON.stringify(sp)).join('\n') : JSON.stringify(p.content ?? '', null, 2);
                 blockExtras.push({ type: 'tool_result', role: 'tool', name: p.tool_use_id || '', text: trText });
               } else parts.push(JSON.stringify(p));
             }
@@ -340,6 +347,8 @@ function extractAuditBlocks(d) {
                 if (typeof p === 'string') return p;
                 if (typeof p?.text === 'string') return p.text;
                 if (p?.type === 'image_url' || p?.type === 'input_image') return '[image]';
+                if (p?.type === 'document') return '[document]';
+                if (p?.type === 'file' || p?.type === 'input_file') return formatAuditFileLabel(p);
                 if (p?.type === 'input_audio' || p?.type === 'audio') return `[audio${p?.input_audio?.format ? `:${p.input_audio.format}` : ''}]`;
                 if (p?.type === 'video_url' || p?.type === 'input_video' || p?.type === 'video') return '[video]';
                 return JSON.stringify(p);

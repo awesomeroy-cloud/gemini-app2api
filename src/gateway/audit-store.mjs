@@ -56,7 +56,7 @@ function parseMaxMediaBytes(overrideBytes) {
   return DEFAULT_MAX_MEDIA_BYTES;
 }
 
-const DATA_URI_RE = /data:((?:(?:image|audio|video)\/[a-zA-Z0-9.+_-]+)|application\/pdf)(?:;[a-zA-Z0-9=_-]+)*;base64,[A-Za-z0-9+/=_\r\n-]+/g;
+const DATA_URI_RE = /data:((?:(?:image|audio|video|text)\/[a-zA-Z0-9.+_-]+)|application\/(?:pdf|json|xml|vnd\.openxmlformats-officedocument\.[a-zA-Z0-9.+_-]+))(?:;[a-zA-Z0-9=_-]+)*;base64,[A-Za-z0-9+/=_\r\n-]+/g;
 const SENSITIVE_HEADERS = new Set(["authorization", "cookie", "set-cookie", "x-csrf-token", "x-api-key", "x-goog-api-key", "proxy-authorization"]);
 const LIKE_ESCAPE_RE = /[\\%_]/g;
 
@@ -392,7 +392,12 @@ function textFromContent(content) {
     else if (typeof item?.text === "string") parts.push(item.text);
     else if (item?.type === "image_url" || item?.type === "input_image" || item?.type === "image") parts.push("[image]");
     else if (item?.type === "document") parts.push("[document]");
-    else if (item?.type === "tool_result") {
+    else if (item?.type === "file" || item?.type === "input_file") {
+      const rawName = typeof item?.file?.filename === "string" && item.file.filename.trim()
+        ? item.file.filename.trim()
+        : (typeof item?.filename === "string" ? item.filename.trim() : "");
+      parts.push(rawName ? `[file:${rawName.slice(0, 64)}]` : "[file]");
+    } else if (item?.type === "tool_result") {
       const nested = textFromContent(item.content);
       if (nested) parts.push(nested);
     } else if (item?.inlineData || item?.inline_data) {
