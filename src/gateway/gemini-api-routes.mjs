@@ -273,6 +273,7 @@ export function createGeminiRouteHandler({
             }
           : baseHint;
         admissionGrant = await admission.acquire({
+          owner,
           model: canonical.model,
           selectionHint,
           rawBytes: rawBodyBytes,
