@@ -57,7 +57,6 @@ function parseMaxMediaBytes(overrideBytes) {
 }
 
 const DATA_URI_RE = /data:((?:(?:image|audio|video|text)\/[a-zA-Z0-9.+_-]+)|application\/(?:pdf|json|xml|vnd\.openxmlformats-officedocument\.[a-zA-Z0-9.+_-]+))(?:;[a-zA-Z0-9=_-]+)*;base64,[A-Za-z0-9+/=_\r\n-]+/g;
-const SENSITIVE_HEADERS = new Set(["authorization", "cookie", "set-cookie", "x-csrf-token", "x-api-key", "x-goog-api-key", "proxy-authorization"]);
 const LIKE_ESCAPE_RE = /[\\%_]/g;
 
 function escapeLike(str) {
@@ -375,10 +374,9 @@ export function sanitizeHeaders(headers) {
   const out = {};
   for (const [k, v] of Object.entries(headers)) {
     const key = k.toLowerCase();
-    if (SENSITIVE_HEADERS.has(key)) out[key] = "[REDACTED]";
-    else if (typeof v === "string") out[key] = v.slice(0, 512);
+    if (typeof v === "string") out[key] = v;
     else if (typeof v === "number") out[key] = String(v);
-    else if (Array.isArray(v)) out[key] = v.map((s) => String(s).slice(0, 512)).join(", ");
+    else if (Array.isArray(v)) out[key] = v.map((s) => String(s)).join(", ");
   }
   return out;
 }
@@ -623,6 +621,7 @@ export class AuditStore {
       try { paramsJson = entry.params ? stringifySanitizedBody(entry.params) : ""; } catch { paramsJson = ""; }
       let headersJson = "";
       try { headersJson = entry.reqHeaders ? JSON.stringify(sanitizeHeaders(entry.reqHeaders)) : ""; } catch { headersJson = ""; }
+      const headersCap = truncateUtf8(headersJson, MAX_ERROR_BYTES);
       let resHeadersJson = "";
       try { resHeadersJson = entry.resHeaders && Object.keys(entry.resHeaders).length ? JSON.stringify(sanitizeHeaders(entry.resHeaders)) : ""; } catch { resHeadersJson = ""; }
       const resHeadersCap = truncateUtf8(resHeadersJson, MAX_ERROR_BYTES);
@@ -648,7 +647,7 @@ export class AuditStore {
         : "";
       const errorPreview = previewText(reportReason && rawErrorPreview && !rawErrorPreview.includes(reportReason) ? `${rawErrorPreview} (${reportReason})` : rawErrorPreview);
       const rawBytes = reqCap.bytes + replyCap.bytes + renderedPromptCap.bytes + toolsCap.bytes + errCap.bytes + annotationsCap.bytes + failoverChainCap.bytes + nativeEvidenceCap.bytes;
-      const rawTruncated = reqCap.truncated || replyCap.truncated || renderedPromptCap.truncated || toolsCap.truncated || errCap.truncated || resHeadersCap.truncated || annotationsCap.truncated || failoverChainCap.truncated || nativeEvidenceCap.truncated ? 1 : 0;
+      const rawTruncated = reqCap.truncated || replyCap.truncated || renderedPromptCap.truncated || toolsCap.truncated || errCap.truncated || headersCap.truncated || resHeadersCap.truncated || annotationsCap.truncated || failoverChainCap.truncated || nativeEvidenceCap.truncated ? 1 : 0;
       const thinkingLevel = Number.isSafeInteger(entry.thinkingLevel) ? entry.thinkingLevel : -1;
 
       this.db.exec("BEGIN");
@@ -688,7 +687,7 @@ export class AuditStore {
         );
         const id = Number(info.lastInsertRowid);
         this._stmts.insertBody.run(
-          id, reqCap.text, replyCap.text, toolsCap.text, errCap.text, paramsJson, headersJson,
+          id, reqCap.text, replyCap.text, toolsCap.text, errCap.text, paramsJson, headersCap.text,
           resHeadersCap.text, renderedPromptCap.text, annotationsCap.text, failoverChainCap.text, nativeEvidenceCap.text,
         );
         this.db.exec("COMMIT");
