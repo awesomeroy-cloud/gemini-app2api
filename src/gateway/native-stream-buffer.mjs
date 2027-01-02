@@ -6,8 +6,45 @@ import { TOOL_ERRORS } from './automatic-recovery.mjs';
 import { couldBeSoftErrorPrefix } from './soft-error.mjs';
 
 export const MAX_THOUGHT_STREAM_BYTES = 1024 * 1024;
+export const STREAM_TAIL_HOLD_MIN_COMMIT_BYTES = 2049;
+export const STREAM_TAIL_HOLD_SMALL_BYTES = 512;
+export const STREAM_TAIL_HOLD_MEDIUM_BYTES = 1024;
+export const STREAM_TAIL_HOLD_LARGE_BYTES = 2048;
 export const CLOSING_FENCE_LINE_RE = /^ {0,3}`{3,}/;
 export const PENDING_TOOL_OPEN_RE = /^ {0,3}`{3,}[ \t]*t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?[ \t]*$/;
+
+export function tailHoldUtf8Bytes(totalBytes) {
+  if (!Number.isFinite(totalBytes) || totalBytes < STREAM_TAIL_HOLD_MIN_COMMIT_BYTES) return 0;
+  if (totalBytes < 8192) return STREAM_TAIL_HOLD_SMALL_BYTES;
+  if (totalBytes < 24576) return STREAM_TAIL_HOLD_MEDIUM_BYTES;
+  return STREAM_TAIL_HOLD_LARGE_BYTES;
+}
+
+export function streamPublishEndIndex(text, minIndex = 0) {
+  const floor = Math.max(0, Math.min(text.length, minIndex));
+  if (text.length <= floor) return floor;
+  const totalBytes = Buffer.byteLength(text, 'utf8');
+  const holdBytes = tailHoldUtf8Bytes(totalBytes);
+  if (holdBytes <= 0) return text.length;
+  const maxHold = totalBytes - STREAM_TAIL_HOLD_MIN_COMMIT_BYTES;
+  const needToHold = Math.min(holdBytes, maxHold);
+  if (needToHold <= 0) return text.length;
+  let i = text.length;
+  let held = 0;
+  while (i > floor && held < needToHold) {
+    const code = text.charCodeAt(i - 1);
+    let step = 1, charBytes = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : 3;
+    if (code >= 0xdc00 && code <= 0xdfff && i - 2 >= floor) {
+      const prev = text.charCodeAt(i - 2);
+      if (prev >= 0xd800 && prev <= 0xdbff) { step = 2; charBytes = 4; }
+    }
+    if (held + charBytes > maxHold) break;
+    i -= step;
+    held += charBytes;
+  }
+  if (i > floor && i < text.length && text.charCodeAt(i - 1) >= 0xd800 && text.charCodeAt(i - 1) <= 0xdbff && text.charCodeAt(i) >= 0xdc00 && text.charCodeAt(i) <= 0xdfff) i -= 1;
+  return Math.max(floor, i);
+}
 
 // Diagnosis only: identifies which guard produced a non-monotonic failure. Byte counts
 // and booleans travel with the error; no text and no identifiers.
@@ -153,7 +190,7 @@ export function createLiveStreamBuffer({
     return true;
   };
 
-  const publish = async (items, { final = false, releaseSoftErrorHold = false } = {}) => {
+  const publish = async (items, { final = false, releaseSoftErrorHold = false, releaseTail = final } = {}) => {
     for (const item of items) {
       liveItems.push(item);
       if (item.type === 'content') {
@@ -185,9 +222,15 @@ export function createLiveStreamBuffer({
           ? Boolean(isSoftErrorText?.(text, liveCalls.length))
           : false);
     if (!holdForSoftErrorCheck && text.length > publishedContent.length) {
-      const content = text.slice(publishedContent.length);
-      await deliver({ content, response: { ...identity, thinkingLevel: getObservedThinking() } });
-      publishedContent = text;
+      const minPublishLen = !releaseTail && !deferCalls && publishedCalls < liveCalls.length
+        ? Math.max(publishedContent.length, livePreCallContent.length)
+        : publishedContent.length;
+      const targetLen = releaseTail ? text.length : streamPublishEndIndex(text, minPublishLen);
+      if (targetLen > publishedContent.length) {
+        const content = text.slice(publishedContent.length, targetLen);
+        await deliver({ content, response: { ...identity, thinkingLevel: getObservedThinking() } });
+        publishedContent = text.slice(0, targetLen);
+      }
     }
     if (rejectParallelCallSalvage && (!deferCalls || final) && parallelToolCalls === false && liveCalls.length > 1) {
       throw protocolError('PARALLEL_TOOL_CALLS_DISABLED', 502);
@@ -237,8 +280,8 @@ export function createLiveStreamBuffer({
     }
   };
 
-  const flush = async ({ interrupted = false, final = true, releaseSoftErrorHold = false } = {}) => {
-    await publish(liveSplitter.flush(interrupted ? { interrupted: true } : undefined), { final, releaseSoftErrorHold });
+  const flush = async ({ interrupted = false, final = true, releaseSoftErrorHold = false, releaseTail = true } = {}) => {
+    await publish(liveSplitter.flush(interrupted ? { interrupted: true } : undefined), { final, releaseSoftErrorHold, releaseTail });
   };
 
   const inspectIdleState = rawText => {

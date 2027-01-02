@@ -21,6 +21,7 @@ import { fault } from "./state.mjs";
 import { resolveSessionIdentity, describeRequest } from "./request-identity.mjs";
 import { safeNativeEvidence } from "./native-evidence.mjs";
 import { observeNative } from "./native-diagnostic.mjs";
+import { resolvePreProgressTimeoutMs } from "./native-idle.mjs";
 import { createRequestTimings } from "./request-timings.mjs";
 import { createResponseDelivery } from "./response-delivery.mjs";
 import { createAnthropicDelivery } from "./anthropic-delivery.mjs";
@@ -312,9 +313,25 @@ export function createChatExecutor({
           !canonical.native_search &&
           !canonical.native_youtube,
         );
+        const remainingBudgetMs = Number.isFinite(deadlineAt) ? Math.max(1, deadlineAt - Date.now()) : settings.timeoutMs;
+        const attemptTimeoutMs = Math.min(settings.timeoutMs, remainingBudgetMs);
+        const canRetryZeroProgress =
+          !accountTestId &&
+          (pool.allowAutomaticRecovery ||
+            (pool.allowFailover &&
+              pool.available(canonical.model, {
+                owner,
+                publishedModel: canonical.model,
+                excludeClearing: isNonTemporaryTurn,
+              }).some((a) => a.id !== acc)));
+        const preProgressTimeoutMs = resolvePreProgressTimeoutMs(attemptTimeoutMs, {
+          attempt: context.attempt ?? 0,
+          allowRetry: canRetryZeroProgress,
+        });
         const baseTurnOptions = {
           ...context,
-          timeoutMs: settings.timeoutMs,
+          timeoutMs: attemptTimeoutMs,
+          ...(preProgressTimeoutMs !== null ? { preProgressTimeoutMs } : {}),
           preNormalized: true,
           nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
           ...(effectiveToolLimits !== undefined ? { toolLimits: effectiveToolLimits } : {}),

@@ -539,7 +539,11 @@ test('pre-2048-byte prefix hold recovery (SSE & JSON array), zero-output 422 INT
       assert.equal(res.status, 200);
       const raw = await res.text();
       const items = isSse ? parseGeminiSse(raw) : JSON.parse(raw);
-      assert.equal(items[0].candidates[0].content.parts[0].text, committedPrefix);
+      const deliveredText = items
+        .flatMap((item) => item.candidates?.[0]?.content?.parts ?? [])
+        .map((part) => part.text ?? '')
+        .join('');
+      assert.equal(deliveredText, committedPrefix);
       assert.equal(items.some((item) => item.candidates?.[0]?.finishReason === 'STOP'), false);
       assert.equal(items.at(-1).error.status, 'INTERNAL');
     } finally {

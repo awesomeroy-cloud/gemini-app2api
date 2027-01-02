@@ -32,6 +32,7 @@ import {
   resolveTurnIdleConfig,
   selectIdleDeadline,
   createIdleSnapshotClassifier,
+  createPreProgressWatchdog,
 } from './gateway/native-idle.mjs';
 import {
   commonPrefixBytes,
@@ -252,10 +253,12 @@ export class NativeDirectProvider {
       try { turn?.cancel(); } catch {}
     };
     const abort = () => stop(context.signal?.reason?.code === 'REQUEST_DEADLINE'
-      ? protocolError('NATIVE_TURN_TIMEOUT', 504) : protocolError('NATIVE_TURN_ABORTED', 499));
+      ? Object.assign(protocolError('NATIVE_TURN_TIMEOUT', 504), { requestDeadlineExceeded: true }) : protocolError('NATIVE_TURN_ABORTED', 499));
     context.signal?.addEventListener('abort', abort, { once: true });
     const turnDeadlineAt = Date.now() + timeoutMs;
-    timer = setTimeout(() => stop(protocolError('NATIVE_TURN_TIMEOUT', 504)), timeoutMs);
+    timer = setTimeout(() => stop(Object.assign(protocolError('NATIVE_TURN_TIMEOUT', 504), { turnDeadlineExceeded: true })), timeoutMs);
+    const preProgress = createPreProgressWatchdog(Number.isInteger(context.preProgressTimeoutMs) && context.preProgressTimeoutMs > 0 && context.preProgressTimeoutMs < timeoutMs ? context.preProgressTimeoutMs : null,
+      () => stop(Object.assign(protocolError('NATIVE_TURN_TIMEOUT', 504), { preProgressTimeout: true })));
     const bounded = promise => Promise.race([promise, deadline]);
     // Attribution requirements are declared once in openai-contract.
     const requiredAttribution = requiresAttribution(body.model) ? ATTRIBUTION_TESTS[MODEL_ATTRIBUTION[body.model]] : null;
@@ -364,6 +367,7 @@ export class NativeDirectProvider {
           (typeof context.clientInstanceId === 'string' && context.clientInstanceId.trim() ? context.clientInstanceId.trim() : null) ??
           this.clientInstanceId ??
           (typeof this.authManager?.getClientInstanceId === 'function' ? this.authManager.getClientInstanceId(accountId) : null);
+        preProgress.arm();
         turn = openTurn(token, { messages, images: attachments, temporaryChat: temporaryChatForMode(modeCategory),
           ...(continuationRequest ? { continuation: continuationRequest.bytes } : {}),
           modeCategory: isAutoModel ? null : modeCategory,
@@ -529,7 +533,7 @@ export class NativeDirectProvider {
             allowDataAnalysis,
             toolStatusRemaining: MAX_NATIVE_TOOL_STATUS_REPORTS - toolStatusCount,
           });
-          if (info?.toolStatusCount) toolStatusCount += info.toolStatusCount;
+          if (info?.toolStatusCount) { toolStatusCount += info.toolStatusCount; preProgress.markProgress(); }
           if (info?.implicitGoogleReports) implicitGoogleReports += info.implicitGoogleReports;
           thoughtBuffer.markWrapped(info?.thoughtWrapped);
           if (captureContinuation && info?.conversationId) {
@@ -559,6 +563,7 @@ export class NativeDirectProvider {
             outputShape.nativeThoughtBytes = Math.max(outputShape.nativeThoughtBytes, info.outputShape.nativeThoughtBytes ?? 0);
             for (const key of ['nativeThoughtsPresent', 'nativeStructuredOutputPresent', 'nativeRefusalPresent']) outputShape[key] ||= info.outputShape[key];
             if (info.outputShape.nativeCompletenessState !== undefined) outputShape.nativeCompletenessState = info.outputShape.nativeCompletenessState;
+            if (outputShape.nativeThoughtBytes > 0 || outputShape.nativeShareableTextBytes > 0 || outputShape.nativeStructuredOutputPresent) preProgress.markProgress();
           }
           if (!info) continue;
           if (info.quotaObservation) {
@@ -636,6 +641,7 @@ export class NativeDirectProvider {
               textProgressed = true;
             }
             rawText = info.text;
+            if (rawText.length > 0) preProgress.markProgress();
           } else if (snapshotId !== null && info.responseId && info.responseId !== snapshotId) {
             fail('INVALID_NATIVE_RESPONSE');
           }
@@ -753,6 +759,7 @@ export class NativeDirectProvider {
           // enforces single-use delta, plugin 412 no-retry, and Full Replay fallback.
           if (!isStaleBlob || blobAttempt !== 0 || continuationRequest) throw turnErr;
           try { turn?.cancel(); } catch {}
+          preProgress.clear();
           turn = null; iterator = null; ended = false; grpc = null; httpStatus = null;
           phase = 'upload';
           observeNative(context.timing, 'blobRetry');
@@ -883,7 +890,7 @@ export class NativeDirectProvider {
       const releaseHeld = snapshotAccepted && (error?.postToolIdleStall === true || modelComplete || error?.code === 'NATIVE_TURN_TIMEOUT');
       const releaseSoftErrorMode = releaseHeld && !isSoftError ? 'if_not_soft_error' : false;
       if (incremental && !isSoftError && !liveStream.toolError && modeVerified && !sinkFailed) {
-        try { await liveStream.flush({ interrupted: true, final: releaseHeld, releaseSoftErrorHold: releaseSoftErrorMode }); }
+        try { await liveStream.flush({ interrupted: true, final: releaseHeld, releaseSoftErrorHold: releaseSoftErrorMode, releaseTail: snapshotAccepted }); }
         catch (flushError) {
           if (sinkFailed || flushError?.code === 'PARALLEL_TOOL_CALLS_DISABLED' || flushError?.code === 'TOOL_CALL_LIMIT') error = flushError;
           else if (releaseHeld && liveStream.deferCalls) {
@@ -915,6 +922,11 @@ export class NativeDirectProvider {
         }
       }
       const safe = safeFailure(error);
+      if (safe.code === 'NATIVE_TURN_TIMEOUT') {
+        safe.hadGenerationProgress = preProgress.hasProgress;
+        if (context.signal?.reason?.code === 'REQUEST_DEADLINE' || error?.requestDeadlineExceeded === true) safe.requestDeadlineExceeded = true;
+        if (error?.turnDeadlineExceeded === true) safe.turnDeadlineExceeded = true;
+      }
       if (!modeVerified) safe.unverifiedOutput = true;
       note('provider_failure', { code: safe.code, ...(implicitGoogleReports > 0 ? { implicitGoogleReports } : {}) });
       let transport = {};
@@ -965,6 +977,7 @@ export class NativeDirectProvider {
     finally {
       note('provider_cleanup');
       clearTimeout(timer);
+      preProgress.clear();
       context.signal?.removeEventListener('abort', abort);
       try { turn?.cancel(); } catch {}
       controller.abort();

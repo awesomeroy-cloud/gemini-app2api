@@ -241,21 +241,21 @@ function isThoughtSummaryStatus(statusFields) {
 
 // ClientGenerateResponse uses 6/8. SavedGenerateResponse (Veo polling) uses repeated 5/6.
 // No permission is inferred from the requested model, mode or a human-readable label.
-const VIDEO_TOOL_IDS = new Set(['video_generation', 'veo', 'veo_tool', 'generate_video']);
+export const VIDEO_TOOL_IDS = new Set(['video_generation', 'video_generation_tool', 'veo', 'veo_tool', 'generate_video']);
 function expectedInvocation(mode, toolId, final, { allowDataAnalysis = false } = {}) {
   switch (mode) {
     case 'google': return toolId === 'google' || (allowDataAnalysis && toolId === 'data_analysis_tool');
     case 'youtube_tool': return toolId === mode;
     case 'video_generation': return VIDEO_TOOL_IDS.has(toolId);
-    case 'music_generation': return toolId === 'music_gen';
-    // Nano Banana 3 reports data_analysis_tool progress, not a final invocation.
-    // A validated generated image is still required; never accept a final analysis call.
-    case 'image_generation': return !final && toolId === 'data_analysis_tool';
+    case 'music_generation': return toolId === 'music_gen' || toolId === 'music_generation_tool';
+    // Nano Banana emits image_generation_tool status/final reports and may report
+    // provisional data_analysis_tool progress (never a final analysis invocation).
+    case 'image_generation': return toolId === 'image_generation_tool' || (!final && toolId === 'data_analysis_tool');
     default: return false;
   }
 }
 export const MAX_NATIVE_TOOL_STATUS_REPORTS = 256;
-export function inspectNativeToolReports(fields, mode = null, remaining = MAX_NATIVE_TOOL_STATUS_REPORTS, { saved = false, hasImage = false, allowDataAnalysis = false } = {}) {
+export function inspectNativeToolReports(fields, mode = null, remaining = MAX_NATIVE_TOOL_STATUS_REPORTS, { saved = false, hasImage = false, hasAsset = false, allowDataAnalysis = false } = {}) {
   const progressField = saved ? 5 : 6, finalField = saved ? 6 : 8;
   const events = [];
   let count = 0, unexpected = 0, unexpectedToolInvocations = 0;
@@ -290,7 +290,7 @@ export function inspectNativeToolReports(fields, mode = null, remaining = MAX_NA
     if (id?.payload.length > 128) invalid();
     const toolId = id ? utf8.decode(id.payload) : null;
     const validToolId = Boolean(toolId && Buffer.from(toolId, 'utf8').equals(id.payload));
-    if (!validToolId || !expectedInvocation(mode, toolId, final, { allowDataAnalysis })) {
+    if (!validToolId || !expectedInvocation(mode, toolId, final, { allowDataAnalysis, hasAsset: hasAsset || hasImage })) {
       unexpected++;
       if (validToolId) unexpectedToolInvocations++;
       continue;

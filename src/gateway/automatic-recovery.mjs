@@ -89,9 +89,35 @@ export function automaticRecoveryKind(error, model, { allowAutoModel: _allowAuto
     }
     return null;
   }
-  if (!e || ![502, 503].includes(error?.status) || e.nativeRefusalPresent === true ||
-      (!isAuto && ((e.fallback !== undefined && e.fallback !== 0) || (e.downgradeReason !== undefined && e.downgradeReason !== 0)))) return null;
-  if (!isAuto && e.observedMode !== null && e.observedMode !== undefined && e.observedMode !== 0 && e.observedMode !== expected) return null;
+  const modeAndDowngradeClean =
+    Boolean(e) &&
+    e.nativeRefusalPresent !== true &&
+    (isAuto || (
+      (e.fallback === undefined || e.fallback === 0) &&
+      (e.downgradeReason === undefined || e.downgradeReason === 0) &&
+      (e.observedMode === null || e.observedMode === undefined || e.observedMode === 0 || e.observedMode === expected)
+    ));
+  // Zero-progress connect/read timeout (504 NATIVE_TURN_TIMEOUT) before any text,
+  // thinking, or tool status arrived may fail over once as a transport failure,
+  // provided the request-level deadline has not already expired.
+  if (
+    error?.code === 'NATIVE_TURN_TIMEOUT' &&
+    error?.status === 504 &&
+    error?.requestDeadlineExceeded !== true &&
+    error?.turnDeadlineExceeded !== true &&
+    error?.hadGenerationProgress === false &&
+    modeAndDowngradeClean &&
+    ['open', 'read'].includes(e.phase) &&
+    (e.upstreamHttpStatus === null || e.upstreamHttpStatus === 200) &&
+    (e.grpcStatus === null || e.grpcStatus === 0) &&
+    !(e.nativeTextBytes > 0) &&
+    !(e.nativeThoughtBytes > 0) &&
+    !(e.nativeShareableTextBytes > 0) &&
+    e.nativeStructuredOutputPresent !== true
+  ) {
+    return 'transport';
+  }
+  if (!modeAndDowngradeClean || ![502, 503].includes(error?.status)) return null;
   if (error.code === 'NATIVE_UPSTREAM_UNAVAILABLE' && error.status === 503 &&
       ['open', 'read', 'decode', 'end'].includes(e.phase) &&
       ((e.upstreamHttpStatus === 503 && (e.grpcStatus === null || e.grpcStatus === 0 || e.grpcStatus === 14)) ||
